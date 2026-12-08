@@ -13,7 +13,6 @@ keywords = ["mcp", "dap", "debugpy", "debugger", "python", "ai-agents"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Debuggers",
@@ -24,6 +23,11 @@ dependencies = [
     "pydantic>=2.10,<3",
     "python-dotenv>=1.0,<2",
 ]
+
+[project.urls]
+Repository = "https://github.com/lcjanke2020/py-debug-mcp"
+Issues = "https://github.com/lcjanke2020/py-debug-mcp/issues"
+Changelog = "https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md"
 
 [project.scripts]
 py-debug-mcp = "py_debug_mcp.entry:main_server"

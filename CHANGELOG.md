@@ -4,7 +4,7 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 ### Names
 
