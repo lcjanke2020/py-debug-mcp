@@ -1,0 +1,99 @@
+# Changelog
+
+This file records changes to what the `py-debug-mcp` tools accept and return. Clients and evaluation harnesses written against an earlier tool contract can use it to see what they have to update.
+
+Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
+
+## 0.1.0 (unreleased)
+
+### Names
+
+- **Breaking: the project is named `py-debug-mcp`.** Three names follow from it:
+  - the command that starts the server is `py-debug-mcp`;
+  - the package to install is `py-debug-mcp`;
+  - the Python import package is `py_debug_mcp`.
+
+  Update the command in the configuration that starts the server, and any import of the package.
+- **Breaking: the port is read from `PY_DEBUG_MCP_PORT`.** A variable with another name is ignored, so the server then listens on the default port 9718. `--port` works as before.
+- **Breaking: the server reports its name as `py-debug-mcp`.** That is the server name in the result of MCP `initialize`, the client name sent to `debugpy`, and the prefix of the server's log lines. The description of `health_check` uses the same name.
+- The names of the 27 tools did not change. A client chooses the key under which it registers the server; the example in `README.md` uses `py-debug-mcp`.
+
+### `wait_for_stopped`
+
+- **Breaking: `data` always has a `status`.** It is `"stopped"`, `"exited"` or `"timeout"`. Before, `data` was an object on a stop and `null` on a timeout. Check `data.status` where you tested `data` for `null`.
+- **Breaking: `frame_id` is the frame where execution stopped.** Before, it was the frame in the session's primary file, even when execution had stopped in another file. That earlier value is now `primary_frame_id`. The two are equal whenever the stop is in the primary file, so a client that only stops there sees the same ids as before.
+  - Use `frame_id` with `evaluate_expression`, `get_scopes` and `evaluate_watches` to look at the code that stopped.
+  - Pass `primary_frame_id` to `get_page_state`.
+- **Breaking: the end of the program is reported.** When the program has ended, the call returns `{"status": "exited", "return_code": N}` at once, and so does every later call. `return_code` is `null` if the process had not finished yet. Before, the call waited for its whole `timeout` and returned `null`.
+- **Breaking: watches are evaluated in the stopped frame.** The `watches` in the result are evaluated in `frame_id`. Before, they were evaluated in the primary-file frame.
+- **Additive: more fields on a stop.** `reason` (`breakpoint`, `step`, `exception`, `pause`, ...), `primary_frame_id`, `file`, `line` and `function`.
+- **Fix: `timeout` is honored.** A wait on a quiet session used to return only at a multiple of 30 seconds. It now returns after `timeout` seconds.
+- **Fix: a `timeout` of 0 is a poll.** It reports a stop or an exit that has already happened. Before, a wait with `timeout` 0 never looked at the connection, so it returned without a stop however long the program had been paused.
+- **Breaking: a stop that was not collected is not reported later.** When the client sets the program running again (`continue_execution`, `step_over`, `step_in`, `step_out`) without first collecting a stop with `wait_for_stopped`, that stop is dropped. Before, the next wait returned the old stop as if it had just happened, and the wait after it returned the real one. A `goto` always left such a stop behind. Call `wait_for_stopped` once after each request that resumes the program; a client that sent several steps and then waited once for each will now get one stop. A request that `debugpy` rejects, for example a step for a thread that does not exist, drops nothing.
+
+A stop now looks like this:
+
+```json
+{
+  "ok": true,
+  "data": {
+    "status": "stopped",
+    "reason": "breakpoint",
+    "thread_id": 1,
+    "frame_id": 22,
+    "primary_frame_id": 3,
+    "file": "/project/helper.py",
+    "line": 2,
+    "function": "score"
+  }
+}
+```
+
+### `continue_execution`, `step_over`, `step_in`, `step_out` and `goto`
+
+- **Breaking: the program has to be paused.** While the program is running, or after it has ended, the call fails with an error that says so, and nothing is sent to `debugpy`. A stop that is still on its way counts: the call waits up to half a second for it, so steps sent one after the other still work. Before:
+  - `debugpy` did not answer a `continue_execution` for a running program. The call failed after 30 seconds, and so did every later call on the session;
+  - a step was accepted, and the program then ran past its breakpoints without reporting them;
+  - a `goto` did not return until the program stopped or ended;
+  - after the program had ended, `continue_execution` returned success.
+
+  The usual cause is a `continue_execution` sent after `wait_for_stopped` returned `"timeout"`. Call `wait_for_stopped` again, or `pause`.
+
+### `add_breakpoints` and `remove_breakpoints`
+
+- **Additive: `data.results`.** One entry for each line of the file that was changed, with `debugpy`'s answer: `file`, `line` (as requested), `verified`, `bound_line` (where `debugpy` placed the breakpoint) and sometimes `message`. `debugpy` moves a breakpoint on a blank or comment line to code nearby, and does not verify a breakpoint in a file that does not exist. Before, neither was visible.
+- `data.breakpoints` is unchanged: the requested lines of every file, keyed by absolute path.
+- **Breaking, only for sessions created with `cwd`: a relative `file` is taken from the session's `cwd`.** Before, it was taken from the server's own working directory. The same holds for `goto_targets`. Absolute paths are not affected.
+- **Fix: logpoint messages can be read.** They are in `debugger_output` of `get_status`. Before, no tool returned them.
+- **Fix: a request that fails changes nothing.** When `debugpy` does not answer or rejects the request, the lines and the conditions the server remembers stay as they were. Before, the conditions and log messages of a failed request were kept and sent again with the next request.
+
+### `create_session`
+
+- **Additive: `data`.** The result now carries `data.breakpoints` and `data.results` for the breakpoints set at startup, in the same form as `add_breakpoints`. `ok` and `session_id` are unchanged.
+- **Additive: `connect_timeout`.** Seconds to wait for `debugpy` to start listening. The default is 30. Before, the wait was fixed at about 9 seconds.
+- **Breaking: a different error when `debugpy` does not start listening in time.** The error now names the time limit and `connect_timeout` and includes the end of the debuggee's stderr. Before, it was a bare `Connection refused`.
+- **Breaking, only with `cwd`: a relative `env_file` is taken from the session's `cwd`.** Before, it was taken from the server's own working directory.
+- **Breaking: blank strings are rejected.** An empty or whitespace-only `test_file`, `primary_file`, `module`, `script`, `python_executable`, `cwd` or `env_file` is an error that names the argument. Omit an argument you do not want to set. Before:
+  - an empty `primary_file` or `test_file` resolved to the working directory itself;
+  - an empty `module` given together with a `script` was launched as `-m ""`;
+  - an empty `cwd` or `env_file` failed later with a file-not-found error that did not name the argument.
+- **Fix: the program can start Python child processes.** A program that runs Python through `subprocess` or `multiprocessing` now runs to its end. Before, `debugpy` held each such child until a second debug client attached to it. None did, so the child never ran, the program waited for it, and the child outlived the session. Child processes run without the debugger.
+- **Breaking: error messages were reworded.** The `test_file`/`pytest_args` form is called the pytest shorthand in messages and tool descriptions. Do not match on the text of error messages.
+
+### `get_status`
+
+- **Additive: `debugger_output`.** The last 2000 characters of what the debugger itself reported, when there is any. `debugpy` delivers logpoint messages this way and does not write them to the program's stdout. The field is returned while the program runs and after it has ended.
+- **Fix: short output is reported.** After the program exits, `stdout` and `stderr` are present even when the program printed only a few bytes. Before, output arrived in blocks of 4096 bytes and the last partial block was never reported, so short output was missing entirely.
+- The server keeps the last 64 KiB of each stream. `get_status` still returns the last 2000 characters of each.
+
+### `get_page_state`
+
+- No change to the result. Pass `primary_frame_id` from `wait_for_stopped`; see above.
+- **Fix: Playwright timeouts are switched off for every page.** The server does this at each stop. Before, it did it once for a session, so only the page of the first test was covered.
+
+### Server
+
+- **Fix: `--port 0` is honored.** The server asks the operating system for a free port. Before, 0 fell back to the default port.
+- **Fix: a session that fails to start leaves nothing behind.** The debuggee process is terminated and the DAP connection is closed when `create_session` fails.
+- **Fix: debugger events do not accumulate.** The server keeps a bounded number of the events that no tool reads, and the last 64 KiB of debugger output. Before, every event was kept for the life of the session.
+- The tool descriptions of `create_session`, `get_status`, `wait_for_stopped`, `get_page_state`, `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `goto_targets` and `goto` were rewritten to describe the results above. An evaluation that depends on how an agent reads those descriptions should be rerun.

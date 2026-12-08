@@ -1,0 +1,481 @@
+"""Unit tests for DAPClient message framing and read deadlines.
+
+A connected socket pair stands in for debugpy: each test writes framed
+DAP messages to one end and the client reads them from the other.
+"""
+
+import json
+import socket
+import threading
+import time
+from typing import Any, TYPE_CHECKING
+
+import pytest
+
+from py_debug_mcp.dap_client import DAPClient, IO_TIMEOUT
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+def _frame(msg: dict[str, Any]) -> bytes:
+    body = json.dumps(msg).encode("utf-8")
+    return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+
+@pytest.fixture
+def wired() -> Iterator[tuple[DAPClient, socket.socket]]:
+    """A DAPClient whose socket is one end of a pair; the test holds the other end."""
+    ours, theirs = socket.socketpair()
+    # Same timeout that DAPClient.connect() configures on a real connection.
+    ours.settimeout(30.0)
+    client = DAPClient()
+    client.sock = ours
+    try:
+        yield client, theirs
+    finally:
+        ours.close()
+        theirs.close()
+
+
+class TestDeadlines:
+    def test_wait_for_event_returns_none_at_the_deadline_on_a_silent_socket(self, wired) -> None:
+        client, _ = wired
+        started = time.monotonic()
+        assert client.wait_for_event("stopped", timeout=0.2) is None
+        assert time.monotonic() - started < 5.0
+
+    def test_wait_for_response_raises_at_the_deadline_on_a_silent_socket(self, wired) -> None:
+        client, _ = wired
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="seq 7"):
+            client.wait_for_response(7, timeout=0.2)
+        assert time.monotonic() - started < 5.0
+
+    def test_send_after_a_short_read_deadline_uses_the_io_timeout(self, wired) -> None:
+        client, peer = wired
+        assert client.wait_for_event("stopped", timeout=0.05) is None
+        seq = client.send_request("threads")
+        assert client.sock is not None
+        assert client.sock.gettimeout() == IO_TIMEOUT
+        header, _, body = peer.recv(4096).partition(b"\r\n\r\n")
+        assert header.startswith(b"Content-Length: ")
+        assert json.loads(body) == {"seq": seq, "type": "request", "command": "threads"}
+
+
+class TestFraming:
+    def test_partial_message_survives_a_timeout(self, wired) -> None:
+        client, peer = wired
+        frame = _frame({"type": "event", "event": "stopped", "body": {"threadId": 1}})
+        # Stop in the middle of the body, after the header is complete.
+        peer.sendall(frame[:-10])
+        assert client.wait_for_event("stopped", timeout=0.1) is None
+        peer.sendall(frame[-10:])
+        event = client.wait_for_event("stopped", timeout=5.0)
+        assert event is not None
+        assert event["body"]["threadId"] == 1
+
+    def test_partial_header_survives_a_timeout(self, wired) -> None:
+        client, peer = wired
+        frame = _frame({"type": "event", "event": "stopped", "body": {"threadId": 2}})
+        peer.sendall(frame[:8])
+        assert client.wait_for_event("stopped", timeout=0.1) is None
+        peer.sendall(frame[8:])
+        event = client.wait_for_event("stopped", timeout=5.0)
+        assert event is not None
+        assert event["body"]["threadId"] == 2
+
+    def test_messages_sharing_a_segment_are_all_delivered(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(
+            _frame({"type": "response", "request_seq": 3, "success": True, "command": "threads"})
+            + _frame({"type": "event", "event": "thread"})
+            + _frame({"type": "event", "event": "stopped", "body": {"threadId": 9}}),
+        )
+        stopped = client.wait_for_event("stopped", timeout=5.0)
+        assert stopped is not None
+        assert stopped["body"]["threadId"] == 9
+        # The response and the event that arrived first were queued, not dropped.
+        assert client.wait_for_response(3, timeout=0.1)["command"] == "threads"
+        assert client.wait_for_event("thread", timeout=0.1) is not None
+
+    def test_closed_connection_raises(self, wired) -> None:
+        client, peer = wired
+        peer.close()
+        with pytest.raises(ConnectionError, match="closed"):
+            client.wait_for_event("stopped", timeout=5.0)
+
+
+class TestWaitForAnyEvent:
+    def test_returns_the_first_event_of_a_wanted_type(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame({"type": "event", "event": "thread", "body": {}}) + _frame({"type": "event", "event": "terminated", "body": {}}))
+
+        event = client.wait_for_any_event(("stopped", "terminated"), timeout=2)
+
+        assert event is not None
+        assert event["event"] == "terminated"
+        # The event that was not wanted stays queued for a later caller.
+        assert client.wait_for_event("thread", timeout=0) == {"type": "event", "event": "thread", "body": {}}
+
+    def test_queued_events_are_taken_oldest_first(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(
+            _frame({"type": "event", "event": "stopped", "body": {"threadId": 1}})
+            + _frame({"type": "event", "event": "terminated", "body": {}})
+            + _frame({"type": "response", "request_seq": 5, "success": True}),
+        )
+        # Reading up to the response queues both events.
+        client.wait_for_response(5, timeout=2)
+
+        first = client.wait_for_any_event(("terminated", "stopped"), timeout=0)
+        second = client.wait_for_any_event(("terminated", "stopped"), timeout=0)
+
+        assert (first or {}).get("event") == "stopped"
+        assert (second or {}).get("event") == "terminated"
+
+    def test_zero_timeout_returns_none_without_waiting(self, wired) -> None:
+        client, _ = wired
+        started = time.monotonic()
+        assert client.wait_for_any_event(("stopped", "terminated"), timeout=0) is None
+        assert time.monotonic() - started < 1.0
+
+    def test_zero_timeout_returns_an_event_that_has_already_arrived(self, wired) -> None:
+        """A client that polls must see a stop that is waiting on the connection."""
+        client, peer = wired
+        stopped = {"type": "event", "event": "stopped", "body": {"threadId": 1}}
+        peer.sendall(_frame(stopped))
+
+        assert client.wait_for_any_event(("stopped", "terminated"), timeout=0) == stopped
+        assert client.wait_for_any_event(("stopped", "terminated"), timeout=0) is None
+
+    def test_zero_timeout_keeps_a_partial_message_for_the_next_call(self, wired) -> None:
+        client, peer = wired
+        frame = _frame({"type": "event", "event": "stopped", "body": {"threadId": 4}})
+        peer.sendall(frame[:-10])
+        assert client.wait_for_event("stopped", timeout=0) is None
+        peer.sendall(frame[-10:])
+        event = client.wait_for_event("stopped", timeout=0)
+        assert event is not None
+        assert event["body"]["threadId"] == 4
+
+    def test_checking_for_arrived_events_leaves_the_io_timeout_in_place(self, wired) -> None:
+        client, _ = wired
+        assert client.wait_for_event("stopped", timeout=0) is None
+        assert client.sock is not None
+        assert client.sock.gettimeout() == IO_TIMEOUT
+
+    def test_an_event_that_arrived_before_the_peer_closed_is_still_delivered(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame({"type": "event", "event": "terminated", "body": {}}))
+        peer.close()
+
+        event = client.wait_for_any_event(("stopped", "terminated"), timeout=0)
+
+        assert event is not None
+        assert event["event"] == "terminated"
+        # The close itself is reported by the next read that has to wait.
+        with pytest.raises(ConnectionError, match="closed"):
+            client.wait_for_any_event(("stopped", "terminated"), timeout=5.0)
+
+
+def _thread_event(thread_id: int) -> dict[str, Any]:
+    return {"type": "event", "event": "thread", "body": {"reason": "started", "threadId": thread_id}}
+
+
+def _output_event(text: str, category: str = "stdout") -> dict[str, Any]:
+    return {"type": "event", "event": "output", "body": {"category": category, "output": text}}
+
+
+class TestEventBacklog:
+    """Events that no caller takes must not pile up for the life of a session."""
+
+    def test_output_events_become_text_and_are_not_queued(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(
+            _frame(_output_event("hit 1\n"))
+            + _frame(_output_event("ptvsd", category="telemetry"))
+            + _frame(_output_event("hit 2\n"))
+            + _frame({"type": "event", "event": "stopped", "body": {"threadId": 1}}),
+        )
+
+        assert client.wait_for_event("stopped", timeout=2) is not None
+
+        assert client.output() == "hit 1\nhit 2\n"
+        assert client.wait_for_event("output", timeout=0) is None
+
+    def test_output_arriving_while_a_response_is_awaited_is_kept_too(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame(_output_event("from a logpoint\n")) + _frame({"type": "response", "request_seq": 2, "success": True}))
+        client.wait_for_response(2, timeout=2)
+        assert client.output() == "from a logpoint\n"
+
+    def test_only_the_end_of_the_output_is_kept(self, wired, monkeypatch) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client.OUTPUT_TAIL_CHARS", 10)
+        peer.sendall(b"".join(_frame(_output_event(text)) for text in ("0123456789", "abc", "de")))
+
+        assert client.wait_for_event("stopped", timeout=0) is None
+
+        assert client.output() == "56789abcde"
+
+    def test_one_long_output_event_is_cut_to_the_limit(self, wired, monkeypatch) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client.OUTPUT_TAIL_CHARS", 4)
+        peer.sendall(_frame(_output_event("0123456789")))
+        assert client.wait_for_event("stopped", timeout=0) is None
+        assert client.output() == "6789"
+
+    def test_events_nobody_waits_for_are_limited_to_the_newest(self, wired, monkeypatch) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client.EVENT_BACKLOG", 3)
+        peer.sendall(b"".join(_frame(_thread_event(n)) for n in range(8)))
+        assert client.wait_for_event("stopped", timeout=0) is None
+
+        kept = []
+        while (event := client.wait_for_event("thread", timeout=0)) is not None:
+            kept.append(event["body"]["threadId"])
+
+        assert kept == [5, 6, 7]
+
+    def test_events_that_callers_wait_for_are_never_dropped(self, wired, monkeypatch) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client.EVENT_BACKLOG", 2)
+        peer.sendall(
+            _frame({"type": "event", "event": "stopped", "body": {"threadId": 1}})
+            + b"".join(_frame(_thread_event(n)) for n in range(6))
+            + _frame({"type": "event", "event": "terminated", "body": {}}),
+        )
+        # Read everything without taking any of it.
+        assert client.wait_for_event("initialized", timeout=0) is None
+
+        first = client.wait_for_any_event(("stopped", "terminated", "exited"), timeout=0)
+        second = client.wait_for_any_event(("stopped", "terminated", "exited"), timeout=0)
+
+        assert (first or {}).get("event") == "stopped"
+        assert (second or {}).get("event") == "terminated"
+
+
+class TestDiscardEvents:
+    def test_drops_the_events_of_one_type_that_have_arrived(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(
+            _frame({"type": "event", "event": "stopped", "body": {"threadId": 1}}) + _frame({"type": "response", "request_seq": 5, "success": True}),
+        )
+        # The first stop is queued while the response is read; the second is still on the connection.
+        client.wait_for_response(5, timeout=2)
+        peer.sendall(_frame({"type": "event", "event": "stopped", "body": {"threadId": 2}}) + _frame(_thread_event(7)))
+
+        peer.sendall(_frame({"type": "event", "event": "exited", "body": {"exitCode": 0}}))
+
+        assert client.discard_events("stopped", "exited") == 3
+
+        assert client.wait_for_any_event(("stopped", "exited"), timeout=0) is None
+        assert client.wait_for_event("thread", timeout=0) == _thread_event(7)
+
+    def test_an_event_that_arrives_afterwards_is_delivered(self, wired) -> None:
+        client, peer = wired
+        assert client.discard_events("stopped") == 0
+        peer.sendall(_frame({"type": "event", "event": "stopped", "body": {"threadId": 3}}))
+        event = client.wait_for_event("stopped", timeout=2)
+        assert event is not None
+        assert event["body"]["threadId"] == 3
+
+
+class TestStaleStops:
+    """A stop that was followed by a ``continued`` event is over and must not be reported."""
+
+    def test_a_queued_stop_is_dropped_when_the_program_runs_on(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(
+            _frame({"type": "event", "event": "stopped", "body": {"reason": "step", "threadId": 1}})
+            + _frame({"type": "response", "request_seq": 5, "success": True})
+            + _frame({"type": "event", "event": "continued", "body": {"threadId": 1}})
+            + _frame({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 1}}),
+        )
+        # The stop of the step is queued while the response is read.
+        client.wait_for_response(5, timeout=2)
+
+        first = client.wait_for_event("stopped", timeout=2)
+        second = client.wait_for_event("stopped", timeout=0)
+
+        assert first is not None
+        assert first["body"]["reason"] == "breakpoint"
+        assert second is None
+
+    def test_waiting_for_the_continued_event_drops_the_stop_before_it(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(
+            _frame({"type": "event", "event": "stopped", "body": {"reason": "goto", "threadId": 1}})
+            + _frame({"type": "event", "event": "continued", "body": {"threadId": 1}}),
+        )
+
+        assert client.wait_for_event("continued", timeout=2) is not None
+
+        assert client.wait_for_event("stopped", timeout=0) is None
+
+    def test_a_stop_after_the_continued_event_is_kept(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(
+            _frame({"type": "event", "event": "continued", "body": {"threadId": 1}})
+            + _frame({"type": "event", "event": "stopped", "body": {"reason": "step", "threadId": 1}}),
+        )
+        # Read both without taking the stop.
+        assert client.wait_for_event("continued", timeout=2) is not None
+        assert client.wait_for_event("initialized", timeout=0) is None
+
+        event = client.wait_for_event("stopped", timeout=0)
+
+        assert event is not None
+        assert event["body"]["reason"] == "step"
+
+
+def _stopped(reason: str = "breakpoint") -> bytes:
+    return _frame({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": 1, "allThreadsStopped": True}})
+
+
+def _continued(*, all_threads: bool = True) -> bytes:
+    body = {"threadId": 1, "allThreadsContinued": True} if all_threads else {"threadId": 1}
+    return _frame({"type": "event", "event": "continued", "body": body})
+
+
+class TestWaitUntilPaused:
+    """The client follows the debugger's ``stopped`` and ``continued`` events to know whether the program is paused."""
+
+    def test_a_program_that_has_not_stopped_yet_is_not_paused(self, wired) -> None:
+        client, _ = wired
+        started = time.monotonic()
+
+        assert client.wait_until_paused(0.2) is False
+
+        assert 0.15 < time.monotonic() - started < 5.0
+
+    def test_a_stop_that_has_arrived_is_seen_without_waiting(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_stopped())
+        time.sleep(0.05)
+
+        assert client.wait_until_paused(0) is True
+
+    def test_the_stop_stays_queued_for_the_caller_that_collects_it(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame(_thread_event(7)) + _stopped("step"))
+
+        assert client.wait_until_paused(2) is True
+
+        event = client.wait_for_event("stopped", timeout=0)
+        assert event is not None
+        assert event["body"]["reason"] == "step"
+
+    def test_the_wait_ends_when_the_stop_arrives(self, wired) -> None:
+        client, peer = wired
+        sender = threading.Timer(0.2, peer.sendall, args=(_stopped(),))
+        sender.start()
+        try:
+            started = time.monotonic()
+            assert client.wait_until_paused(10) is True
+            assert time.monotonic() - started < 5.0
+        finally:
+            sender.join()
+
+    def test_a_program_that_was_set_running_again_is_not_paused(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_stopped() + _continued())
+
+        assert client.wait_until_paused(0.1) is False
+
+    def test_a_stop_after_the_program_was_set_running_counts(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_stopped() + _continued() + _stopped("step"))
+
+        assert client.wait_until_paused(2) is True
+
+    def test_a_thread_that_continues_alone_leaves_the_program_paused(self, wired) -> None:
+        """Without ``allThreadsContinued`` other threads may still be stopped."""
+        client, peer = wired
+        peer.sendall(_stopped() + _continued(all_threads=False))
+        time.sleep(0.05)
+
+        assert client.wait_until_paused(0) is True
+
+    @pytest.mark.parametrize("event", ["terminated", "exited"])
+    def test_a_program_that_has_ended_is_not_paused(self, wired, event) -> None:
+        client, peer = wired
+        peer.sendall(_stopped() + _frame({"type": "event", "event": event, "body": {}}))
+
+        assert client.wait_until_paused(0.1) is False
+
+    def test_a_response_that_arrives_during_the_wait_is_kept(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame({"type": "response", "request_seq": 9, "success": True}) + _stopped())
+
+        assert client.wait_until_paused(2) is True
+
+        assert client.wait_for_response(9, timeout=0)["success"] is True
+
+    def test_a_closed_connection_is_reported(self, wired) -> None:
+        client, peer = wired
+        peer.close()
+
+        with pytest.raises(ConnectionError):
+            client.wait_until_paused(2)
+
+
+class TestPoll:
+    """`poll` makes `output` current for a caller that sends no request."""
+
+    def test_output_that_has_arrived_is_taken_in(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame(_output_event("n=1\n")) + _frame(_output_event("n=2\n")))
+        time.sleep(0.05)
+        assert client.output() == ""
+
+        client.poll()
+
+        assert client.output() == "n=1\nn=2\n"
+
+    def test_events_that_callers_wait_for_stay_queued(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_stopped("step") + _frame(_output_event("n=1\n")))
+        time.sleep(0.05)
+
+        client.poll()
+
+        event = client.wait_for_event("stopped", timeout=0)
+        assert event is not None
+        assert event["body"]["reason"] == "step"
+
+    def test_returns_at_once_when_nothing_has_arrived(self, wired) -> None:
+        client, _ = wired
+        started = time.monotonic()
+
+        client.poll()
+
+        assert time.monotonic() - started < 1.0
+
+    def test_does_nothing_after_the_peer_closed_the_connection(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame(_output_event("last\n")))
+        peer.close()
+        time.sleep(0.05)
+
+        client.poll()
+        client.poll()
+
+        assert client.output() == "last\n"
+
+    def test_does_nothing_when_not_connected(self) -> None:
+        client = DAPClient()
+
+        client.poll()
+
+        assert client.output() == ""
+
+    def test_a_connection_error_is_not_raised(self, wired) -> None:
+        client, _ = wired
+        assert client.sock is not None
+        # Reading a socket that this side has closed fails with OSError.
+        client.sock.close()
+
+        client.poll()

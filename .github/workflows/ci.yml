@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check .
+
+      - name: Type-check with pyright
+        run: uv run --no-sync pyright
+
+      - name: Run tests
+        run: uv run --no-sync pytest -v
+
+      - name: Build package distributions
+        run: uv build
+
+      - name: Check that the distributions contain only tracked files
+        run: uv run --no-sync python scripts/check_dist.py dist

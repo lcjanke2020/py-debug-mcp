@@ -1,0 +1,373 @@
+"""Smoke test that drives a real debugpy session end to end.
+
+The other test modules replace the session manager or the debug session
+with mocks.  This one launches the plain demo script under debugpy, using
+the interpreter that is running the tests, so the DAP client, the process
+handling and the session manager are exercised together.
+"""
+
+import sys
+import time
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
+
+import pytest
+
+from py_debug_mcp.demo import demo_plain_script
+from py_debug_mcp.server.session_manager import DebugSession, SessionManager
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+SCRIPT = Path(demo_plain_script.__file__).resolve()
+
+
+def _line_of(label: str) -> int:
+    marker = f"# BP:{label}"
+    for number, line in enumerate(SCRIPT.read_text(encoding="utf-8").splitlines(), start=1):
+        if line.rstrip().endswith(marker):
+            return number
+    pytest.fail(f"{marker} not found in {SCRIPT}")
+
+
+def _first_blank_line_after(text: str) -> int:
+    """Return the number of the first blank line after the line that contains *text*."""
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    start = next(number for number, line in enumerate(lines, start=1) if text in line)
+    return next(number for number, line in enumerate(lines, start=1) if number > start and not line.strip())
+
+
+def _status_after_exit(session: DebugSession, timeout: float = 15.0) -> dict[str, Any]:
+    """Wait until the debuggee has exited and its output has been read; return the status."""
+    deadline = time.monotonic() + timeout
+    status = session.get_status()
+    while time.monotonic() < deadline:
+        if not status["alive"] and "stdout" in status:
+            return status
+        time.sleep(0.1)
+        status = session.get_status()
+    pytest.fail(f"the debuggee did not exit and report its output in time; last status: {status}")
+
+
+def _wait_until_paused_at(session: DebugSession, thread_id: int, line: int, timeout: float = 15.0) -> None:
+    """Wait until the thread is paused at *line*, without collecting the stop with `wait_for_stopped`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # The request fails while the thread is still running.
+        with suppress(RuntimeError):
+            frames = session.get_stack_trace(thread_id)["body"]["stackFrames"]
+            if frames and frames[0]["line"] == line:
+                return
+        time.sleep(0.05)
+    pytest.fail(f"the thread did not pause at line {line} in time")
+
+
+@pytest.fixture
+def manager() -> Iterator[SessionManager]:
+    session_manager = SessionManager()
+    try:
+        yield session_manager
+    finally:
+        session_manager.terminate_all()
+
+
+def test_plain_script_session_from_breakpoint_to_exit(manager) -> None:
+    line = _line_of("STATION_2")
+    session = manager.create_session(
+        script=str(SCRIPT),
+        breakpoint_lines=[line],
+        runner=[],
+        python_executable=sys.executable,
+    )
+
+    assert session.startup_breakpoints() == {
+        "breakpoints": {str(SCRIPT): [line]},
+        "results": [{"file": str(SCRIPT), "line": line, "verified": True, "bound_line": line}],
+    }
+
+    stopped = session.wait_for_stopped(timeout=30)
+    assert stopped == {
+        "status": "stopped",
+        "reason": "breakpoint",
+        "thread_id": stopped["thread_id"],
+        "frame_id": stopped["frame_id"],
+        "primary_frame_id": stopped["frame_id"],  # stopped in the primary file
+        "file": str(SCRIPT),
+        "line": line,
+        "function": "main",
+    }
+    frame_id = stopped["frame_id"]
+    # First pass through the loop, stopped before `total += i` has run.
+    assert session.evaluate("i", frame_id) == "1"
+    assert session.evaluate("total", frame_id) == "0"
+    assert session.evaluate("label", frame_id) == "'1'"
+    assert session.get_page_state(frame_id)["available"] is False
+
+    # Nothing else stops while the debuggee sits at the breakpoint, so a
+    # short wait has to come back at its own deadline.
+    started = time.monotonic()
+    assert session.wait_for_stopped(timeout=1) == {"status": "timeout"}
+    assert time.monotonic() - started < 10
+
+    # debugpy moves a breakpoint on a blank line to code nearby, and does
+    # not verify one in a file that does not exist.  Both have to show.
+    blank = _first_blank_line_after("from __future__ import")
+    moved = session.add_breakpoints([blank])["results"]
+    assert [(result["line"], result["verified"]) for result in moved] == [(blank, True), (line, True)]
+    assert moved[0]["bound_line"] != blank
+    assert moved[1]["bound_line"] == line
+    missing = session.add_breakpoints([1], file="/no/such/file.py")["results"]
+    assert [(result["line"], result["verified"]) for result in missing] == [(1, False)]
+    assert missing[0]["message"]
+    session.remove_breakpoints([1], file="/no/such/file.py")
+
+    assert session.remove_breakpoints([line, blank]) == {"breakpoints": {}, "results": []}
+    session.continue_execution(stopped["thread_id"])
+    # The program runs to its end.  The wait says so well before its own
+    # timeout, and every later wait says so at once.
+    started = time.monotonic()
+    assert session.wait_for_stopped(timeout=60) == {"status": "exited", "return_code": 0}
+    assert session.wait_for_stopped(timeout=60) == {"status": "exited", "return_code": 0}
+    assert time.monotonic() - started < 20
+
+    status = _status_after_exit(session)
+    assert status["return_code"] == 0
+    assert "total=120" in status["stdout"]
+
+
+def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
+    """Execution stops in a file other than the primary one, then the program exits with a code."""
+    (tmp_path / "helper.py").write_text("def score(base):\n    bonus = base * 2\n    return bonus\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("import sys\nfrom helper import score\nvalue = score(21)\nprint(value)\nsys.exit(3)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[3],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    first = session.wait_for_stopped(timeout=30)
+    assert (first["status"], first["line"], first["function"]) == ("stopped", 3, "<module>")
+
+    # A relative breakpoint file is taken from the session's cwd.
+    assert session.add_breakpoints([2], file="helper.py")["results"] == [
+        {"file": str(tmp_path / "helper.py"), "line": 2, "verified": True, "bound_line": 2},
+    ]
+    session.continue_execution(first["thread_id"])
+    inner = session.wait_for_stopped(timeout=30)
+
+    assert (inner["status"], inner["file"], inner["line"], inner["function"]) == ("stopped", str(tmp_path / "helper.py"), 2, "score")
+    assert inner["primary_frame_id"] != inner["frame_id"]
+    # `base` is a local of the helper: it exists in the stopped frame only.
+    assert session.evaluate("base", inner["frame_id"]) == "21"
+    assert session.evaluate("__name__", inner["frame_id"]) == "'helper'"
+    assert session.evaluate("__name__", inner["primary_frame_id"]) == "'__main__'"
+
+    session.step_over(inner["thread_id"])
+    stepped = session.wait_for_stopped(timeout=30)
+    assert (stepped["status"], stepped["reason"], stepped["line"]) == ("stopped", "step", 3)
+
+    session.remove_breakpoints([2], file="helper.py")
+    session.remove_breakpoints([3])
+    session.continue_execution(inner["thread_id"])
+    assert session.wait_for_stopped(timeout=60) == {"status": "exited", "return_code": 3}
+
+
+def test_a_runner_that_is_slow_to_start_needs_a_matching_connect_timeout(manager, tmp_path) -> None:
+    """A runner that sleeps before it starts Python stands in for a first `uv run`."""
+    (tmp_path / "app.py").write_text("print('started')\n", encoding="utf-8")
+    slow_runner = ["sh", "-c", 'sleep 1.5; exec "$@"', "sh"]
+    launch = {"script": "app.py", "cwd": str(tmp_path), "breakpoint_lines": [1], "runner": slow_runner, "python_executable": sys.executable}
+
+    with pytest.raises(TimeoutError, match=r"within 0\.3 s"):
+        manager.create_session(**launch, connect_timeout=0.3)
+
+    session = manager.create_session(**launch)
+    assert session.wait_for_stopped(timeout=30)["status"] == "stopped"
+
+
+def test_polling_logpoints_and_a_stop_that_was_never_collected(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("total = 0\nfor i in range(3):\n    total += i\ndone = total\nprint(done)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[1],
+        runner=[],
+        python_executable=sys.executable,
+    )
+
+    # A client that polls with a zero timeout has to see the stop once it has happened.
+    deadline = time.monotonic() + 30
+    first = session.wait_for_stopped(timeout=0)
+    while first["status"] == "timeout" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        first = session.wait_for_stopped(timeout=0)
+    assert (first["status"], first["line"]) == ("stopped", 1)
+    thread_id = first["thread_id"]
+
+    # A logpoint writes a message each time execution passes and does not
+    # stop.  debugpy sends the messages to the debug client only, so
+    # get_status is where the MCP client can read them.
+    session.add_breakpoints([3, 4], options={3: {"logMessage": "i={i} total={total}"}})
+    session.continue_execution(thread_id)
+    at_done = session.wait_for_stopped(timeout=30)
+    assert (at_done["status"], at_done["reason"], at_done["line"]) == ("stopped", "breakpoint", 4)
+    status = session.get_status()
+    assert status["alive"] is True
+    assert status["debugger_output"] == "i=0 total=0\ni=1 total=0\ni=2 total=1\n"
+
+    # Step, look at the stack without calling wait_for_stopped, and
+    # continue.  The stop of the step was never collected, and the next
+    # wait must not report it as if it had just happened.
+    session.step_over(thread_id)
+    _wait_until_paused_at(session, thread_id, 5)
+    session.continue_execution(thread_id)
+    assert session.wait_for_stopped(timeout=60) == {"status": "exited", "return_code": 0}
+
+    status = _status_after_exit(session)
+    assert status["stdout"] == "3\n"
+    assert status["debugger_output"].endswith("i=2 total=1\n")
+
+
+def test_a_debuggee_that_runs_a_python_child_process_finishes(manager, tmp_path) -> None:
+    """debugpy must not hold the child back to wait for a debug connection that this client never makes."""
+    (tmp_path / "app.py").write_text(
+        "import subprocess\n"
+        "import sys\n"
+        "out = subprocess.run([sys.executable, '-c', 'print(40 + 2)'], capture_output=True, text=True, check=True)\n"
+        "print('child said', out.stdout.strip())\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[3],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    first = session.wait_for_stopped(timeout=30)
+    assert (first["status"], first["line"]) == ("stopped", 3)
+
+    session.remove_breakpoints([3])
+    session.continue_execution(first["thread_id"])
+
+    assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"] == "child said 42\n"
+
+
+def test_status_polling_alone_returns_logpoint_messages(manager, tmp_path) -> None:
+    """A client that calls nothing but get_status sends no request that would read the debugger's messages."""
+    (tmp_path / "app.py").write_text("import time\nvalue = 41\ntime.sleep(30)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[1],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    first = session.wait_for_stopped(timeout=30)
+    session.add_breakpoints([2], options={2: {"logMessage": "value is next"}})
+    session.continue_execution(first["thread_id"])
+
+    deadline = time.monotonic() + 15
+    status = session.get_status()
+    while "debugger_output" not in status and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = session.get_status()
+
+    # The program is in its long sleep; the fixture ends it.
+    assert status["alive"] is True
+    assert status["debugger_output"] == "value is next\n"
+
+
+def test_a_resume_while_the_program_runs_is_refused_and_the_session_stays_usable(manager, tmp_path, monkeypatch) -> None:
+    """debugpy does not answer a `continue` for a running program, nor any request after it."""
+    monkeypatch.setattr("py_debug_mcp.server.session_manager.PAUSE_SETTLE_WAIT", 0.1)
+    (tmp_path / "app.py").write_text("import time\nn = 0\nwhile n < 60:\n    n += 1\n    time.sleep(0.01)\nprint('done', n)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[2, 6],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    thread_id = session.wait_for_stopped(timeout=30)["thread_id"]
+    session.continue_execution(thread_id)
+
+    # The loop takes more than half a second, so the program is running.
+    for resume in (session.continue_execution, session.step_over):
+        with pytest.raises(RuntimeError, match="The program is not paused"):
+            resume(thread_id)
+
+    # The breakpoint after the loop is still reported, and requests are still answered.
+    at_print = session.wait_for_stopped(timeout=30)
+    assert (at_print["status"], at_print["reason"], at_print["line"]) == ("stopped", "breakpoint", 6)
+    assert session.evaluate("n", at_print["frame_id"]) == "60"
+
+    session.continue_execution(thread_id)
+    assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
+    # The program has ended, so there is nothing to resume.
+    with pytest.raises(RuntimeError, match="The program is not paused"):
+        session.continue_execution(thread_id)
+
+
+def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("x = 1\nx += 10\nprint(x)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[2],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    # Find the paused thread without collecting the stop.
+    deadline = time.monotonic() + 15
+    threads = session.get_threads()["body"]["threads"]
+    while not threads and time.monotonic() < deadline:
+        time.sleep(0.05)
+        threads = session.get_threads()["body"]["threads"]
+    thread_id = threads[0]["id"]
+    _wait_until_paused_at(session, thread_id, 2)
+
+    with pytest.raises(RuntimeError, match="stepOver"):
+        session.step_over(thread_id + 999_999)
+
+    # debugpy rejected the step, so the program is where it was.
+    stop = session.wait_for_stopped(timeout=5)
+    assert (stop["status"], stop["reason"], stop["line"]) == ("stopped", "breakpoint", 2)
+
+    session.continue_execution(thread_id)
+    assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
+
+
+def test_a_goto_is_reported_once_and_not_again_after_a_resume(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("x = 1\nx += 10\nx += 100\nprint(x)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[2, 4],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    thread_id = session.wait_for_stopped(timeout=30)["thread_id"]
+    target = session.goto_targets(3)["body"]["targets"][0]["id"]
+
+    # The thread stays paused at the target, and the next wait says so.
+    session.goto(thread_id, target)
+    moved = session.wait_for_stopped(timeout=5)
+    assert (moved["status"], moved["reason"], moved["line"]) == ("stopped", "goto", 3)
+
+    # A second jump, this time not collected and followed at once by a
+    # resume.  The next stop is the breakpoint, reported once.
+    session.goto(thread_id, target)
+    session.continue_execution(thread_id)
+    at_print = session.wait_for_stopped(timeout=30)
+    assert (at_print["status"], at_print["reason"], at_print["line"]) == ("stopped", "breakpoint", 4)
+    assert session.wait_for_stopped(timeout=0.3) == {"status": "timeout"}
+    # Line 2 was skipped.
+    assert session.evaluate("x", at_print["frame_id"]) == "101"
+
+    session.continue_execution(thread_id)
+    assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}

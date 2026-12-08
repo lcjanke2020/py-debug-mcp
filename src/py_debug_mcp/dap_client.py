@@ -1,0 +1,561 @@
+"""Minimal DAP (Debug Adapter Protocol) client over TCP socket."""
+
+from __future__ import annotations
+
+import json
+import logging
+import socket
+import threading
+import time
+from collections import deque
+from contextlib import suppress
+from typing import Any, TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+logger = logging.getLogger(__name__)
+
+LOCAL_HOST = "127.0.0.1"
+DEFAULT_PORT = 5678
+# Upper bound for a single blocking send, and for a read when the caller
+# gives no deadline.
+IO_TIMEOUT = 30.0
+_HEADER_END = b"\r\n\r\n"
+_RECV_SIZE = 65536
+# How many reads one check for already-arrived data may make.  The bound
+# keeps a debuggee that floods the connection from holding the caller.
+_POLL_READS = 16
+_STOPPED_EVENT = "stopped"
+_CONTINUED_EVENT = "continued"
+# Events that say the program has ended.
+_END_EVENTS = frozenset({"terminated", "exited"})
+# Events that callers wait for.  They stay queued until a caller takes them.
+_AWAITED_EVENTS = frozenset({"initialized", _STOPPED_EVENT, _CONTINUED_EVENT}) | _END_EVENTS
+# How many other events (thread, module, process, ...) stay queued.  Nothing
+# reads them today; the bound stops a long session from accumulating them.
+EVENT_BACKLOG = 256
+# Characters of debugger output that are kept; see `DAPClient.output`.
+OUTPUT_TAIL_CHARS = 64 * 1024
+_OUTPUT_EVENT = "output"
+# Output categories that carry no text for the user.
+_HIDDEN_OUTPUT_CATEGORIES = frozenset({"telemetry"})
+
+
+class DAPClient:
+    def __init__(self, host: str = LOCAL_HOST, port: int = DEFAULT_PORT, debug: bool = False) -> None:
+        self.host = host
+        self.port = port
+        self.sock: socket.socket | None = None
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._event_queue: deque[dict[str, Any]] = deque()
+        self._response_queue: deque[dict[str, Any]] = deque()
+        # Bytes received but not yet parsed.  A read that times out part-way
+        # through a message leaves the partial frame here, so the next read
+        # resumes it instead of losing its place in the stream.
+        self._rx = bytearray()
+        # Text of `output` events, oldest first, and its total length.
+        self._output: deque[str] = deque()
+        self._output_size = 0
+        # Whether the last thing the debugger reported about execution was a
+        # stop; see `wait_until_paused`.
+        self._paused = False
+        self.debug = debug
+
+    def _require_sock(self) -> socket.socket:
+        """Return the socket, raising if not connected."""
+        if self.sock is None:
+            raise RuntimeError("Not connected — call connect() first")
+        return self.sock
+
+    def connect(self, timeout: float = 10.0) -> None:
+        self.sock = socket.create_connection((self.host, self.port), timeout=timeout)
+        self.sock.settimeout(IO_TIMEOUT)
+        self._rx.clear()
+
+    def disconnect(self) -> None:
+        if self.sock:
+            with suppress(Exception):
+                self.send_request("disconnect", {"terminateDebuggee": True})
+            self.sock.close()
+            self.sock = None
+
+    def _next_seq(self) -> int:
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
+    def send_request(self, command: str, arguments: dict[str, Any] | None = None) -> int:
+        seq = self._next_seq()
+        msg: dict[str, Any] = {
+            "seq": seq,
+            "type": "request",
+            "command": command,
+        }
+        if arguments is not None:
+            msg["arguments"] = arguments
+        self._send_message(msg)
+        return seq
+
+    def _send_message(self, msg: dict[str, Any]) -> None:
+        sock = self._require_sock()
+        body = json.dumps(msg).encode("utf-8")
+        header = f"Content-Length: {len(body)}\r\n\r\n".encode()
+        # Reads shorten the socket timeout to the caller's deadline, so set
+        # it again before every send.
+        sock.settimeout(IO_TIMEOUT)
+        sock.sendall(header + body)
+
+    def _read_message(self, deadline: float | None = None) -> dict[str, Any]:
+        """Read one DAP message from the socket.
+
+        Blocks until a complete message has arrived or *deadline* (a
+        ``time.monotonic()`` value) has passed, in which case it raises
+        ``TimeoutError``.  Bytes of an incomplete message stay buffered for
+        the next call.  Without a deadline each read waits up to
+        ``IO_TIMEOUT`` seconds.
+        """
+        sock = self._require_sock()
+        while True:
+            msg = self._next_buffered_message()
+            if msg is not None:
+                return msg
+            if deadline is None:
+                wait = IO_TIMEOUT
+            else:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise TimeoutError("Timed out waiting for a DAP message")
+            sock.settimeout(wait)
+            chunk = sock.recv(_RECV_SIZE)
+            if not chunk:
+                raise ConnectionError("DAP connection closed")
+            self._rx += chunk
+
+    def _next_buffered_message(self) -> dict[str, Any] | None:
+        """Take the next complete message from the receive buffer, if there is one.
+
+        Every message passes through here once, in the order the debugger
+        sent it.  A ``continued`` event says that the program has been set
+        running again, so a ``stopped`` event that came before it and that
+        no caller has taken describes a stop that is over.  Such events are
+        dropped here; a caller that asks for a stop gets the current one.
+
+        The same events say whether the program is paused now.
+        """
+        msg = self._take_buffered_message()
+        if msg is None:
+            return None
+        if self.debug:
+            self._log_debug_message(msg)
+        event = msg.get("event") if msg.get("type") == "event" else None
+        if event == _STOPPED_EVENT:
+            self._paused = True
+        elif event == _CONTINUED_EVENT:
+            self._drop_queued_events((_STOPPED_EVENT,))
+            # Without `allThreadsContinued` other threads may still be
+            # stopped, and a request to resume one of them is valid.
+            if (msg.get("body") or {}).get("allThreadsContinued"):
+                self._paused = False
+        elif event in _END_EVENTS:
+            self._paused = False
+        return msg
+
+    def _drop_queued_events(self, event_types: Collection[str]) -> int:
+        kept = [msg for msg in self._event_queue if msg.get("event") not in event_types]
+        dropped = len(self._event_queue) - len(kept)
+        self._event_queue = deque(kept)
+        return dropped
+
+    def _take_buffered_message(self) -> dict[str, Any] | None:
+        """Remove and return the first complete message in the receive buffer, if any."""
+        header_end = self._rx.find(_HEADER_END)
+        if header_end < 0:
+            return None
+        content_length = self._parse_content_length(bytes(self._rx[:header_end]))
+        body_start = header_end + len(_HEADER_END)
+        body_end = body_start + content_length
+        if len(self._rx) < body_end:
+            return None
+        body = bytes(self._rx[body_start:body_end])
+        del self._rx[:body_end]
+        msg: dict[str, Any] = json.loads(body.decode("utf-8"))
+        return msg
+
+    def _parse_content_length(self, header_data: bytes) -> int:
+        """Extract Content-Length from DAP headers."""
+        headers = header_data.decode("utf-8")
+        for line in headers.split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                return int(line.split(":", 1)[1].strip())
+        raise ValueError(f"No Content-Length in DAP headers: {headers!r}")
+
+    def _log_debug_message(self, msg: dict[str, Any]) -> None:
+        """Log a DAP message for debugging."""
+        msg_type = msg.get("type", "?")
+        if msg_type == "event":
+            logger.debug("[DAP] <<< event: %s", msg.get("event"))
+        elif msg_type == "response":
+            logger.debug("[DAP] <<< response: %s success=%s", msg.get("command"), msg.get("success"))
+        else:
+            logger.debug("[DAP] <<< %s: %s", msg_type, msg.get("command", msg.get("event", "?")))
+
+    def wait_for_response(self, seq: int, timeout: float = 30.0) -> dict[str, Any]:
+        """Read messages until we get the response matching our request seq."""
+        deadline = time.monotonic() + timeout
+        # Check queued responses first
+        for msg in list(self._response_queue):
+            if msg.get("request_seq") == seq:
+                self._response_queue.remove(msg)
+                return msg
+
+        while True:
+            try:
+                msg = self._read_message(deadline)
+            except TimeoutError:
+                break
+            if msg["type"] == "response" and msg.get("request_seq") == seq:
+                return msg
+            self._park(msg)
+
+        raise TimeoutError(f"Timed out waiting for response to seq {seq}")
+
+    def wait_for_event(self, event_type: str, timeout: float = 30.0) -> dict[str, Any] | None:
+        """Read messages until we get the specified event type."""
+        return self.wait_for_any_event((event_type,), timeout=timeout)
+
+    def wait_for_any_event(self, event_types: Collection[str], timeout: float = 30.0) -> dict[str, Any] | None:
+        """Read messages until an event of one of *event_types* arrives.
+
+        Returns the event, or None when *timeout* passes first.  Events
+        that have already arrived are considered first, oldest first, so a
+        *timeout* of 0 checks for an event without waiting.
+        """
+        deadline = time.monotonic() + timeout
+        self._read_arrived()
+        for msg in list(self._event_queue):
+            if msg.get("event") in event_types:
+                self._event_queue.remove(msg)
+                return msg
+
+        while True:
+            try:
+                msg = self._read_message(deadline)
+            except TimeoutError:
+                return None
+            if msg["type"] == "event" and msg.get("event") in event_types:
+                return msg
+            self._park(msg)
+
+    def discard_events(self, *event_types: str) -> int:
+        """Forget the events of *event_types* that have arrived and that no caller has taken.
+
+        Returns how many were dropped.
+        """
+        self._read_arrived()
+        return self._drop_queued_events(event_types)
+
+    def wait_until_paused(self, timeout: float) -> bool:
+        """Read until the debugger has reported a stop that no later event has ended.
+
+        Returns False when *timeout* passes first.  Nothing is taken: the
+        ``stopped`` event stays queued for the caller that collects it.
+        """
+        deadline = time.monotonic() + timeout
+        self._read_arrived()
+        while not self._paused:
+            try:
+                self._park(self._read_message(deadline))
+            except TimeoutError:
+                return False
+        return True
+
+    def poll(self) -> None:
+        """Take in the messages that have already arrived, without waiting for more.
+
+        `output` only returns text from messages that have been read.  A
+        caller that sends no request calls this first.  It does nothing
+        when the connection is closed or fails.
+        """
+        if self.sock is None:
+            return
+        with suppress(OSError):
+            self._read_arrived()
+
+    def output(self) -> str:
+        """Return the end of the text that the debugger sent in ``output`` events.
+
+        debugpy reports logpoint messages this way and in no other: they
+        are not written to the debuggee's stdout.  At most
+        ``OUTPUT_TAIL_CHARS`` characters are kept.  Text is taken from the
+        messages read so far; see `poll`.
+        """
+        with self._lock:
+            return "".join(self._output)[-OUTPUT_TAIL_CHARS:]
+
+    def _read_arrived(self) -> None:
+        """Queue every message that has already arrived, without waiting for more."""
+        sock = self._require_sock()
+        sock.settimeout(0)
+        try:
+            for _ in range(_POLL_READS):
+                chunk = sock.recv(_RECV_SIZE)
+                if not chunk:
+                    # Closed by the peer.  The next blocking read reports
+                    # that; what arrived before the close is still delivered.
+                    break
+                self._rx += chunk
+        except BlockingIOError:
+            # Nothing more has arrived.
+            pass
+        finally:
+            sock.settimeout(IO_TIMEOUT)
+        while (msg := self._next_buffered_message()) is not None:
+            self._park(msg)
+
+    def _park(self, msg: dict[str, Any]) -> None:
+        """Keep a message that the current caller is not waiting for."""
+        if msg["type"] == "response":
+            self._response_queue.append(msg)
+        elif msg["type"] != "event":
+            return
+        elif msg.get("event") == _OUTPUT_EVENT:
+            self._record_output(msg.get("body") or {})
+        else:
+            self._event_queue.append(msg)
+            if len(self._event_queue) > EVENT_BACKLOG:
+                self._drop_oldest_unawaited_event()
+
+    def _drop_oldest_unawaited_event(self) -> None:
+        for queued in self._event_queue:
+            if queued.get("event") not in _AWAITED_EVENTS:
+                self._event_queue.remove(queued)
+                return
+
+    def _record_output(self, body: dict[str, Any]) -> None:
+        text = body.get("output")
+        if body.get("category") in _HIDDEN_OUTPUT_CATEGORIES or not isinstance(text, str) or not text:
+            return
+        text = text[-OUTPUT_TAIL_CHARS:]
+        with self._lock:
+            self._output.append(text)
+            self._output_size += len(text)
+            while self._output_size - len(self._output[0]) >= OUTPUT_TAIL_CHARS:
+                self._output_size -= len(self._output.popleft())
+
+    # --- High-level DAP commands ---
+
+    def initialize(self) -> dict[str, Any]:
+        seq = self.send_request(
+            "initialize",
+            {
+                "clientID": "py-debug-mcp",
+                "clientName": "py-debug-mcp",
+                "adapterID": "python",
+                "pathFormat": "path",
+                "linesStartAt1": True,
+                "columnsStartAt1": True,
+                "supportsRunInTerminalRequest": False,
+            },
+        )
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP initialize failed: {resp}")
+        return resp
+
+    def begin_attach(self) -> int:
+        """Send attach request. Response is deferred until after configurationDone.
+
+        Returns the request seq number (not used — response arrives asynchronously).
+        The correct DAP flow for debugpy --listen --wait-for-client is:
+          initialize → begin_attach → setBreakpoints → configurationDone
+        """
+        return self.send_request("attach", {"justMyCode": False})
+
+    def set_breakpoints(
+        self,
+        source_path: str,
+        lines: list[int],
+        breakpoint_options: dict[int, dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Set breakpoints in a source file.
+
+        *breakpoint_options* is an optional mapping from line number to DAP
+        breakpoint properties (``condition``, ``hitCondition``, ``logMessage``).
+        Lines not present in the mapping get plain breakpoints.
+        """
+        opts = breakpoint_options or {}
+        bp_list: list[dict[str, Any]] = []
+        for ln in lines:
+            bp: dict[str, Any] = {"line": ln}
+            if ln in opts:
+                bp.update(opts[ln])
+            bp_list.append(bp)
+
+        seq = self.send_request(
+            "setBreakpoints",
+            {
+                "source": {"path": source_path},
+                "breakpoints": bp_list,
+            },
+        )
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP setBreakpoints failed: {resp}")
+        return resp
+
+    def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
+        """Set exception breakpoints.
+
+        Common filters for debugpy: ``"raised"`` (break on all raised exceptions),
+        ``"uncaught"`` (break only on uncaught exceptions), ``"userUnhandled"``.
+        """
+        seq = self.send_request(
+            "setExceptionBreakpoints",
+            {"filters": filters},
+        )
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP setExceptionBreakpoints failed: {resp}")
+        return resp
+
+    def set_variable(
+        self,
+        variables_reference: int,
+        name: str,
+        value: str,
+    ) -> dict[str, Any]:
+        """Set a variable's value in the given scope/container."""
+        seq = self.send_request(
+            "setVariable",
+            {
+                "variablesReference": variables_reference,
+                "name": name,
+                "value": value,
+            },
+        )
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP setVariable failed: {resp}")
+        return resp
+
+    def pause(self, thread_id: int) -> dict[str, Any]:
+        """Pause (break into) a running thread."""
+        seq = self.send_request("pause", {"threadId": thread_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP pause failed: {resp}")
+        return resp
+
+    def goto_targets(self, source_path: str, line: int) -> dict[str, Any]:
+        """Get available goto targets for a source location."""
+        seq = self.send_request(
+            "gotoTargets",
+            {"source": {"path": source_path}, "line": line},
+        )
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP gotoTargets failed: {resp}")
+        return resp
+
+    def goto(self, thread_id: int, target_id: int) -> dict[str, Any]:
+        """Jump execution to a goto target."""
+        seq = self.send_request(
+            "goto",
+            {"threadId": thread_id, "targetId": target_id},
+        )
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP goto failed: {resp}")
+        return resp
+
+    def configuration_done(self) -> dict[str, Any]:
+        seq = self.send_request("configurationDone")
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP configurationDone failed: {resp}")
+        return resp
+
+    def continue_execution(self, thread_id: int) -> dict[str, Any]:
+        seq = self.send_request("continue", {"threadId": thread_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP continue failed: {resp}")
+        return resp
+
+    def step_over(self, thread_id: int) -> dict[str, Any]:
+        """Send DAP 'next' request (step over current line)."""
+        seq = self.send_request("next", {"threadId": thread_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP next (stepOver) failed: {resp}")
+        return resp
+
+    def step_in(self, thread_id: int) -> dict[str, Any]:
+        """Send DAP 'stepIn' request (step into function call)."""
+        seq = self.send_request("stepIn", {"threadId": thread_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP stepIn failed: {resp}")
+        return resp
+
+    def step_out(self, thread_id: int) -> dict[str, Any]:
+        """Send DAP 'stepOut' request (step out of current function)."""
+        seq = self.send_request("stepOut", {"threadId": thread_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP stepOut failed: {resp}")
+        return resp
+
+    def stack_trace(self, thread_id: int) -> dict[str, Any]:
+        seq = self.send_request(
+            "stackTrace",
+            {
+                "threadId": thread_id,
+                "startFrame": 0,
+                "levels": 20,
+            },
+        )
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP stackTrace failed: {resp}")
+        return resp
+
+    def scopes(self, frame_id: int) -> dict[str, Any]:
+        seq = self.send_request("scopes", {"frameId": frame_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP scopes failed: {resp}")
+        return resp
+
+    def evaluate(self, expression: str, frame_id: int) -> dict[str, Any]:
+        seq = self.send_request(
+            "evaluate",
+            {
+                "expression": expression,
+                "frameId": frame_id,
+                "context": "repl",
+            },
+        )
+        resp = self.wait_for_response(seq, timeout=15)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP evaluate failed: {resp}")
+        return resp
+
+    def threads(self) -> dict[str, Any]:
+        """Request the list of active threads from the debuggee."""
+        seq = self.send_request("threads")
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP threads failed: {resp}")
+        return resp
+
+    def variables(self, variables_reference: int) -> dict[str, Any]:
+        """Request variables for a given variables reference (scope or compound variable)."""
+        seq = self.send_request("variables", {"variablesReference": variables_reference})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP variables failed: {resp}")
+        return resp

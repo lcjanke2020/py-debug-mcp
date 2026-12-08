@@ -1,0 +1,130 @@
+"""Unit tests for DebugSession startup: the connect timeout and failure cleanup.
+
+The subprocess and the DAP connection are replaced with mocks so these
+tests exercise only the startup path, without starting debugpy.
+"""
+
+import subprocess
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from py_debug_mcp.server.session_manager import DEFAULT_CONNECT_TIMEOUT, DebugSession, SessionManager
+
+
+def _child_without_pipes() -> MagicMock:
+    child = MagicMock()
+    child.stdout = None
+    child.stderr = None
+    child.poll.return_value = None  # still running
+    return child
+
+
+class TestStartupFailureCleanup:
+    def test_child_is_terminated_when_dap_connect_fails(self) -> None:
+        child = _child_without_pipes()
+        manager = SessionManager()
+        with (
+            patch.object(subprocess, "Popen", return_value=child) as popen,
+            patch.object(DebugSession, "_connect_dap", side_effect=ConnectionRefusedError("refused")),
+            pytest.raises(ConnectionRefusedError, match="refused"),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+        assert popen.call_count == 1
+        child.terminate.assert_called_once_with()
+
+    def test_child_and_dap_connection_are_closed_when_dap_setup_fails(self) -> None:
+        child = _child_without_pipes()
+        dap = MagicMock()
+        dap.initialize.side_effect = RuntimeError("DAP initialize failed")
+        manager = SessionManager()
+        with (
+            patch.object(subprocess, "Popen", return_value=child),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+            pytest.raises(RuntimeError, match="DAP initialize failed"),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+        dap.disconnect.assert_called_once_with()
+        child.terminate.assert_called_once_with()
+
+    def test_failed_session_is_not_registered(self) -> None:
+        child = _child_without_pipes()
+        manager = SessionManager()
+        with (
+            patch.object(subprocess, "Popen", return_value=child),
+            patch.object(DebugSession, "_connect_dap", side_effect=ConnectionRefusedError("refused")),
+            pytest.raises(ConnectionRefusedError),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+        # Nothing is left for shutdown to clean up, and the child was not signalled twice.
+        manager.terminate_all()
+        child.terminate.assert_called_once_with()
+
+
+class TestConnectTimeout:
+    def test_gives_up_at_the_connect_timeout_and_says_how_to_extend_it(self) -> None:
+        child = _child_without_pipes()
+        dap = MagicMock()
+        dap.connect.side_effect = ConnectionRefusedError(111, "Connection refused")
+        manager = SessionManager()
+        started = time.monotonic()
+        with (
+            patch.object(subprocess, "Popen", return_value=child),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+            pytest.raises(TimeoutError, match=r"within 0\.3 s.*still running.*`connect_timeout`") as raised,
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[], connect_timeout=0.3)
+
+        assert 0.3 <= time.monotonic() - started < 5
+        assert isinstance(raised.value.__cause__, ConnectionRefusedError)
+        assert dap.connect.call_count >= 2
+        child.terminate.assert_called_once_with()
+
+    def test_keeps_trying_until_debugpy_listens(self) -> None:
+        child = _child_without_pipes()
+        dap = MagicMock()
+        dap.connect.side_effect = [ConnectionRefusedError(), ConnectionRefusedError(), None]
+        manager = SessionManager()
+        with (
+            patch.object(subprocess, "Popen", return_value=child),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+        ):
+            session = manager.create_session(script="demo.py", breakpoint_lines=[], runner=[], connect_timeout=5)
+
+        assert dap.connect.call_count == 3
+        assert manager.get_session(session.session_id) is session
+
+    def test_default_allows_for_a_slow_runner(self) -> None:
+        assert DEFAULT_CONNECT_TIMEOUT >= 30
+
+    def test_stops_at_once_when_the_process_exits_before_listening(self) -> None:
+        child = _child_without_pipes()
+        child.poll.return_value = 2
+        child.returncode = 2
+        dap = MagicMock()
+        manager = SessionManager()
+        started = time.monotonic()
+        with (
+            patch.object(subprocess, "Popen", return_value=child),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+            pytest.raises(RuntimeError, match="exited with code 2 before debugpy accepted a connection"),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[], connect_timeout=30)
+
+        assert time.monotonic() - started < 5
+        dap.connect.assert_not_called()
+
+    @pytest.mark.parametrize("bad", [0, -1.5])
+    def test_rejects_a_connect_timeout_that_is_not_positive(self, bad: float) -> None:
+        manager = SessionManager()
+        with (
+            patch.object(subprocess, "Popen") as popen,
+            pytest.raises(ValueError, match="`connect_timeout` must be greater than 0"),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[], connect_timeout=bad)
+
+        popen.assert_not_called()

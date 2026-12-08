@@ -1,0 +1,701 @@
+"""py-debug-mcp server for DAP session management.
+
+Exposes debugpy/DAP debugging sessions as structured MCP (Model Context
+Protocol) tools so any MCP-compatible client or AI agent can drive a
+Python debugger natively.
+
+Uses SSE transport so that debug sessions survive independently of any
+particular client connection.
+
+The tool handlers are thin wrappers that validate input, call the shared
+service layer, and return structured results.
+"""
+
+import atexit
+import logging
+import os
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from py_debug_mcp.server import DEFAULT_PORT
+from py_debug_mcp.server import service
+from py_debug_mcp.server.session_manager import SessionManager
+
+logger = logging.getLogger(__name__)
+
+
+def create_mcp_server(  # noqa: C901 — complexity from tool registrations in one closure
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_PORT,
+    manager: SessionManager | None = None,
+) -> FastMCP:
+    """Build and return the MCP server with all tools registered.
+
+    The *manager* parameter enables dependency injection: pass a mock
+    SessionManager in tests, or omit it to get a real one in production.
+    The manager instance is captured by closure — no global mutable state.
+    """
+    mgr = manager or SessionManager()
+
+    mcp = FastMCP(
+        name="py-debug-mcp",
+        instructions=(
+            "DAP session management for general-purpose Python debugging. "
+            "Use these tools to launch any Python program (test files, scripts, "
+            "or `python -m module` invocations) under debugpy, set breakpoints, "
+            "step through code, evaluate expressions, and inspect runtime state. "
+            "When debugging a Playwright test, `get_page_state` additionally "
+            "exposes the live browser page; for non-Playwright sessions it "
+            "reports `available: false` and the other tools work the same."
+        ),
+        host=host,
+        port=port,
+    )
+
+    # -----------------------------------------------------------------
+    # Tool definitions — thin wrappers around the service layer
+    # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def health_check() -> dict[str, Any]:
+        """Check if the py-debug-mcp server is running and healthy."""
+        return await service.health_check()
+
+    @mcp.tool()
+    async def create_session(
+        breakpoint_lines: list[int],
+        test_file: str | None = None,
+        pytest_args: list[str] | None = None,
+        primary_file: str | None = None,
+        module: str | None = None,
+        script: str | None = None,
+        args: list[str] | None = None,
+        cwd: str | None = None,
+        runner: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        env_file: str | None = None,
+        python_executable: str | None = None,
+        connect_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Create a new debug session.
+
+        Launches a Python program under debugpy, connects the DAP client,
+        and sets breakpoints at the specified line numbers.  Returns a
+        session_id for use with all other tools, and under `data` the
+        same `breakpoints` and `results` that `add_breakpoints` returns,
+        so a breakpoint that debugpy moved or could not verify is visible
+        at once.
+
+        **Three calling styles are supported:**
+
+        1. *General-purpose script*: pass `script="path/to/program.py"`
+           (and optional `args`).  `primary_file` defaults to `script`.
+
+        2. *General-purpose module*: pass `module="myapp"` and
+           `primary_file="src/myapp/handler.py"` (the source file your
+           breakpoints live in).  Use `args` for module arguments.
+
+        3. *Pytest shorthand*: pass `test_file=` and optional
+           `pytest_args=`.  Internally maps to `module="pytest"`.  If
+           neither `module` nor `script` is set, this is the default.
+
+        Other parameters:
+          - `cwd`: working directory for the launched process.  Relative
+            `script`, `primary_file`, `test_file` and `env_file` paths,
+            and relative `file` paths given to the breakpoint tools
+            later, are taken from it.
+          - `runner`: command prefix (default `["uv", "run", "--"]`).
+            Pass `runner=[]` to skip uv entirely and invoke
+            `python_executable` directly.
+          - `python_executable`: interpreter token used to invoke
+            debugpy (default `"python"`).  Combine with `runner=[]` to
+            target a non-uv venv, e.g.
+            `python_executable="/path/to/.venv/bin/python"` or
+            `python_executable="python3.12"`.
+          - `env`: extra environment variables (merged on top of os.environ)
+          - `env_file`: path to a dotenv-format (`KEY=VALUE` per line)
+            file whose entries are loaded into the debuggee's
+            environment.  When both `env_file` and `env` are
+            supplied, `env` overrides matching keys (so per-call
+            overrides layer on top of the file).  The file must
+            exist; missing files raise an error rather than being
+            silently ignored.  Blank entries (`KEY` or `KEY=`) are
+            ignored rather than used to shadow inherited environment
+            variables with empty strings.
+          - `connect_timeout`: seconds to wait for debugpy to start
+            listening (default 30).  Raise it when the runner is slow to
+            start, for example a first `uv run` that has to build the
+            environment.
+          - `pytest_args`: **deprecated**; use `args=` with `module="pytest"`
+
+        Only the launched program is debugged.  A Python process that the
+        program starts itself, through `subprocess` or `multiprocessing`
+        for example, runs without the debugger.
+
+        Note: passing `pytest_args` together with `module` or `script` is
+        an error.  Passing both `test_file` and `script` is an error
+        (use `primary_file` instead of `test_file` in script mode).
+        """
+        return await service.create_session(
+            manager=mgr,
+            test_file=test_file,
+            breakpoint_lines=breakpoint_lines,
+            pytest_args=pytest_args,
+            primary_file=primary_file,
+            module=module,
+            script=script,
+            args=args,
+            cwd=cwd,
+            runner=runner,
+            env=env,
+            env_file=env_file,
+            python_executable=python_executable,
+            connect_timeout=connect_timeout,
+        )
+
+    @mcp.tool()
+    async def terminate_session(session_id: str) -> dict[str, Any]:
+        """Terminate a debug session and clean up its subprocess."""
+        return await service.terminate_session(
+            manager=mgr,
+            session_id=session_id,
+        )
+
+    @mcp.tool()
+    async def get_status(session_id: str) -> dict[str, Any]:
+        """Get the status of a debug session including subprocess health.
+
+        Returns whether the process is alive, and on exit includes
+        return code, stdout, and stderr.
+
+        `debugger_output` holds the end of what the debugger itself
+        reported, when there is any.  Logpoint messages arrive there and
+        not in `stdout`.  It is returned while the program runs as well as
+        after it has ended.
+        """
+        return await service.get_status(
+            manager=mgr,
+            session_id=session_id,
+        )
+
+    @mcp.tool()
+    async def wait_for_stopped(
+        session_id: str,
+        timeout: float = 60.0,  # noqa: ASYNC109 — DAP poll timeout, not asyncio
+    ) -> dict[str, Any]:
+        """Wait until the program stops, ends, or the timeout passes.
+
+        Long-polls the debugger.  `data.status` says what happened:
+
+        - `"stopped"`: execution is paused.  `reason` is why (`breakpoint`,
+          `step`, `exception`, `pause`, ...).  `thread_id` and `frame_id`
+          identify where; `file`, `line` and `function` describe that
+          frame.  Use `frame_id` with `evaluate_expression`, `get_scopes`
+          and the other frame tools.  `primary_frame_id` is the frame in
+          the session's primary file; it equals `frame_id` unless
+          execution stopped in another file, and is the one to pass to
+          `get_page_state`.
+        - `"exited"`: the program has ended.  `return_code` is its exit
+          code, or null if the process had not finished yet; `get_status`
+          has the output.  Every later call returns this at once.
+        - `"timeout"`: neither happened within `timeout` seconds; the
+          program is still running.  Call this again to keep waiting, or
+          `pause` to interrupt the program.  `continue_execution` and the
+          step tools fail while the program is running.
+
+        A `timeout` of 0 does not wait: it reports a stop or an exit that
+        has already happened, and `"timeout"` otherwise.
+
+        Call this after every request that sets the program running again.
+        A stop that was not collected before the next `continue_execution`
+        or step is dropped and is not reported by a later call.
+
+        If watch expressions are configured, their values in the stopped
+        frame are included under `watches` when the status is `"stopped"`.
+        """
+        result = await service.wait_for_stopped(
+            manager=mgr,
+            session_id=session_id,
+            timeout=timeout,
+        )
+        return result
+
+    @mcp.tool()
+    async def get_page_state(
+        session_id: str,
+        frame_id: int,
+    ) -> dict[str, Any]:
+        """Get browser page state when a Playwright page is available.
+
+        For Playwright sessions, returns the page URL, title, and visible
+        text content (with `available: True`).  For non-Playwright debug
+        sessions (plain scripts, REST servers, etc.), returns
+        `{"available": False, "message": "..."}` — the rest of the
+        debugger still works normally.
+
+        Pass the `primary_frame_id` from a previous `wait_for_stopped`
+        call: that is the test's own frame, where `page` is in scope.
+        """
+        return await service.get_page_state(
+            manager=mgr,
+            session_id=session_id,
+            frame_id=frame_id,
+        )
+
+    @mcp.tool()
+    async def get_threads(session_id: str) -> dict[str, Any]:
+        """Get the list of active threads in the debug session."""
+        return await service.get_threads(
+            manager=mgr,
+            session_id=session_id,
+        )
+
+    @mcp.tool()
+    async def get_stack_trace(
+        session_id: str,
+        thread_id: int,
+    ) -> dict[str, Any]:
+        """Get the current stack trace for a specific thread."""
+        return await service.get_stack_trace(
+            manager=mgr,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
+
+    @mcp.tool()
+    async def continue_execution(
+        session_id: str,
+        thread_id: int,
+    ) -> dict[str, Any]:
+        """Continue execution of a paused program.
+
+        The program has to be paused: call this after `wait_for_stopped`
+        has reported a stop.  While the program is running, or after it
+        has ended, the call fails with an error that says so.  After a
+        `"timeout"` from `wait_for_stopped`, wait again; do not call this.
+
+        Call `wait_for_stopped` afterwards for the next stop or the end of
+        the program.
+        """
+        return await service.continue_execution(
+            manager=mgr,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
+
+    @mcp.tool()
+    async def step_over(
+        session_id: str,
+        thread_id: int,
+    ) -> dict[str, Any]:
+        """Step over the current line (execute without entering functions).
+
+        The program has to be paused, as for `continue_execution`.  Call
+        `wait_for_stopped` afterwards for the new position.
+        """
+        return await service.step_over(
+            manager=mgr,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
+
+    @mcp.tool()
+    async def step_in(
+        session_id: str,
+        thread_id: int,
+    ) -> dict[str, Any]:
+        """Step into the function call on the current line.
+
+        The program has to be paused, as for `continue_execution`.  Call
+        `wait_for_stopped` afterwards for the new position.
+        """
+        return await service.step_in(
+            manager=mgr,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
+
+    @mcp.tool()
+    async def step_out(
+        session_id: str,
+        thread_id: int,
+    ) -> dict[str, Any]:
+        """Step out of the current function.
+
+        The program has to be paused, as for `continue_execution`.  Call
+        `wait_for_stopped` afterwards for the new position.
+        """
+        return await service.step_out(
+            manager=mgr,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
+
+    @mcp.tool()
+    async def evaluate_expression(
+        session_id: str,
+        expression: str,
+        frame_id: int,
+    ) -> dict[str, Any]:
+        """Evaluate a Python expression in the debug frame context.
+
+        Useful for inspecting variables, checking page state, or running
+        arbitrary Python code in the debuggee's stack frame.
+        """
+        return await service.evaluate(
+            manager=mgr,
+            session_id=session_id,
+            expression=expression,
+            frame_id=frame_id,
+        )
+
+    # -----------------------------------------------------------------
+    # Breakpoint management
+    # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def add_breakpoints(
+        session_id: str,
+        lines: list[int],
+        conditions: dict[str, str] | None = None,
+        hit_conditions: dict[str, str] | None = None,
+        log_messages: dict[str, str] | None = None,
+        file: str | None = None,
+    ) -> dict[str, Any]:
+        """Add breakpoints at the specified line numbers in an active session.
+
+        Merges the new lines with existing breakpoints and updates debugpy.
+        Returns:
+        - breakpoints: the requested lines of every file, keyed by absolute
+          file path.
+        - results: debugpy's answer for each line of the file that was
+          changed: `file`, `line` (as requested), `verified`, `bound_line`
+          (where debugpy placed the breakpoint) and sometimes `message`.
+          debugpy moves a breakpoint on a blank or comment line to code
+          nearby, so check `bound_line`.  `verified: false` means the
+          breakpoint will not stop anything, for example because the file
+          does not exist.
+
+        Optional per-line parameters (keyed by line number as string):
+        - conditions: Only stop when expression evaluates to true.
+          Example: {"15": "x > 100"}
+        - hit_conditions: Stop after N hits. Example: {"15": "3"}
+        - log_messages: Log a message instead of stopping (logpoint).
+          Use {expr} for interpolation. Example: {"15": "x = {x}"}
+          Read the messages with `get_status` (`debugger_output`); they
+          are not written to the program's stdout.
+
+        Optional file parameter:
+        - file: Path to the source file containing the breakpoints.
+          Defaults to the session's primary file when omitted.  A relative
+          path is taken from the session's `cwd`.
+          Use this to set breakpoints in helper modules or other source files.
+        """
+        options: dict[int, dict[str, str]] = {}
+        if conditions:
+            for line_str, expr in conditions.items():
+                options.setdefault(int(line_str), {})["condition"] = expr
+        if hit_conditions:
+            for line_str, expr in hit_conditions.items():
+                options.setdefault(int(line_str), {})["hitCondition"] = expr
+        if log_messages:
+            for line_str, msg in log_messages.items():
+                options.setdefault(int(line_str), {})["logMessage"] = msg
+
+        return await service.add_breakpoints(
+            manager=mgr,
+            session_id=session_id,
+            lines=lines,
+            options=options or None,
+            file=file,
+        )
+
+    @mcp.tool()
+    async def remove_breakpoints(
+        session_id: str,
+        lines: list[int],
+        file: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove breakpoints at the specified line numbers from an active session.
+
+        Removes the given lines from existing breakpoints and updates debugpy.
+        Returns `breakpoints` and `results` as `add_breakpoints` does;
+        `results` covers the lines that remain in the changed file.
+
+        Optional file parameter:
+        - file: Path to the source file. Defaults to the session's primary
+          file when omitted.  A relative path is taken from the session's
+          `cwd`.
+        """
+        return await service.remove_breakpoints(
+            manager=mgr,
+            session_id=session_id,
+            lines=lines,
+            file=file,
+        )
+
+    @mcp.tool()
+    async def list_breakpoints(session_id: str) -> dict[str, Any]:
+        """List all current breakpoints for an active debug session.
+
+        Returns the line numbers where breakpoints are currently set,
+        keyed by absolute file path.
+        """
+        return await service.list_breakpoints(
+            manager=mgr,
+            session_id=session_id,
+        )
+
+    # -----------------------------------------------------------------
+    # Exception breakpoints
+    # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def set_exception_breakpoints(
+        session_id: str,
+        filters: list[str],
+    ) -> dict[str, Any]:
+        """Set exception breakpoint filters for an active debug session.
+
+        Controls when the debugger breaks on exceptions. Common filters:
+        - "raised": Break on ALL raised exceptions (including caught ones)
+        - "uncaught": Break only on uncaught exceptions
+        - "userUnhandled": Break on exceptions unhandled in user code
+
+        Pass an empty list to clear all exception breakpoints.
+        """
+        return await service.set_exception_breakpoints(
+            manager=mgr,
+            session_id=session_id,
+            filters=filters,
+        )
+
+    # -----------------------------------------------------------------
+    # Variable inspection
+    # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def get_scopes(
+        session_id: str,
+        frame_id: int,
+    ) -> dict[str, Any]:
+        """Get the variable scopes for a stack frame.
+
+        Returns the available scopes (e.g., Locals, Globals) for the given
+        frame. Each scope includes a variablesReference ID that can be passed
+        to get_variables to retrieve the actual variable names and values.
+        """
+        return await service.get_scopes(
+            manager=mgr,
+            session_id=session_id,
+            frame_id=frame_id,
+        )
+
+    @mcp.tool()
+    async def get_variables(
+        session_id: str,
+        variables_reference: int,
+    ) -> dict[str, Any]:
+        """Get variables within a scope or compound variable.
+
+        Pass a variablesReference from get_scopes to list variables in that
+        scope, or from a previous get_variables call to drill into nested
+        objects (dicts, lists, object attributes).
+        """
+        return await service.get_variables(
+            manager=mgr,
+            session_id=session_id,
+            variables_reference=variables_reference,
+        )
+
+    @mcp.tool()
+    async def set_variable(
+        session_id: str,
+        variables_reference: int,
+        name: str,
+        value: str,
+    ) -> dict[str, Any]:
+        """Set a variable's value at runtime in the debuggee.
+
+        Modifies the value of a variable within the scope or container
+        identified by variables_reference. The value is a string that
+        will be parsed by the debugger (e.g., "42", "'hello'", "True").
+
+        Use get_scopes and get_variables first to find the correct
+        variables_reference and variable name.
+        """
+        return await service.set_variable(
+            manager=mgr,
+            session_id=session_id,
+            variables_reference=variables_reference,
+            name=name,
+            value=value,
+        )
+
+    # -----------------------------------------------------------------
+    # Watch expressions
+    # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def add_watch(
+        session_id: str,
+        expression: str,
+    ) -> dict[str, Any]:
+        """Add a watch expression to the debug session.
+
+        Watch expressions are automatically evaluated each time execution
+        stops (included in wait_for_stopped results). They persist across
+        breakpoint hits until explicitly removed.
+        """
+        return await service.add_watch(
+            manager=mgr,
+            session_id=session_id,
+            expression=expression,
+        )
+
+    @mcp.tool()
+    async def remove_watch(
+        session_id: str,
+        expression: str,
+    ) -> dict[str, Any]:
+        """Remove a watch expression from the debug session."""
+        return await service.remove_watch(
+            manager=mgr,
+            session_id=session_id,
+            expression=expression,
+        )
+
+    @mcp.tool()
+    async def list_watches(session_id: str) -> dict[str, Any]:
+        """List all current watch expressions for a debug session."""
+        return await service.list_watches(
+            manager=mgr,
+            session_id=session_id,
+        )
+
+    @mcp.tool()
+    async def evaluate_watches(
+        session_id: str,
+        frame_id: int,
+    ) -> dict[str, Any]:
+        """Evaluate all watch expressions in the given frame.
+
+        Returns each expression with its current value. Errors in individual
+        expressions are captured as error strings, not propagated.
+
+        This is also called automatically as part of wait_for_stopped when
+        watch expressions are configured.
+        """
+        return await service.evaluate_watches(
+            manager=mgr,
+            session_id=session_id,
+            frame_id=frame_id,
+        )
+
+    # -----------------------------------------------------------------
+    # Execution control (pause / goto)
+    # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def pause(
+        session_id: str,
+        thread_id: int,
+    ) -> dict[str, Any]:
+        """Pause a running thread (break into executing code).
+
+        Use this when the debuggee is running (not stopped at a breakpoint)
+        to interrupt execution and inspect the current state. After pausing,
+        use wait_for_stopped to get the thread_id and frame_id.
+        """
+        return await service.pause(
+            manager=mgr,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
+
+    @mcp.tool()
+    async def goto_targets(
+        session_id: str,
+        line: int,
+        file: str | None = None,
+    ) -> dict[str, Any]:
+        """Get available goto targets for a line in a source file.
+
+        Returns a list of targets that execution can jump to. Each target
+        has an id that can be passed to the goto tool. Not all lines are
+        valid goto targets — the debugger determines which are reachable.
+
+        Optional file parameter:
+        - file: Path to the source file. Defaults to the session's primary
+          file when omitted.  A relative path is taken from the session's
+          `cwd`.
+        """
+        return await service.goto_targets(
+            manager=mgr,
+            session_id=session_id,
+            line=line,
+            file=file,
+        )
+
+    @mcp.tool()
+    async def goto(
+        session_id: str,
+        thread_id: int,
+        target_id: int,
+    ) -> dict[str, Any]:
+        """Jump execution to a specific goto target.
+
+        Use goto_targets first to get valid target IDs for a line.
+        This allows skipping or re-executing code by moving the
+        instruction pointer. Use with caution — it can cause unexpected
+        behavior if the program state doesn't match the target location.
+
+        The program has to be paused, as for `continue_execution`.  The
+        thread stays paused at the target.  `wait_for_stopped` then
+        reports the new position, with `reason` `goto`.
+        """
+        return await service.goto(
+            manager=mgr,
+            session_id=session_id,
+            thread_id=thread_id,
+            target_id=target_id,
+        )
+
+    return mcp
+
+
+def resolve_port(port: int | None) -> int:
+    """Return the port to listen on.
+
+    An explicit *port* wins, including 0, which asks the operating system
+    for a free port.  Otherwise the ``PY_DEBUG_MCP_PORT`` environment
+    variable is used, and the default port when that is not set.
+    """
+    if port is not None:
+        return port
+    return int(os.environ.get("PY_DEBUG_MCP_PORT", str(DEFAULT_PORT)))
+
+
+def run_server(
+    port: int | None = None,
+    host: str = "127.0.0.1",
+) -> None:
+    """Start the py-debug-mcp server over SSE transport."""
+    port = resolve_port(port)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [py-debug-mcp] %(message)s",
+    )
+
+    manager = SessionManager()
+    atexit.register(manager.terminate_all)
+    server = create_mcp_server(host=host, port=port, manager=manager)
+
+    logger.info(
+        "py-debug-mcp server starting on http://%s:%s (SSE transport)",
+        host,
+        port,
+    )
+    server.run(transport="sse")

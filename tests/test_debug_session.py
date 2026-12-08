@@ -1,0 +1,448 @@
+"""Unit tests for DebugSession operations.
+
+The debuggee process and the DAP client are mocks, so these tests cover
+what the session does with paths and with the debugger's answers without
+starting debugpy.  tests/test_debugpy_smoke.py covers a real session.
+"""
+
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, TYPE_CHECKING
+from unittest.mock import call, MagicMock, patch
+
+import pytest
+
+from py_debug_mcp.launch_config import LaunchConfig
+from py_debug_mcp.server.session_manager import DebugSession
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+
+def _running_child() -> MagicMock:
+    child = MagicMock()
+    child.stdout = None
+    child.stderr = None
+    child.poll.return_value = None  # still running
+    return child
+
+
+def _bind_as_requested(_path: str, lines: list[int], **_kwargs: Any) -> dict[str, Any]:
+    """Answer a setBreakpoints request the way debugpy does when every line is usable."""
+    return {"success": True, "body": {"breakpoints": [{"verified": True, "line": line} for line in lines]}}
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A session working directory that is not the server's working directory."""
+    server_cwd = tmp_path / "server"
+    project_dir = tmp_path / "project"
+    server_cwd.mkdir()
+    project_dir.mkdir()
+    monkeypatch.chdir(server_cwd)
+    return project_dir
+
+
+@pytest.fixture
+def dap() -> MagicMock:
+    client = MagicMock()
+    client.set_breakpoints.side_effect = _bind_as_requested
+    client.output.return_value = ""
+    client.wait_until_paused.return_value = True
+    return client
+
+
+@pytest.fixture
+def child() -> MagicMock:
+    return _running_child()
+
+
+@pytest.fixture
+def session(project: Path, dap: MagicMock, child: MagicMock) -> Iterator[DebugSession]:
+    """A started session for ``app.py`` in *project* with a breakpoint on line 3."""
+    with (
+        patch.object(subprocess, "Popen", return_value=child),
+        patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+    ):
+        yield DebugSession(LaunchConfig(script="app.py", cwd=str(project), runner=[]), breakpoint_lines=[3])
+
+
+def _stopped_event(reason: str = "breakpoint") -> dict[str, Any]:
+    return {"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": 1}}
+
+
+def _frame(frame_id: int, name: str, line: int, path: Path) -> dict[str, Any]:
+    return {"id": frame_id, "name": name, "line": line, "source": {"path": str(path)}}
+
+
+class TestBreakpointFilePaths:
+    def test_relative_file_is_taken_from_the_session_cwd(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        helpers = str(project / "helpers.py")
+        assert session.add_breakpoints([7], file="helpers.py")["breakpoints"][helpers] == [7]
+        assert dap.set_breakpoints.call_args.args[:2] == (helpers, [7])
+
+        assert helpers not in session.remove_breakpoints([7], file="helpers.py")["breakpoints"]
+        assert dap.set_breakpoints.call_args.args[:2] == (helpers, [])
+
+    def test_goto_targets_takes_a_relative_file_from_the_session_cwd(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        session.goto_targets(12, file="helpers.py")
+        dap.goto_targets.assert_called_once_with(str(project / "helpers.py"), 12)
+
+    def test_no_file_means_the_primary_file(self, session: DebugSession, project: Path) -> None:
+        assert session.add_breakpoints([9])["breakpoints"] == {str(project / "app.py"): [3, 9]}
+
+    def test_absolute_file_is_used_as_given(self, session: DebugSession, tmp_path: Path) -> None:
+        elsewhere = str(tmp_path / "lib" / "util.py")
+        assert session.add_breakpoints([4], file=elsewhere)["breakpoints"][elsewhere] == [4]
+
+
+class TestBreakpointResults:
+    def test_startup_breakpoints_carry_the_debugger_answer(self, session: DebugSession, project: Path) -> None:
+        app = str(project / "app.py")
+        assert session.startup_breakpoints() == {
+            "breakpoints": {app: [3]},
+            "results": [{"file": app, "line": 3, "verified": True, "bound_line": 3}],
+        }
+
+    def test_a_moved_breakpoint_reports_where_it_was_bound(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        app = str(project / "app.py")
+        dap.set_breakpoints.side_effect = None
+        dap.set_breakpoints.return_value = {"body": {"breakpoints": [{"verified": True, "line": 3}, {"verified": True, "line": 30}]}}
+
+        added = session.add_breakpoints([31])
+
+        # The table keeps the lines as requested, so the same numbers remove them again.
+        assert added["breakpoints"] == {app: [3, 31]}
+        assert added["results"] == [
+            {"file": app, "line": 3, "verified": True, "bound_line": 3},
+            {"file": app, "line": 31, "verified": True, "bound_line": 30},
+        ]
+
+    def test_an_unverified_breakpoint_reports_the_debugger_message(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.set_breakpoints.side_effect = None
+        dap.set_breakpoints.return_value = {
+            "body": {"breakpoints": [{"verified": False, "line": 1, "message": "Breakpoint in file that does not exist."}]},
+        }
+
+        added = session.add_breakpoints([1], file="/no/such/file.py")
+
+        assert added["results"] == [
+            {"file": "/no/such/file.py", "line": 1, "verified": False, "bound_line": 1, "message": "Breakpoint in file that does not exist."},
+        ]
+
+    def test_a_line_without_an_answer_is_reported_as_unverified(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        app = str(project / "app.py")
+        dap.set_breakpoints.side_effect = None
+        dap.set_breakpoints.return_value = {"body": {"breakpoints": [{"verified": True, "line": 3}]}}
+
+        added = session.add_breakpoints([8])
+
+        assert added["results"][1] == {"file": app, "line": 8, "verified": False, "bound_line": None}
+
+    def test_remove_reports_the_lines_that_remain(self, session: DebugSession, project: Path) -> None:
+        app = str(project / "app.py")
+        session.add_breakpoints([8])
+
+        removed = session.remove_breakpoints([3])
+
+        assert removed == {
+            "breakpoints": {app: [8]},
+            "results": [{"file": app, "line": 8, "verified": True, "bound_line": 8}],
+        }
+
+
+class TestBreakpointTables:
+    """What the session remembers must match what debugpy was last told."""
+
+    def test_a_failed_add_leaves_lines_and_options_as_they_were(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        app = str(project / "app.py")
+        session.add_breakpoints([5], options={5: {"condition": "x > 1"}})
+        dap.set_breakpoints.side_effect = TimeoutError("Timed out waiting for response")
+        with pytest.raises(TimeoutError):
+            session.add_breakpoints([9], options={9: {"logMessage": "n={n}"}})
+        dap.set_breakpoints.side_effect = _bind_as_requested
+
+        session.add_breakpoints([7])
+
+        # Line 9 and its logpoint were never accepted, so the next request does not carry them.
+        assert dap.set_breakpoints.call_args.args[:2] == (app, [3, 5, 7])
+        assert dap.set_breakpoints.call_args.kwargs == {"breakpoint_options": {5: {"condition": "x > 1"}}}
+
+    def test_a_failed_remove_keeps_the_line_and_its_condition(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        app = str(project / "app.py")
+        session.add_breakpoints([5], options={5: {"condition": "x > 1"}})
+        dap.set_breakpoints.side_effect = TimeoutError("Timed out waiting for response")
+        with pytest.raises(TimeoutError):
+            session.remove_breakpoints([5])
+        dap.set_breakpoints.side_effect = _bind_as_requested
+
+        session.add_breakpoints([7])
+
+        assert session.list_breakpoints() == {app: [3, 5, 7]}
+        assert dap.set_breakpoints.call_args.kwargs == {"breakpoint_options": {5: {"condition": "x > 1"}}}
+
+    def test_removing_a_line_forgets_its_options(self, session: DebugSession, dap: MagicMock) -> None:
+        session.add_breakpoints([5], options={5: {"condition": "x > 1"}})
+        session.remove_breakpoints([5])
+
+        session.add_breakpoints([5])
+
+        assert dap.set_breakpoints.call_args.kwargs == {"breakpoint_options": None}
+
+    def test_listing_is_safe_while_another_call_adds_and_removes_files(self, session: DebugSession) -> None:
+        """`list_breakpoints` runs without the DAP lock, next to add and remove calls in worker threads."""
+        for n in range(200):
+            session.add_breakpoints([1], file=f"keep{n}.py")
+        # Switch threads as often as possible, so the reader is interrupted mid-snapshot.
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        stop = threading.Event()
+
+        def churn() -> None:
+            n = 0
+            while not stop.is_set():
+                session.add_breakpoints([1], file=f"f{n % 50}.py")
+                session.remove_breakpoints([1], file=f"f{n % 50}.py")
+                n += 1
+
+        writer = threading.Thread(target=churn)
+        writer.start()
+        try:
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                assert len(session.list_breakpoints()) >= 201
+        finally:
+            stop.set()
+            writer.join()
+            sys.setswitchinterval(interval)
+
+
+class TestResume:
+    @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out"])
+    def test_a_resume_checks_for_a_pause_and_waits_until_debugpy_confirms_it(self, session: DebugSession, dap: MagicMock, method: str) -> None:
+        dap.reset_mock()
+
+        getattr(session, method)(1)
+
+        assert [name for name, _args, _kwargs in dap.mock_calls] == ["wait_until_paused", "discard_events", method, "wait_for_event"]
+        dap.wait_until_paused.assert_called_once_with(0.5)
+        # Only an earlier confirmation is discarded.  A stop that was never
+        # collected goes when the client reads the confirmation of this
+        # request, so it stays when debugpy rejects the request.
+        dap.discard_events.assert_called_once_with("continued")
+        getattr(dap, method).assert_called_once_with(1)
+        dap.wait_for_event.assert_called_once_with("continued", timeout=2.0)
+
+    @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out"])
+    def test_a_resume_is_refused_while_the_program_is_not_paused(self, session: DebugSession, dap: MagicMock, method: str) -> None:
+        dap.wait_until_paused.return_value = False
+
+        with pytest.raises(RuntimeError, match="The program is not paused"):
+            getattr(session, method)(1)
+
+        getattr(dap, method).assert_not_called()
+
+    def test_a_resume_is_refused_when_the_connection_has_ended(self, session: DebugSession, dap: MagicMock) -> None:
+        """debugpy closes the connection when the program has ended."""
+        dap.wait_until_paused.side_effect = ConnectionError("DAP connection closed")
+
+        with pytest.raises(RuntimeError, match="The program is not paused"):
+            session.continue_execution(1)
+
+        dap.continue_execution.assert_not_called()
+
+    def test_a_rejected_resume_does_not_wait_for_a_confirmation(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.reset_mock()
+        dap.step_over.side_effect = RuntimeError("DAP next (stepOver) failed")
+
+        with pytest.raises(RuntimeError, match="stepOver"):
+            session.step_over(999999)
+
+        dap.wait_for_event.assert_not_called()
+
+    def test_a_resume_succeeds_when_the_connection_ends_before_it_is_confirmed(self, session: DebugSession, dap: MagicMock) -> None:
+        """The program can run to its end, and debugpy can close the connection, right after the request."""
+        dap.continue_execution.return_value = {"success": True}
+        dap.wait_for_event.side_effect = ConnectionError("DAP connection closed")
+
+        assert session.continue_execution(1) == {"success": True}
+
+    def test_pause_keeps_queued_events(self, session: DebugSession, dap: MagicMock) -> None:
+        session.pause(1)
+
+        dap.discard_events.assert_not_called()
+
+
+class TestGoto:
+    def test_goto_returns_when_the_stop_at_the_target_has_arrived(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.reset_mock()
+        dap.goto.return_value = {"success": True}
+
+        assert session.goto(1, 4) == {"success": True}
+
+        # debugpy confirms the jump with `continued` and then reports the
+        # stop.  The stop is waited for and left queued.
+        assert dap.mock_calls == [
+            call.wait_until_paused(0.5),
+            call.discard_events("continued"),
+            call.goto(1, 4),
+            call.wait_for_event("continued", timeout=2.0),
+            call.wait_until_paused(2.0),
+        ]
+
+    def test_goto_is_refused_while_the_program_is_not_paused(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.wait_until_paused.return_value = False
+
+        with pytest.raises(RuntimeError, match="The program is not paused"):
+            session.goto(1, 4)
+
+        dap.goto.assert_not_called()
+
+    def test_goto_does_not_wait_for_a_stop_that_debugpy_did_not_announce(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.reset_mock()
+        dap.wait_for_event.return_value = None
+
+        session.goto(1, 4)
+
+        dap.wait_until_paused.assert_called_once_with(0.5)
+
+
+class TestStatus:
+    def test_debugger_output_is_reported_while_the_program_runs(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.output.return_value = "x" * 2500 + "n=3\n"
+
+        status = session.get_status()
+
+        assert status["alive"] is True
+        assert len(status["debugger_output"]) == 2000
+        assert status["debugger_output"].endswith("n=3\n")
+
+    def test_no_debugger_output_is_reported_when_there_is_none(self, session: DebugSession) -> None:
+        assert "debugger_output" not in session.get_status()
+
+    def test_status_takes_in_what_the_debugger_has_sent_before_it_reads_the_output(self, session: DebugSession, dap: MagicMock) -> None:
+        """A client that only polls the status sends no request that would read the connection."""
+        dap.reset_mock()
+
+        session.get_status()
+
+        assert [name for name, _args, _kwargs in dap.mock_calls] == ["poll", "output"]
+
+    def test_status_does_not_wait_for_a_call_that_holds_the_connection(self, session: DebugSession, dap: MagicMock) -> None:
+        """A long `wait_for_stopped` holds the lock, and reads the connection itself."""
+        dap.reset_mock()
+        dap.output.return_value = "n=3\n"
+        entered, release = threading.Event(), threading.Event()
+
+        def long_wait(*_args: Any, **_kwargs: Any) -> None:
+            entered.set()
+            release.wait(timeout=10)
+
+        dap.wait_for_any_event.side_effect = long_wait
+        waiter = threading.Thread(target=session.wait_for_stopped, kwargs={"timeout": 5})
+        waiter.start()
+        try:
+            assert entered.wait(timeout=10)
+            assert session.get_status()["debugger_output"] == "n=3\n"
+            dap.poll.assert_not_called()
+        finally:
+            release.set()
+            waiter.join(timeout=10)
+
+
+class TestWaitForStopped:
+    def test_reports_the_frame_where_execution_stopped(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        """Stopped in a helper called from the primary file: both frames are reported."""
+        dap.wait_for_any_event.return_value = _stopped_event()
+        dap.stack_trace.return_value = {
+            "body": {
+                "stackFrames": [
+                    _frame(22, "score", 2, project / "helper.py"),
+                    _frame(3, "<module>", 3, project / "app.py"),
+                ],
+            },
+        }
+
+        assert session.wait_for_stopped(timeout=5) == {
+            "status": "stopped",
+            "reason": "breakpoint",
+            "thread_id": 1,
+            "frame_id": 22,
+            "primary_frame_id": 3,
+            "file": str(project / "helper.py"),
+            "line": 2,
+            "function": "score",
+        }
+        dap.wait_for_any_event.assert_called_once_with(("stopped", "terminated", "exited"), timeout=5)
+
+    def test_both_frame_ids_are_equal_for_a_stop_in_the_primary_file(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        dap.wait_for_any_event.return_value = _stopped_event("step")
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(3, "<module>", 4, project / "app.py")]}}
+
+        result = session.wait_for_stopped(timeout=5)
+
+        assert (result["reason"], result["frame_id"], result["primary_frame_id"]) == ("step", 3, 3)
+
+    def test_playwright_timeouts_are_disabled_in_the_primary_frame(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        dap.wait_for_any_event.return_value = _stopped_event()
+        dap.stack_trace.return_value = {
+            "body": {"stackFrames": [_frame(22, "score", 2, project / "helper.py"), _frame(3, "<module>", 3, project / "app.py")]},
+        }
+        inspector = MagicMock()
+        inspector.is_available.return_value = True
+
+        with patch.object(session, "_inspector", inspector):
+            session.wait_for_stopped(timeout=5)
+
+        inspector.is_available.assert_called_once_with(3)
+        inspector.disable_timeouts.assert_called_once_with(3)
+
+    def test_reports_a_timeout_while_the_program_is_running(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.wait_for_any_event.return_value = None
+
+        assert session.wait_for_stopped(timeout=5) == {"status": "timeout"}
+
+    def test_reports_the_exit_code_when_the_program_ends(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
+        dap.wait_for_any_event.return_value = {"type": "event", "event": "terminated", "body": {}}
+        child.wait.return_value = 3
+
+        assert session.wait_for_stopped(timeout=5) == {"status": "exited", "return_code": 3}
+
+    def test_later_waits_answer_at_once_after_the_program_ended(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
+        dap.wait_for_any_event.side_effect = [{"type": "event", "event": "terminated", "body": {}}, None]
+        child.wait.return_value = 0
+        session.wait_for_stopped(timeout=5)
+
+        assert session.wait_for_stopped(timeout=60) == {"status": "exited", "return_code": 0}
+        # The second wait only looks at what was already received.
+        assert dap.wait_for_any_event.call_args.kwargs == {"timeout": 0}
+
+    def test_exit_code_is_none_when_the_process_has_not_finished(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
+        dap.wait_for_any_event.return_value = {"type": "event", "event": "terminated", "body": {}}
+        child.wait.side_effect = subprocess.TimeoutExpired(cmd="python", timeout=5)
+
+        assert session.wait_for_stopped(timeout=5) == {"status": "exited", "return_code": None}
+
+    def test_a_process_that_exited_without_an_event_is_reported_as_exited(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
+        dap.wait_for_any_event.return_value = None
+        child.poll.return_value = 1
+        child.wait.return_value = 1
+
+        assert session.wait_for_stopped(timeout=5) == {"status": "exited", "return_code": 1}
+
+    def test_a_closed_connection_after_exit_is_reported_as_exited(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
+        dap.wait_for_any_event.side_effect = ConnectionError("DAP connection closed")
+        child.poll.return_value = 0
+        child.wait.return_value = 0
+
+        assert session.wait_for_stopped(timeout=5) == {"status": "exited", "return_code": 0}
+
+    def test_a_closed_connection_while_the_process_runs_is_an_error(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.wait_for_any_event.side_effect = ConnectionError("DAP connection closed")
+
+        with pytest.raises(ConnectionError):
+            session.wait_for_stopped(timeout=5)

@@ -1,0 +1,258 @@
+# py-debug-mcp: DAP Debug Server over MCP
+
+`py-debug-mcp` is an MCP (Model Context Protocol) server that manages `debugpy`/DAP sessions for **any Python program**: plain scripts, `python -m module` invocations, or `pytest` test suites. An AI agent or MCP client calls structured tools to create debug sessions, set breakpoints, step through code, inspect variables, and evaluate expressions without handling subprocess management or raw DAP framing.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["MCP Client / Agent"] -->|"MCP over SSE (default 127.0.0.1:9718)"| Server["py-debug-mcp (FastMCP)"]
+    Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
+```
+
+`py-debug-mcp` owns the full lifecycle of each `debugpy` subprocess.
+
+### Why an MCP Server?
+
+The server handles three responsibilities that every client would otherwise have to duplicate:
+
+1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
+2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 27 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+
+## Installation and Running
+
+Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/) (or any standard Python environment manager).
+
+### From a local checkout
+
+```bash
+uv sync --dev
+uv run py-debug-mcp
+```
+
+### As an installed CLI tool
+
+```bash
+uv tool install .
+py-debug-mcp
+```
+
+### CLI options and environment variables
+
+```bash
+py-debug-mcp [--port PORT] [--host HOST] [--help]
+```
+
+| Variable / Flag | Default | Description |
+|---|---|---|
+| `PY_DEBUG_MCP_PORT` / `--port` | `9718` | Port for the SSE server (`--port` overrides the env var) |
+| `--host` | `127.0.0.1` | Bind address for the SSE server |
+
+### MCP client configuration
+
+Point your MCP client at the server's SSE endpoint. For example, in Copilot CLI (`~/.copilot/mcp-config.json`):
+
+```json
+{
+  "mcpServers": {
+    "py-debug-mcp": {
+      "type": "sse",
+      "url": "http://127.0.0.1:9718/sse"
+    }
+  }
+}
+```
+
+Restart your MCP client after updating its configuration so it loads the `py-debug-mcp` tools.
+
+## Launch Configuration
+
+`create_session` supports three calling styles:
+
+### 1. Plain script
+
+```python
+create_session(
+    script="path/to/myscript.py",
+    breakpoint_lines=[10, 20],
+    args=["--flag", "value"],  # optional script args
+    cwd="/some/dir",  # optional working dir
+)
+```
+
+### 2. Module mode (`python -m module`)
+
+```python
+create_session(
+    module="myapp",
+    primary_file="src/myapp/handler.py",  # source file your breakpoints live in
+    breakpoint_lines=[42],
+    args=["--port", "8080"],
+    env={"DEBUG": "1"},
+)
+```
+
+### 3. Pytest shorthand
+
+```python
+create_session(
+    test_file="tests/test_x.py",
+    breakpoint_lines=[10],
+    pytest_args=["-s", "--headed"],  # deprecated: prefer module="pytest" with args=
+)
+```
+
+When neither `module` nor `script` is set, `create_session` defaults to `module="pytest"` using `test_file`.
+
+### Notes on `runner`, `python_executable`, `env_file`, and `cwd`
+
+- **`runner`** (default `["uv", "run", "--"]`) is the command prefix prepended to every launch command. The trailing `--` is `uv`'s end-of-options separator and belongs to the `uv` runner contract. When overriding with a non-`uv` runner (such as a wrapper script), omit `--`; `py-debug-mcp` does not inject one.
+- **Bypassing `uv`:** Pass `runner=[]` to invoke `python_executable` directly without `uv`.
+- **`python_executable`** (default `"python"`) is the interpreter used to invoke `debugpy`. When bypassing `uv`, set this to a specific interpreter path such as `"/path/to/.venv/bin/python"` or a versioned executable like `"python3.14"`. When using the default `uv` runner inside a `uv` project, `"python"` resolves that project's virtual environment.
+
+  > **Important: `debugpy` must be importable by the target interpreter.**
+  > `py-debug-mcp` launches the debuggee as `<runner...> <python_executable> -m debugpy --listen ... <target>`. If you debug a target project whose environment does not include `debugpy`, install it there (for example `uv pip install --python /path/to/.venv/bin/python debugpy` or `pip install debugpy`). If `debugpy` is missing in the target environment, the session exits with `No module named debugpy` in stderr before DAP connects.
+- **`connect_timeout`** (default `30`) is how many seconds `create_session` waits for `debugpy` to start listening. A runner can need a while before it starts Python at all: a first `uv run` builds the environment. If the time runs out, the error names the limit and includes the end of the debuggee's stderr; pass a larger value and try again.
+- **`env_file`** is an optional path to a dotenv-format (`KEY=VALUE` per line) file whose entries are merged into the debuggee's subprocess environment (for example `.env` or `config/dev.env`). When both `env_file` and `env` are supplied, `env` overrides matching keys from the file. Missing files raise `FileNotFoundError` rather than being silently ignored, and blank entries (`KEY` or `KEY=`) are skipped so they do not shadow inherited variables with empty strings.
+- **`cwd`** sets the subprocess working directory. Relative `script`, `primary_file`, `test_file` and `env_file` paths, and relative `file` paths passed to `add_breakpoints`, `remove_breakpoints` and `goto_targets`, are resolved against `cwd` (not the server's own working directory) so `debugpy` and the breakpoint table agree on absolute paths.
+
+### What is debugged
+
+Only the launched program is debugged. A Python process that the program starts itself (through `subprocess` or `multiprocessing`, for example) runs without the debugger, and breakpoints in its code are not hit.
+
+### Optional Playwright inspection
+
+When debugging a Playwright test with a `page` object in scope, `get_page_state` returns the live page URL, title, and visible body text (`{"available": True, ...}`). Pass it the `primary_frame_id` from `wait_for_stopped`: that is the test's own frame, where `page` is in scope even when execution has stopped in a helper below it. For non-Playwright sessions, `get_page_state` returns `{"available": False, "message": "..."}` and all other debugger tools work normally.
+
+## MCP Tools
+
+The server exposes 27 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+
+See [`src/py_debug_mcp/server/mcp_app.py`](src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
+
+### What `wait_for_stopped` returns
+
+`data.status` is always one of:
+
+| `status` | Meaning | Other fields |
+|---|---|---|
+| `"stopped"` | Execution is paused | `reason` (`breakpoint`, `step`, `exception`, `pause`, ...), `thread_id`, `frame_id` (the frame where execution stopped), `primary_frame_id` (the frame in the session's primary file), `file`, `line`, `function`, and `watches` when watch expressions are set |
+| `"exited"` | The program has ended | `return_code` (null if the process had not finished yet); `get_status` has the output |
+| `"timeout"` | Neither happened within `timeout` seconds | none |
+
+A `timeout` of `0` does not wait: it reports a stop or an exit that has already happened, and `"timeout"` otherwise.
+
+Call `wait_for_stopped` after every request that sets the program running again. A stop that was not collected before the next `continue_execution` or step is dropped and is not reported by a later call. After a `goto` the thread stays paused, and `wait_for_stopped` reports the new position with `reason` `goto`.
+
+`continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger. After a `"timeout"`, call `wait_for_stopped` again, or call `pause` to interrupt the program.
+
+### What the breakpoint tools return
+
+`create_session`, `add_breakpoints` and `remove_breakpoints` return `breakpoints` (the requested lines of every file) and `results`, with `debugpy`'s answer for each line: `verified`, `bound_line` and sometimes `message`. `debugpy` moves a breakpoint on a blank or comment line to code nearby, so compare `bound_line` with the line you asked for. `verified: false` means the breakpoint will not stop anything, for example because the file does not exist.
+
+### Where logpoint messages go
+
+A logpoint (`log_messages` in `add_breakpoints`) writes its message each time execution passes the line, and does not stop. `debugpy` sends these messages to the debug client and does not write them to the program's stdout. `get_status` returns the last 2000 characters as `debugger_output`, while the program runs and after it has ended.
+
+## Repository Layout
+
+```text
+.
+├── docs/
+│   └── mystery_number_demo.md  Self-contained agent debugging demo
+├── scripts/
+│   └── check_dist.py           Release-artifact content check
+├── CHANGELOG.md                Changes to the tool contract
+├── src/py_debug_mcp/
+│   ├── server/                 Server package
+│   │   ├── mcp_app.py          MCP server and tool definitions (FastMCP)
+│   │   ├── service.py          Transport-independent async service layer
+│   │   └── session_manager.py  DebugSession and SessionManager
+│   ├── demo/                   Demo programs for the debugger
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 27 tools
+│   │   ├── demo_helpers.py        Cross-file breakpoint helpers
+│   │   ├── demo_plain_script.py   Non-Playwright plain script demo
+│   │   └── add_two_numbers.py     Mystery-number demo target
+│   ├── entry.py                CLI entry point (`py-debug-mcp`)
+│   ├── dap_client.py           Minimal DAP protocol client over TCP
+│   ├── launch_config.py        LaunchConfig Pydantic model
+│   └── page_inspector.py       Optional Playwright page state extraction
+└── tests/                      Tests
+    ├── test_check_dist.py      Release-artifact check tests
+    ├── test_dap_client.py      DAP framing and read-deadline tests
+    ├── test_debug_session.py   Session paths, breakpoint answers and stop results
+    ├── test_debugpy_smoke.py   End-to-end sessions against real debugpy
+    ├── test_launch_config.py   LaunchConfig and dispatch tests
+    ├── test_mcp_server.py      MCP tool tests (in-memory transport)
+    ├── test_output_tail.py     Bounded debuggee-output buffer tests
+    ├── test_page_inspector.py  Playwright graceful-degradation tests
+    ├── test_service.py         Service layer tests
+    └── test_session_startup.py Connect-timeout and startup-cleanup tests
+```
+
+## Development and Testing
+
+```bash
+# Run all tests (no display or Playwright required; the smoke tests
+# start real debugpy sessions on localhost)
+uv run pytest -v
+
+# Lint and type-check
+uv run ruff check .
+uv run pyright
+```
+
+### Building release artifacts
+
+Build from a clean checkout of the commit you intend to release, into an empty directory, and check the archives before uploading them:
+
+```bash
+rm -rf dist
+uv build
+uv run python scripts/check_dist.py dist
+```
+
+The build backend packages every file under the included directories that git does not ignore, whether or not the file is tracked, and it packages files as they are in the working tree. A tree that holds local notes, tool configuration or uncommitted edits can leak them into the artifacts. `check_dist.py` compares the archives with the `HEAD` commit and fails if:
+
+- the directory does not hold exactly one sdist and one wheel for the committed name and version (an archive left over from an earlier build fails the check);
+- an archive contains anything other than committed files and the metadata that the build generates for the committed name and version;
+- an archive contains a committed file that the build does not put there, such as a file outside the sdist's `only-include` paths;
+- a packaged file differs from the committed file;
+- a committed file that belongs in an archive is missing from it (an archive built before the latest commit fails the check);
+- an archive lacks its metadata, or the wheel's metadata differs from the sdist's;
+- tracked files have uncommitted changes.
+
+CI runs the same check on every build.
+
+## Demo
+
+For a self-contained demo of an agent using `py-debug-mcp` to inspect runtime state that it cannot read from disk, see [`docs/mystery_number_demo.md`](docs/mystery_number_demo.md).
+
+A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_plain_script.py`](src/py_debug_mcp/demo/demo_plain_script.py).
+
+## Security Considerations
+
+### Trust Boundary
+
+- By default, the MCP server binds to `127.0.0.1` (configurable via `--host`), and `debugpy`/DAP listeners always bind to `127.0.0.1` on an ephemeral port.
+- **Localhost is not an authentication boundary.** `py-debug-mcp` does not implement authentication. Any local process or client that can reach the SSE endpoint can execute arbitrary Python code under the OS user account running `py-debug-mcp`.
+- **Do not bind `--host` to a non-loopback interface** (such as `0.0.0.0`) or expose the port to a network without strong authentication and network isolation.
+- The server does not attach to arbitrary pre-existing processes: each `create_session` call spawns a new child subprocess that the server tracks and terminates on cleanup or shutdown.
+
+### High-Privilege Tools
+
+| Tool | Risk | Why |
+|---|---|---|
+| `create_session` | **Arbitrary command/file execution** | Launches a Python script, module, or custom runner under `debugpy` |
+| `evaluate_expression` | **Arbitrary code evaluation** | Evaluates any Python expression inside the active `debugpy` stack frame |
+| `set_variable` | **Runtime state mutation** | Evaluates and assigns expressions in the debuggee's frame |
+
+## Tested Platforms
+
+- **Ubuntu Linux** (aarch64): confirmed working (on x86_64, GitHub Actions CI runs the test suite, including a smoke test against a real `debugpy` session)
+- macOS and other POSIX platforms: expected to work (pipe draining accounts for smaller macOS pipe buffers), not regularly tested in CI
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

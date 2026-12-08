@@ -1,0 +1,1078 @@
+"""Debug session lifecycle management for the py-debug-mcp server.
+
+Each DebugSession wraps a debugpy subprocess and its DAP connection,
+providing a high-level API for breakpoint control, page inspection,
+and expression evaluation.  The SessionManager coordinates sessions
+and handles dynamic port allocation so multiple sessions can coexist.
+"""
+
+import logging
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from contextlib import suppress
+from typing import Any, TYPE_CHECKING
+
+from dotenv import dotenv_values
+
+from py_debug_mcp.dap_client import DAPClient
+from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
+from py_debug_mcp.page_inspector import PageInspector
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+logger = logging.getLogger(__name__)
+
+# How long `create_session` waits for debugpy to start listening unless
+# the caller says otherwise, and how often it retries in that time.  A
+# runner can need a while before it starts Python at all: a first `uv run`
+# builds the environment.
+DEFAULT_CONNECT_TIMEOUT = 30.0
+_CONNECT_RETRY_INTERVAL = 0.25
+# After debugpy reports the end of the program, how long to wait for the
+# process itself to finish so that its exit code can be reported.
+EXIT_CODE_WAIT = 5.0
+# DAP events that end a wait for the debuggee to stop.  debugpy sends
+# `terminated` when the program ends.
+_STOP_EVENT = "stopped"
+_END_EVENTS = ("terminated", "exited")
+# debugpy sends this event after it has set the program running again.
+_RESUMED_EVENT = "continued"
+# How long a resume request waits for that event after its response.
+RESUME_CONFIRM_WAIT = 2.0
+# How long a request that needs a paused program waits for a stop that is
+# still on its way before it concludes that the program is not paused.  The
+# stop of a step over an ordinary line arrives within milliseconds.
+PAUSE_SETTLE_WAIT = 0.5
+NOT_PAUSED = (
+    "The program is not paused, so it cannot be resumed, stepped or moved to another line. "
+    "It is running or has ended: call wait_for_stopped to find out, or pause to interrupt a running thread."
+)
+
+# How much of each debuggee output stream a session keeps for status and
+# error reports.
+OUTPUT_TAIL_BYTES = 64 * 1024
+
+
+def _find_free_port() -> int:
+    """Ask the OS for a free TCP port on localhost."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class OutputTail:
+    """Thread-safe buffer that keeps only the most recent bytes of a stream.
+
+    A debuggee can run for a long time and print without limit, while
+    status and error reports only show the end of its output.
+    """
+
+    def __init__(self, max_bytes: int = OUTPUT_TAIL_BYTES) -> None:
+        self._max_bytes = max_bytes
+        self._data = bytearray()
+        self._lock = threading.Lock()
+
+    def append(self, chunk: bytes) -> None:
+        """Add *chunk*, discarding the oldest bytes beyond the limit."""
+        with self._lock:
+            self._data += chunk
+            excess = len(self._data) - self._max_bytes
+            if excess > 0:
+                del self._data[:excess]
+
+    def text(self) -> str:
+        """Return the retained output decoded as UTF-8; undecodable bytes are replaced."""
+        with self._lock:
+            data = bytes(self._data)
+        return data.decode("utf-8", errors="replace")
+
+
+def _start_pipe_drain(pipe: Any) -> OutputTail:
+    """Drain a subprocess pipe in a background thread to prevent buffer deadlock.
+
+    On macOS the OS pipe buffer is typically 64 KB.  When the child process
+    writes more than that without a reader, it blocks on the write and can
+    no longer service DAP requests, which deadlocks the debug session.
+    Continuously reading keeps the pipe empty; only the tail of what was
+    read is retained.
+    """
+    buffer = OutputTail()
+
+    def _drain() -> None:
+        try:
+            while True:
+                # read1() returns as soon as any data is available.  read()
+                # would wait for a full 4096 bytes or end-of-file, and
+                # end-of-file does not come when the debuggee exits: the
+                # debugpy adapter process it started still holds the pipe
+                # open, so a short final output would never be delivered.
+                chunk = pipe.read1(4096)
+                if not chunk:
+                    break
+                buffer.append(chunk)
+        except (ValueError, OSError) as e:
+            logger.debug("Pipe drain ended: %s", e)
+
+    threading.Thread(target=_drain, daemon=True).start()
+    return buffer
+
+
+def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pair each requested breakpoint line with debugpy's answer for it.
+
+    debugpy answers a setBreakpoints request with one entry per requested
+    line, in request order.  It may bind a breakpoint to another line
+    (a blank line moves to code nearby) or refuse to verify it (the file
+    does not exist); the caller cannot know either without the answer.
+
+    Each result has ``file``, ``line`` (as requested), ``verified``,
+    ``bound_line`` (where debugpy placed it) and, when debugpy gave one,
+    ``message``.
+    """
+    answers = response.get("body", {}).get("breakpoints", [])
+    results: list[dict[str, Any]] = []
+    for index, line in enumerate(lines):
+        answer = answers[index] if index < len(answers) else {}
+        result: dict[str, Any] = {
+            "file": file_path,
+            "line": line,
+            "verified": bool(answer.get("verified", False)),
+            "bound_line": answer.get("line"),
+        }
+        if answer.get("message"):
+            result["message"] = answer["message"]
+        results.append(result)
+    return results
+
+
+class DebugSession:
+    """An active debug session with a debugpy process."""
+
+    def __init__(
+        self,
+        config: LaunchConfig,
+        breakpoint_lines: list[int],
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    ) -> None:
+        if connect_timeout <= 0:
+            raise ValueError("create_session: `connect_timeout` must be greater than 0")
+        self.session_id: str = os.urandom(4).hex()
+        self._config = config
+        self._connect_timeout = connect_timeout
+        # *test_file* holds the session's *primary file*; the attribute
+        # is named after the pytest shorthand.  In script mode this is
+        # the script itself; in module mode it is the source file the
+        # user designated when creating the session (e.g. the test file
+        # for `python -m pytest`).
+        assert config.primary_file is not None  # Guaranteed by LaunchConfig validation/normalization.
+        self.test_file = config.primary_file
+        self._breakpoints_by_file: dict[str, list[int]] = {self.test_file: list(breakpoint_lines)}
+        # debugpy's answers for the breakpoints sent during startup.
+        self._startup_breakpoint_results: list[dict[str, Any]] = []
+
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.dap: DAPClient | None = None
+        self._inspector: PageInspector | None = None
+        self.stdout_buf = OutputTail()
+        self.stderr_buf = OutputTail()
+        self._dap_port: int | None = None
+        # Serializes all DAP socket I/O to prevent concurrent calls from
+        # interleaving TCP reads/writes on the same connection.
+        self._dap_lock = threading.Lock()
+        # Per-file, per-line breakpoint options (condition, hitCondition, logMessage)
+        self._options_by_file: dict[str, dict[int, dict[str, str]]] = {}
+        # Guards the two breakpoint tables.  `list_breakpoints` reads them
+        # without the DAP lock, which a long `wait_for_stopped` can hold.
+        self._breakpoint_table_lock = threading.Lock()
+        # Watch expressions list
+        self._watch_expressions: list[str] = []
+        # Set once debugpy has reported the end of the program, so later
+        # waits answer at once instead of listening for a stop that
+        # cannot come.
+        self._ended = False
+
+        try:
+            self._launch()
+            self._connect_dap()
+            self._setup_dap()
+        except BaseException:
+            # SessionManager registers a session only after construction
+            # returns, so nothing else can reach the child process or the
+            # DAP socket if startup fails part-way.
+            self.terminate()
+            raise
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _require_dap(self) -> DAPClient:
+        """Return the DAP client, raising if not connected."""
+        if self.dap is None:
+            raise RuntimeError("DAP client not connected")
+        return self.dap
+
+    def _resolve_file(self, file: str | None) -> str:
+        """Return the absolute path of a breakpoint or goto *file*.
+
+        No file means the session's primary file.  A relative path is
+        taken from the session's working directory, as `script` and
+        `primary_file` are, so it names the file the debuggee loads.
+        """
+        if not file:
+            return self.test_file
+        return resolve_launch_path(file, self._config.cwd)
+
+    def _require_inspector(self) -> PageInspector:
+        """Return the page inspector, raising if not initialized."""
+        if self._inspector is None:
+            raise RuntimeError("Page inspector not initialized")
+        return self._inspector
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def _launch(self) -> None:
+        """Launch the program under debugpy, waiting for DAP client connection."""
+        # Resolve the runner's first executable (e.g. "uv") on PATH so
+        # subprocess.Popen gets an absolute path and clear errors when
+        # the binary is missing.  Subsequent runner args (e.g. "run") are
+        # passed through unchanged.  An empty runner is legal and means
+        # "no prefix" — the python_executable is invoked directly.
+        if self._config.runner:
+            runner_head = self._config.runner[0]
+            resolved = shutil.which(runner_head) if not os.path.isabs(runner_head) else runner_head
+            if resolved is None:
+                raise RuntimeError(f"{runner_head!r} not found on PATH")
+            resolved_runner = [resolved, *self._config.runner[1:]]
+        else:
+            resolved_runner = []
+
+        self._dap_port = _find_free_port()
+        launch_command = [
+            *resolved_runner,
+            *self._config.build_target_argv(dap_host="127.0.0.1", dap_port=self._dap_port),
+        ]
+
+        popen_env: dict[str, str] | None = None
+        if self._config.env:
+            popen_env = {**os.environ, **self._config.env}
+
+        self.proc = subprocess.Popen(
+            launch_command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=self._config.cwd,
+            env=popen_env,
+        )
+        if self.proc.stdout:
+            self.stdout_buf = _start_pipe_drain(self.proc.stdout)
+        if self.proc.stderr:
+            self.stderr_buf = _start_pipe_drain(self.proc.stderr)
+
+    def _connect_dap(self) -> None:
+        """Connect to debugpy, retrying until it listens or the connect timeout passes."""
+        if self._dap_port is None:
+            raise RuntimeError("DAP port not allocated; call _launch() first")
+        self.dap = DAPClient(port=self._dap_port)
+        deadline = time.monotonic() + self._connect_timeout
+        while True:
+            if self.proc and self.proc.poll() is not None:
+                stderr = self.stderr_buf.text()
+                raise RuntimeError(
+                    f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{stderr[-2000:]}",
+                )
+            try:
+                self.dap.connect()
+            except ConnectionRefusedError as refused:
+                if time.monotonic() >= deadline:
+                    stderr = self.stderr_buf.text()
+                    raise TimeoutError(
+                        f"debugpy did not accept a connection on 127.0.0.1:{self._dap_port} within {self._connect_timeout:g} s; "
+                        "the launched process is still running.  If the runner needs longer to start "
+                        "(a first `uv run` builds the environment), pass a larger `connect_timeout`.\n"
+                        f"{stderr[-2000:]}",
+                    ) from refused
+                time.sleep(_CONNECT_RETRY_INTERVAL)
+            else:
+                return
+
+    def _setup_dap(self) -> None:
+        """Initialize DAP, set breakpoints, and signal configuration done."""
+        dap = self._require_dap()
+        dap.initialize()
+        dap.begin_attach()
+        for file_path, lines in self._breakpoints_by_file.items():
+            response = dap.set_breakpoints(file_path, lines)
+            self._startup_breakpoint_results += _breakpoint_results(file_path, lines, response)
+        dap.configuration_done()
+        self._inspector = PageInspector(dap)
+
+    def terminate(self) -> None:
+        """Terminate the debug session and clean up resources."""
+        if self.dap:
+            with suppress(Exception):
+                self.dap.disconnect()
+        if self.proc:
+            with suppress(Exception):
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+
+    # ------------------------------------------------------------------
+    # DAP operations (exposed via MCP tools)
+    # ------------------------------------------------------------------
+
+    def wait_for_stopped(self, timeout: float = 60) -> dict[str, Any]:
+        """Wait until the debuggee stops, its program ends, or *timeout* passes.
+
+        The result always has a ``status``:
+
+        - ``{"status": "stopped", "reason": ..., "thread_id": ...,
+          "frame_id": ..., "primary_frame_id": ..., "file": ...,
+          "line": ..., "function": ...}``.  ``frame_id`` is the frame
+          where execution stopped and ``file``, ``line`` and ``function``
+          describe it.  ``primary_frame_id`` is the frame to use for page
+          inspection (see `_primary_frame_id`); the two are equal when
+          the stop is in the primary file.  ``reason`` is debugpy's own:
+          ``breakpoint``, ``step``, ``exception``, ``pause``...
+        - ``{"status": "exited", "return_code": ...}`` when the program
+          has ended.  ``return_code`` is None if the process has not
+          finished by the time this returns.
+        - ``{"status": "timeout"}`` when neither happened in time.
+
+        On a stop this also disables Playwright timeouts, so that a
+        paused session does not trip them.
+        """
+        dap = self._require_dap()
+        if self._ended or (self.proc is not None and self.proc.poll() is not None):
+            # Nothing more can arrive; only look at what was already received.
+            timeout = 0
+        with self._dap_lock:
+            try:
+                event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=timeout)
+            except ConnectionError:
+                # debugpy closes the connection when the debuggee is gone.
+                if self.proc is None or self.proc.poll() is None:
+                    raise
+                event = {"event": _END_EVENTS[0]}
+            if event is not None and event["event"] == _STOP_EVENT:
+                return self._describe_stop(event)
+        if event is not None:
+            self._ended = True
+        if not self._ended and (self.proc is None or self.proc.poll() is None):
+            return {"status": "timeout"}
+        return {"status": "exited", "return_code": self._return_code_after_end()}
+
+    def _describe_stop(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Build the `wait_for_stopped` result for a DAP ``stopped`` event."""
+        dap = self._require_dap()
+        thread_id: int = event["body"]["threadId"]
+        frames = dap.stack_trace(thread_id)["body"]["stackFrames"]
+        top = frames[0]
+        primary_frame_id = self._primary_frame_id(frames)
+
+        inspector = self._require_inspector()
+        if inspector.is_available(primary_frame_id):
+            inspector.disable_timeouts(primary_frame_id)
+
+        return {
+            "status": "stopped",
+            "reason": event["body"].get("reason"),
+            "thread_id": thread_id,
+            "frame_id": int(top["id"]),
+            "primary_frame_id": primary_frame_id,
+            "file": top.get("source", {}).get("path"),
+            "line": top.get("line"),
+            "function": top.get("name"),
+        }
+
+    def _return_code_after_end(self) -> int | None:
+        """Return the exit code of the launched process once the program has ended.
+
+        debugpy reports the end of the program a moment before the
+        process is gone, so wait a short time for it.  None if it is
+        still running after that.
+        """
+        if self.proc is None:
+            return None
+        try:
+            return self.proc.wait(timeout=EXIT_CODE_WAIT)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def _primary_frame_id(self, frames: list[dict[str, Any]]) -> int:
+        """Pick the primary user frame out of a stack trace.
+
+        Prefers a frame from the *primary file* (test file or script);
+        falls back to any tracked breakpoint file, then to the top of
+        the stack.  In a Playwright test this is the frame that has the
+        `page` object in scope even when execution has stopped in a
+        helper or a library below it.
+        """
+        # First pass: prefer the primary file (absolute path match)
+        for frame in frames:
+            source = frame.get("source", {})
+            source_path = source.get("path", "")
+            if source_path and os.path.abspath(source_path) == self.test_file:
+                return int(frame["id"])
+        # Second pass: any file with tracked breakpoints
+        tracked_files = set(self._breakpoints_by_file.keys())
+        for frame in frames:
+            source = frame.get("source", {})
+            source_path = source.get("path", "")
+            if source_path and os.path.abspath(source_path) in tracked_files:
+                return int(frame["id"])
+        return int(frames[0]["id"])
+
+    def get_page_state(self, frame_id: int) -> dict[str, Any]:
+        """Get current page state (URL, title, visible text).
+
+        Returns ``{"available": False, "message": "..."}`` when the
+        debuggee has no Playwright ``page`` object in scope (for example
+        when debugging a non-test Python script).  When Playwright is
+        present, returns the URL, title, and a snippet of visible text.
+        """
+        inspector = self._require_inspector()
+        with self._dap_lock:
+            return inspector.inspect(frame_id)
+
+    def _resume(self, request: Callable[[DAPClient], dict[str, Any]]) -> dict[str, Any]:
+        """Send a request that sets a paused program running again.
+
+        The request is refused while the program is not paused; see
+        `_require_paused`.
+
+        A stop that the client never collected with `wait_for_stopped`
+        describes a position the program is about to leave, so the next
+        wait must not report it.  Such a stop reaches us before debugpy's
+        `continued` event for this request, and the DAP client drops it
+        when it reads that event, so the call waits for the event.  A
+        request that debugpy rejects sends no such event, and the stop,
+        which is still the current one, stays.
+        """
+        dap = self._require_dap()
+        with self._dap_lock:
+            self._require_paused(dap)
+            # An earlier `continued` must not pass for the one this request causes.
+            dap.discard_events(_RESUMED_EVENT)
+            response = request(dap)
+            # The request has succeeded.  If the connection ends first,
+            # the next wait reports what happened to the program.
+            with suppress(ConnectionError):
+                dap.wait_for_event(_RESUMED_EVENT, timeout=RESUME_CONFIRM_WAIT)
+            return response
+
+    @staticmethod
+    def _require_paused(dap: DAPClient) -> None:
+        """Raise unless debugpy has reported a stop that is still current.
+
+        debugpy handles a request to resume, step or jump badly while the
+        program runs.  It does not answer a `continue`, and it answers no
+        later request on the connection either.  It accepts a step, and
+        the program then runs past its breakpoints unreported.  It holds
+        a `goto` until the program stops or ends.
+
+        The stop of a step that has just been sent can still be on its
+        way, so this waits a moment for it.
+        """
+        try:
+            paused = dap.wait_until_paused(PAUSE_SETTLE_WAIT)
+        except ConnectionError:
+            # debugpy closes the connection when the program has ended.
+            paused = False
+        if not paused:
+            raise RuntimeError(NOT_PAUSED)
+
+    def continue_execution(self, thread_id: int) -> dict[str, Any]:
+        """Continue test execution past the current breakpoint."""
+        return self._resume(lambda dap: dap.continue_execution(thread_id))
+
+    def step_over(self, thread_id: int) -> dict[str, Any]:
+        """Step over the current line (DAP 'next')."""
+        return self._resume(lambda dap: dap.step_over(thread_id))
+
+    def step_in(self, thread_id: int) -> dict[str, Any]:
+        """Step into the function call on the current line."""
+        return self._resume(lambda dap: dap.step_in(thread_id))
+
+    def step_out(self, thread_id: int) -> dict[str, Any]:
+        """Step out of the current function."""
+        return self._resume(lambda dap: dap.step_out(thread_id))
+
+    def evaluate(self, expression: str, frame_id: int) -> str:
+        """Evaluate a Python expression in the debug frame context."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            try:
+                result = dap.evaluate(expression, frame_id)
+                return str(result["body"]["result"])
+            except (RuntimeError, ConnectionError, TimeoutError, KeyError) as e:
+                return f"<error: {e}>"
+
+    def get_threads(self) -> dict[str, Any]:
+        """Get the list of active threads."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            return dap.threads()
+
+    def get_stack_trace(self, thread_id: int) -> dict[str, Any]:
+        """Get the current stack trace for a thread."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            return dap.stack_trace(thread_id)
+
+    # ------------------------------------------------------------------
+    # Breakpoint management
+    # ------------------------------------------------------------------
+
+    def add_breakpoints(
+        self,
+        lines: list[int],
+        options: dict[int, dict[str, str]] | None = None,
+        file: str | None = None,
+    ) -> dict[str, Any]:
+        """Add breakpoint lines and re-send to debugpy.
+
+        Returns ``{"breakpoints": ..., "results": ...}``: the requested
+        lines of every file, and debugpy's answer for each line of the
+        file that was changed (see `_breakpoint_results`).
+
+        *options* maps line numbers to DAP breakpoint properties:
+        ``condition``, ``hitCondition``, ``logMessage``.
+
+        *file* defaults to the session's primary file.
+        """
+        dap = self._require_dap()
+        target_file = self._resolve_file(file)
+        with self._dap_lock:
+            existing = self._breakpoints_by_file.get(target_file, [])
+            merged = sorted(set(existing) | set(lines))
+            if options:
+                merged_lines = set(merged)
+                unknown_option_lines = sorted(set(options) - merged_lines)
+                if unknown_option_lines:
+                    raise ValueError(
+                        f"Breakpoint options provided for lines without breakpoints in {target_file}: {unknown_option_lines}",
+                    )
+            # Both tables change only after debugpy has accepted the
+            # request, so a failed request leaves them as they were.
+            file_options = {**self._options_by_file.get(target_file, {}), **(options or {})}
+            response = dap.set_breakpoints(
+                target_file,
+                merged,
+                breakpoint_options=file_options or None,
+            )
+            self._store_breakpoints(target_file, merged, file_options)
+            return {
+                "breakpoints": self.list_breakpoints(),
+                "results": _breakpoint_results(target_file, merged, response),
+            }
+
+    def remove_breakpoints(self, lines: list[int], file: str | None = None) -> dict[str, Any]:
+        """Remove breakpoint lines and re-send to debugpy.
+
+        Returns ``{"breakpoints": ..., "results": ...}`` as `add_breakpoints`
+        does; ``results`` covers the lines that remain in the changed file.
+
+        *file* defaults to the session's primary file.
+        """
+        dap = self._require_dap()
+        target_file = self._resolve_file(file)
+        with self._dap_lock:
+            existing = self._breakpoints_by_file.get(target_file, [])
+            remaining = sorted(set(existing) - set(lines))
+            file_options = {ln: opts for ln, opts in self._options_by_file.get(target_file, {}).items() if ln in remaining}
+            response = dap.set_breakpoints(
+                target_file,
+                remaining,
+                breakpoint_options=file_options or None,
+            )
+            self._store_breakpoints(target_file, remaining, file_options)
+            return {
+                "breakpoints": self.list_breakpoints(),
+                "results": _breakpoint_results(target_file, remaining, response),
+            }
+
+    def _store_breakpoints(self, file_path: str, lines: list[int], options: dict[int, dict[str, str]]) -> None:
+        """Record the breakpoints of one file, or forget the file when *lines* is empty."""
+        with self._breakpoint_table_lock:
+            if lines:
+                self._breakpoints_by_file[file_path] = lines
+            else:
+                self._breakpoints_by_file.pop(file_path, None)
+            if lines and options:
+                self._options_by_file[file_path] = options
+            else:
+                self._options_by_file.pop(file_path, None)
+
+    def list_breakpoints(self) -> dict[str, list[int]]:
+        """Return all current breakpoints, as requested lines keyed by absolute file path."""
+        with self._breakpoint_table_lock:
+            return {path: list(lines) for path, lines in self._breakpoints_by_file.items()}
+
+    def startup_breakpoints(self) -> dict[str, Any]:
+        """Return the breakpoints set while the session started, with debugpy's answers.
+
+        Same shape as the result of `add_breakpoints`.
+        """
+        return {
+            "breakpoints": {self.test_file: [result["line"] for result in self._startup_breakpoint_results]},
+            "results": [dict(result) for result in self._startup_breakpoint_results],
+        }
+
+    # ------------------------------------------------------------------
+    # Exception breakpoints
+    # ------------------------------------------------------------------
+
+    def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
+        """Set exception breakpoint filters (e.g. 'raised', 'uncaught')."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            return dap.set_exception_breakpoints(filters)
+
+    # ------------------------------------------------------------------
+    # Variable inspection
+    # ------------------------------------------------------------------
+
+    def get_scopes(self, frame_id: int) -> dict[str, Any]:
+        """Get the scopes (locals, globals, etc.) for a stack frame."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            return dap.scopes(frame_id)
+
+    def get_variables(self, variables_reference: int) -> dict[str, Any]:
+        """Get variables for a scope or compound variable by its reference ID."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            return dap.variables(variables_reference)
+
+    def set_variable(
+        self,
+        variables_reference: int,
+        name: str,
+        value: str,
+    ) -> dict[str, Any]:
+        """Set a variable's value in the given scope/container."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            return dap.set_variable(variables_reference, name, value)
+
+    # ------------------------------------------------------------------
+    # Watch expressions
+    # ------------------------------------------------------------------
+
+    def add_watch(self, expression: str) -> list[str]:
+        """Add a watch expression. Returns the updated list."""
+        if expression not in self._watch_expressions:
+            self._watch_expressions.append(expression)
+        return list(self._watch_expressions)
+
+    def remove_watch(self, expression: str) -> list[str]:
+        """Remove a watch expression. Returns the updated list."""
+        with suppress(ValueError):
+            self._watch_expressions.remove(expression)
+        return list(self._watch_expressions)
+
+    def list_watches(self) -> list[str]:
+        """Return the current watch expressions."""
+        return list(self._watch_expressions)
+
+    def evaluate_watches(self, frame_id: int) -> list[dict[str, str]]:
+        """Evaluate all watch expressions in the given frame.
+
+        Returns a list of ``{"expression": str, "result": str}`` dicts.
+        Errors are captured as result strings rather than propagated.
+        """
+        results: list[dict[str, str]] = []
+        for expr in self._watch_expressions:
+            result_value = self.evaluate(expr, frame_id)
+            results.append({"expression": expr, "result": result_value})
+        return results
+
+    # ------------------------------------------------------------------
+    # Execution control
+    # ------------------------------------------------------------------
+
+    def pause(self, thread_id: int) -> dict[str, Any]:
+        """Pause (break into) a running thread."""
+        dap = self._require_dap()
+        with self._dap_lock:
+            return dap.pause(thread_id)
+
+    def goto_targets(self, line: int, file: str | None = None) -> dict[str, Any]:
+        """Get available goto targets for a line in a file.
+
+        *file* defaults to the session's primary file.
+        """
+        dap = self._require_dap()
+        target_file = self._resolve_file(file)
+        with self._dap_lock:
+            return dap.goto_targets(target_file, line)
+
+    def goto(self, thread_id: int, target_id: int) -> dict[str, Any]:
+        """Jump execution to a goto target.
+
+        debugpy answers, reports `continued`, and then reports a stop at
+        the target with reason `goto`.  The call returns when that stop
+        has arrived and leaves it for `wait_for_stopped`.  A resume
+        request that follows at once then finds the program paused, and
+        the stop it ends is dropped like any other uncollected stop.
+
+        The request is refused while the program is not paused; see
+        `_require_paused`.
+        """
+        dap = self._require_dap()
+        with self._dap_lock:
+            self._require_paused(dap)
+            dap.discard_events(_RESUMED_EVENT)
+            response = dap.goto(thread_id, target_id)
+            with suppress(ConnectionError):
+                if dap.wait_for_event(_RESUMED_EVENT, timeout=RESUME_CONFIRM_WAIT) is not None:
+                    dap.wait_until_paused(RESUME_CONFIRM_WAIT)
+            return response
+
+    def get_status(self) -> dict[str, Any]:
+        """Get session status including subprocess health."""
+        alive = self.proc.poll() is None if self.proc else False
+        status: dict[str, Any] = {
+            "alive": alive,
+            "session_id": self.session_id,
+        }
+        if not alive and self.proc:
+            status["return_code"] = self.proc.returncode
+            stderr = self.stderr_buf.text()
+            stdout = self.stdout_buf.text()
+            if stderr.strip():
+                status["stderr"] = stderr[-2000:]
+            if stdout.strip():
+                status["stdout"] = stdout[-2000:]
+        debugger_output = self._debugger_output()
+        if debugger_output.strip():
+            status["debugger_output"] = debugger_output[-2000:]
+        return status
+
+    def _debugger_output(self) -> str:
+        """Return the end of what the debugger itself reported, up to this moment."""
+        dap = self.dap
+        if dap is None:
+            return ""
+        # Take in what debugpy has sent since the last request; a client
+        # that only polls the status sends none.  This does not wait for
+        # the lock: a call that holds it is reading the connection itself.
+        if self._dap_lock.acquire(blocking=False):
+            try:
+                dap.poll()
+            finally:
+                self._dap_lock.release()
+        return dap.output()
+
+
+def _load_env_file(path: str) -> dict[str, str]:
+    """Load a dotenv-format file into a ``{KEY: VALUE}`` dict.
+
+    Raises ``FileNotFoundError`` if *path* does not exist (callers
+    pass an explicit path; silently skipping a typo'd file would
+    mask hard-to-diagnose missing-credential failures).  Entries
+    with no value (``KEY`` or ``KEY=`` lines) are dropped so they
+    don't shadow inherited environment variables with empty strings.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"env_file does not exist: {path!r}")
+    raw = dotenv_values(path)
+    # Drop both ``KEY`` (no equals → ``None``) and ``KEY=`` (empty
+    # value) entries.  A blank value almost certainly signals a
+    # missing credential / template placeholder; letting it shadow an
+    # inherited variable with ``""`` would mask the bug.
+    return {k: v for k, v in raw.items() if v}
+
+
+def _resolve_env(env: dict[str, str] | None, env_file: str | None, cwd: str | None = None) -> dict[str, str] | None:
+    """Resolve `env` and `env_file` into a single env dict for the debuggee.
+
+    When *env_file* is provided, its contents are loaded first and then
+    *env* is overlaid on top (so per-call entries override matching file
+    entries).  A relative *env_file* is taken from *cwd*, the debuggee's
+    working directory, like the other paths of a launch.  When neither
+    is provided, returns ``None`` so downstream code keeps its existing
+    default-handling behaviour.
+    """
+    if env_file is None:
+        return env
+    merged = _load_env_file(resolve_launch_path(env_file, cwd))
+    if env:
+        merged.update(env)
+    return merged
+
+
+def _reject_blank_arguments(arguments: dict[str, str | None]) -> None:
+    """Raise for the first argument that was given but is empty or only whitespace.
+
+    A client that fills an optional parameter with ``""`` means "not
+    given" at best.  Say so by name before anything is launched instead
+    of guessing: a blank file path would otherwise resolve to the working
+    directory itself.
+    """
+    for name, value in arguments.items():
+        if value is not None and not value.strip():
+            raise ValueError(f"create_session: `{name}` must not be empty or blank; omit it instead")
+
+
+def resolve_launch_config(
+    *,
+    test_file: str | None,
+    pytest_args: list[str] | None,
+    primary_file: str | None,
+    module: str | None,
+    script: str | None,
+    args: list[str] | None,
+    cwd: str | None,
+    runner: list[str] | None,
+    env: dict[str, str] | None,
+    env_file: str | None,
+    python_executable: str | None,
+    config: LaunchConfig | None,
+) -> LaunchConfig:
+    """Translate `SessionManager.create_session` kwargs into a `LaunchConfig`.
+
+    See `SessionManager.create_session` for the calling-style contract.
+    Exposed at module scope (rather than as a private staticmethod) so
+    unit tests can exercise it directly without violating the SLF001
+    "private member access" lint rule.
+    """
+    if config is not None:
+        conflicting = {
+            "test_file": test_file,
+            "pytest_args": pytest_args,
+            "primary_file": primary_file,
+            "module": module,
+            "script": script,
+            "args": args,
+            "cwd": cwd,
+            "runner": runner,
+            "env": env,
+            "env_file": env_file,
+            "python_executable": python_executable,
+        }
+        extras = [name for name, value in conflicting.items() if value is not None]
+        if extras:
+            raise ValueError(
+                f"create_session: cannot combine `config` with: {', '.join(extras)}",
+            )
+        return config
+
+    _reject_blank_arguments(
+        {
+            "test_file": test_file,
+            "primary_file": primary_file,
+            "module": module,
+            "script": script,
+            "python_executable": python_executable,
+            "cwd": cwd,
+            "env_file": env_file,
+        },
+    )
+
+    # Resolve env_file -> dict, then merge with explicit env (explicit
+    # wins so callers can override individual file entries inline).
+    merged_env = _resolve_env(env, env_file, cwd)
+
+    if pytest_args is not None and (module is not None or script is not None):
+        raise ValueError(
+            "create_session: `pytest_args` belongs to the pytest shorthand and cannot be combined with `module` or `script`.  Use `args` instead.",
+        )
+
+    # Reject mixed shorthand/general target selectors — silent drift between
+    # the launched program and the breakpoint table is a debugger bug
+    # waiting to happen.
+    if test_file is not None and script is not None:
+        raise ValueError(
+            "create_session: cannot combine `test_file` with `script`.  Use `primary_file` (with `script`) instead of `test_file`.",
+        )
+
+    # Pytest shorthand path.  Triggered when:
+    #   - the caller used the (test_file, pytest_args) form, OR
+    #   - no module/script was provided at all (default-to-pytest).
+    if module is None and script is None:
+        if primary_file is not None:
+            raise ValueError(
+                "create_session: `primary_file` requires explicit `module` or `script`. For the pytest shorthand, use `test_file` for the pytest target.",
+            )
+        if test_file is None:
+            raise ValueError(
+                "create_session: must provide one of `script`, `module`, or `test_file` (for the pytest shorthand)",
+            )
+        if args is not None:
+            # *args* belongs to the generalized API.  Silently appending
+            # them to a default-to-pytest invocation could surprise
+            # callers (they'd land *after* the test file in the argv).
+            # Force the user to be explicit.
+            raise ValueError(
+                "create_session: `args` requires explicit `module` or `script`.  "
+                "Either set `module='pytest'` (with `primary_file=`) or use "
+                "`pytest_args=` for the pytest shorthand.",
+            )
+        return LaunchConfig.for_pytest(
+            test_file=test_file,
+            pytest_args=pytest_args,
+            cwd=cwd,
+            runner=runner,
+            env=merged_env,
+            python_executable=python_executable,
+        )
+
+    # General-purpose path.  *primary_file* falls back to *test_file*
+    # (either name is accepted) so a module-mode launch that passes
+    # only test_file still has a primary file.
+    # Only override LaunchConfig's defaults when the caller explicitly
+    # provided a value — otherwise let the LaunchConfig defaults apply
+    # (this avoids drift between the two default sources).
+    effective_primary = primary_file or test_file
+    launch_kwargs: dict[str, Any] = {
+        "module": module,
+        "script": script,
+        "primary_file": effective_primary,
+        "cwd": cwd,
+    }
+    launch_kwargs.update(
+        {
+            key: value
+            for key, value in {
+                "args": list(args) if args is not None else None,
+                "env": dict(merged_env) if merged_env is not None else None,
+                "runner": list(runner) if runner is not None else None,
+                "python_executable": python_executable,
+            }.items()
+            if value is not None
+        },
+    )
+    return LaunchConfig(**launch_kwargs)
+
+
+class SessionManager:
+    """Thread-safe manager for debug sessions."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, DebugSession] = {}
+        self._lock = threading.Lock()
+
+    def create_session(
+        self,
+        test_file: str | None = None,
+        breakpoint_lines: list[int] | None = None,
+        pytest_args: list[str] | None = None,
+        *,
+        # General-purpose launch parameters (preferred).
+        primary_file: str | None = None,
+        module: str | None = None,
+        script: str | None = None,
+        args: list[str] | None = None,
+        cwd: str | None = None,
+        runner: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        env_file: str | None = None,
+        python_executable: str | None = None,
+        config: LaunchConfig | None = None,
+        connect_timeout: float | None = None,
+    ) -> DebugSession:
+        """Create a new debug session.
+
+        Three calling styles are supported:
+
+        1. **Pre-configured `LaunchConfig`** (preferred for non-pytest use)::
+
+               create_session(config=LaunchConfig(script="myscript.py"),
+                              breakpoint_lines=[10, 20])
+
+        2. **Generalized kwargs**::
+
+               create_session(primary_file="src/app.py", module="myapp",
+                              args=["--port", "8080"], breakpoint_lines=[42])
+
+        3. **Pytest shorthand**::
+
+               create_session(test_file="tests/test_x.py",
+                              breakpoint_lines=[10],
+                              pytest_args=["-s", "--headed"])
+
+        ``env_file`` (optional) is a path to a dotenv-format file
+        whose ``KEY=VALUE`` entries are loaded into the debuggee
+        subprocess environment.  When both ``env_file`` and ``env``
+        are supplied, ``env`` overrides matching keys from the file
+        (so callers can layer per-call overrides on top of a shared
+        environment).  Blank file entries (``KEY`` or ``KEY=``) are
+        ignored rather than used to shadow inherited environment
+        variables with empty strings.
+
+        When *config* is supplied, all other launch-related parameters
+        (``module``, ``script``, ``primary_file``, ``args``, ``cwd``,
+        ``runner``, ``env``, ``env_file``, ``python_executable``,
+        ``test_file``, ``pytest_args``) must be ``None``.
+
+        When neither *config*, *module*, nor *script* is supplied, this
+        falls back to ``module="pytest"`` (the pytest shorthand).
+
+        ``connect_timeout`` (optional) is how many seconds to wait for
+        debugpy to start listening; the default is
+        `DEFAULT_CONNECT_TIMEOUT`.  It may be combined with *config*.
+        """
+        if breakpoint_lines is None:
+            raise ValueError("create_session: `breakpoint_lines` is required")
+
+        resolved_config = resolve_launch_config(
+            test_file=test_file,
+            pytest_args=pytest_args,
+            primary_file=primary_file,
+            module=module,
+            script=script,
+            args=args,
+            cwd=cwd,
+            runner=runner,
+            env=env,
+            env_file=env_file,
+            python_executable=python_executable,
+            config=config,
+        )
+
+        session = DebugSession(
+            config=resolved_config,
+            breakpoint_lines=breakpoint_lines,
+            connect_timeout=connect_timeout if connect_timeout is not None else DEFAULT_CONNECT_TIMEOUT,
+        )
+        with self._lock:
+            self._sessions[session.session_id] = session
+        logger.info(
+            "Created session %s for %s",
+            session.session_id,
+            resolved_config.primary_file,
+        )
+        return session
+
+    def get_session(self, session_id: str) -> DebugSession | None:
+        with self._lock:
+            return self._sessions.get(session_id)
+
+    def terminate_session(self, session_id: str) -> None:
+        with self._lock:
+            session = self._sessions.pop(session_id, None)
+        if session:
+            session.terminate()
+            logger.info("Terminated session %s", session_id)
+
+    def terminate_all(self) -> None:
+        """Terminate all active sessions (used on server shutdown)."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            session.terminate()
