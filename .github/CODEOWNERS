@@ -1,0 +1,4 @@
+# Every file is owned by the two maintainer accounts. With "Require review
+# from Code Owners" enabled for master, a pull request needs an approval from
+# one of them before it can be merged.
+* @lcjanke2020 @ljanke
