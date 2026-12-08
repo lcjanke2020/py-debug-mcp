@@ -24,6 +24,15 @@ The server handles three responsibilities that every client would otherwise have
 
 Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/) (or any standard Python environment manager).
 
+### From PyPI
+
+```bash
+uv tool install py-debug-mcp
+py-debug-mcp
+```
+
+`uvx py-debug-mcp` runs the server without installing it, and `pip install py-debug-mcp` works in any Python 3.14 environment.
+
 ### From a local checkout
 
 ```bash
@@ -31,12 +40,7 @@ uv sync --dev
 uv run py-debug-mcp
 ```
 
-### As an installed CLI tool
-
-```bash
-uv tool install .
-py-debug-mcp
-```
+To install the checkout as a CLI tool, run `uv tool install .` in it.
 
 ### CLI options and environment variables
 
@@ -129,7 +133,7 @@ When debugging a Playwright test with a `page` object in scope, `get_page_state`
 
 The server exposes 27 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
-See [`src/py_debug_mcp/server/mcp_app.py`](src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
+See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
 ### What `wait_for_stopped` returns
 
@@ -225,11 +229,27 @@ The build backend packages every file under the included directories that git do
 
 CI runs the same check on every build.
 
+### Releasing
+
+Releases go to [PyPI](https://pypi.org/project/py-debug-mcp/) from GitHub Actions with [trusted publishing](https://docs.pypi.org/trusted-publishers/). The repository stores no PyPI token, and PyPI receives an attestation for each file.
+
+1. Set `version` in `pyproject.toml`, run `uv lock`, and give the version's section in `CHANGELOG.md` its final heading. Merge that through a pull request.
+2. Optional rehearsal: run the "Publish to TestPyPI (dry run)" workflow from the Actions tab.
+3. Publish a GitHub Release whose tag is `v` followed by the version, on the merged commit:
+
+   ```bash
+   gh release create v0.1.0 --target master --generate-notes
+   ```
+
+Publishing the release starts [`publish.yml`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/.github/workflows/publish.yml). It fails before the upload if the tag does not match the version in `pyproject.toml`, or if lint, the type check, the tests or `check_dist.py` fail. PyPI does not accept a second upload of a version, so a release that needs a correction needs a new version number.
+
+The trusted publishers are configured once per index, by the maintainer, with the values in the comment at the top of each workflow file.
+
 ## Demo
 
-For a self-contained demo of an agent using `py-debug-mcp` to inspect runtime state that it cannot read from disk, see [`docs/mystery_number_demo.md`](docs/mystery_number_demo.md).
+For a self-contained demo of an agent using `py-debug-mcp` to inspect runtime state that it cannot read from disk, see [`docs/mystery_number_demo.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/docs/mystery_number_demo.md).
 
-A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_plain_script.py`](src/py_debug_mcp/demo/demo_plain_script.py).
+A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_plain_script.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/demo/demo_plain_script.py).
 
 ## Security Considerations
 
@@ -255,4 +275,4 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+MIT. See [`LICENSE`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/LICENSE).

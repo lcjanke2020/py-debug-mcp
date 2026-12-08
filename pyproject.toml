@@ -25,6 +25,11 @@ dependencies = [
     "python-dotenv>=1.0,<2",
 ]
 
+[project.urls]
+Repository = "https://github.com/lcjanke2020/py-debug-mcp"
+Issues = "https://github.com/lcjanke2020/py-debug-mcp/issues"
+Changelog = "https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md"
+
 [project.scripts]
 py-debug-mcp = "py_debug_mcp.entry:main_server"
 

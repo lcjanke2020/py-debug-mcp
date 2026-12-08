@@ -1,0 +1,79 @@
+name: Publish to TestPyPI (dry run)
+
+# Manual rehearsal of the release path against TestPyPI: the same checks, build
+# and trusted-publishing upload as publish.yml, without touching PyPI. Start it
+# from the Actions tab, on the branch or tag to rehearse. No GitHub Release is
+# needed. A second run for a version that is already on TestPyPI uploads
+# nothing and still succeeds.
+#
+# One-time setup on test.pypi.org, by the maintainer: a trusted publisher for
+#   owner:       lcjanke2020
+#   repository:  py-debug-mcp
+#   workflow:    publish-testpypi.yml
+#   environment: testpypi
+# TestPyPI is separate from PyPI and needs its own account and publisher.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Check and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: false
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check .
+
+      - name: Type-check with pyright
+        run: uv run --no-sync pyright
+
+      - name: Run tests
+        run: uv run --no-sync pytest -v
+
+      - name: Build package distributions
+        run: uv build
+
+      - name: Check that the distributions contain only tracked files
+        run: uv run --no-sync python scripts/check_dist.py dist
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-testpypi:
+    name: Publish to TestPyPI (trusted publishing)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/py-debug-mcp/
+    permissions:
+      id-token: write # OIDC token for trusted publishing and the attestations
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+          attestations: true

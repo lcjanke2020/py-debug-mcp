@@ -1,0 +1,90 @@
+name: Publish to PyPI
+
+# Runs when a GitHub Release is published. It builds the sdist and the wheel
+# from the release's tag, runs the same checks as CI, and uploads to PyPI with
+# trusted publishing (OIDC). No token or password is stored in the repository.
+# PyPI receives PEP 740 attestations for both files.
+#
+# One-time setup on PyPI, by the maintainer: a trusted publisher for
+#   owner:       lcjanke2020
+#   repository:  py-debug-mcp
+#   workflow:    publish.yml
+#   environment: pypi
+# See "Releasing" in README.md.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Check and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          # No cache: a release build must not take anything from an earlier run.
+          enable-cache: false
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Check that the release tag matches the package version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(uv run --no-sync python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::Release tag $RELEASE_TAG does not match v$version from pyproject.toml"
+            exit 1
+          fi
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check .
+
+      - name: Type-check with pyright
+        run: uv run --no-sync pyright
+
+      - name: Run tests
+        run: uv run --no-sync pytest -v
+
+      - name: Build package distributions
+        run: uv build
+
+      - name: Check that the distributions contain only tracked files
+        run: uv run --no-sync python scripts/check_dist.py dist
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI (trusted publishing)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/py-debug-mcp/
+    permissions:
+      id-token: write # OIDC token for trusted publishing and the attestations
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      # No password input, so the action authenticates with OIDC. It checks the
+      # package metadata before it uploads.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
