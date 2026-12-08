@@ -233,24 +233,34 @@ CI runs the same check on every build.
 
 Releases go to [PyPI](https://pypi.org/project/py-debug-mcp/) from GitHub Actions with [trusted publishing](https://docs.pypi.org/trusted-publishers/). The repository stores no PyPI token, and PyPI receives an attestation for each file.
 
-1. Set `version` in `pyproject.toml`, run `uv lock`, and give the version's section in `CHANGELOG.md` its final heading. Merge that through a pull request, and note the SHA of the merged commit.
-2. Rehearse: run the "Publish to TestPyPI (rehearsal)" workflow from the Actions tab on that commit. It is a real upload to TestPyPI. TestPyPI keeps the first files it receives for a version, so a later run with a different build of the same version fails at the upload.
-3. Publish a GitHub Release whose tag is `v` followed by the version, on the commit that was rehearsed. Pass its SHA, not `master`, so that a later merge cannot slip into the release:
+1. Set `version` in `pyproject.toml`, run `uv lock`, and give the version's section in `CHANGELOG.md` its final heading. Merge that through a pull request.
+2. Rehearse: run the "Publish to TestPyPI (rehearsal)" workflow on `master`, from the Actions tab or from the command line. A manual run takes a branch or a tag, not a commit, so read the commit it built from the run afterwards:
 
    ```bash
-   gh release create v0.1.0 --target <sha> --generate-notes
+   gh workflow run publish-testpypi.yml --ref master
+   gh run list --workflow publish-testpypi.yml --limit 1   # shows the run's id
+   gh run view <run-id> --json headSha --jq .headSha       # the commit that was rehearsed
+   ```
+
+   It is a real upload to TestPyPI. TestPyPI keeps the first files it receives for a version, so a later run with a different build of the same version fails at the upload.
+3. Publish a GitHub Release whose tag is `v` followed by the version, on the commit that was rehearsed. Pass the full SHA from step 2, not `master`, so that a later merge cannot slip into the release:
+
+   ```bash
+   gh release create v0.1.0 --target <full-sha> --generate-notes
    ```
 
 4. Approve the deployment to the `pypi` environment when the run asks for it.
 
-Publishing the release starts [`publish.yml`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/.github/workflows/publish.yml). It fails before the upload if the tag does not match the version in `pyproject.toml`, or if lint, the type check, the tests or `check_dist.py` fail. A release marked as a pre-release on GitHub is not uploaded.
+Publishing the release starts [`publish.yml`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/.github/workflows/publish.yml). It fails before the upload if the tag does not match the version in `pyproject.toml`, or if lint, the type check, the tests or `check_dist.py` fail. A release marked as a pre-release on GitHub is not uploaded. Changing it to a full release later does not start the workflow either. To upload it, remove the release with `gh release delete v0.1.0` (the tag stays) and publish it again with `gh release create v0.1.0 --verify-tag --generate-notes`.
 
 If the run fails before the upload, the version is still unused on PyPI:
 
 - For a failure that has nothing to do with the code, run the failed jobs again: `gh run rerun <run-id> --failed`.
 - For a wrong commit or a wrong version, remove the release and its tag with `gh release delete v0.1.0 --cleanup-tag`, correct the problem, and publish the release again.
 
-After the upload, PyPI does not accept other files for that version. A correction then needs a new version number.
+If the upload stops part-way, for example after the wheel and before the sdist, run the failed job again in the same way. It uploads the files that the run already built, and PyPI accepts a file it already has when the content is identical.
+
+Once a file is on PyPI, PyPI does not accept different content under that file name. A correction to a published version then needs a new version number.
 
 #### One-time setup
 
