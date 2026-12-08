@@ -70,6 +70,24 @@ Point your MCP client at the server's SSE endpoint. For example, in Copilot CLI 
 
 Restart your MCP client after updating its configuration so it loads the `py-debug-mcp` tools.
 
+### Agent Skill, persistent services, and troubleshooting
+
+The repository has an [Agent Skill](https://agentskills.io/) in [`skills/py-debug-mcp/`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/SKILL.md). It gives an agent the operational knowledge that the MCP tool schemas do not carry:
+
+- **Skill**: [`SKILL.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/SKILL.md) (quick start, launch modes, debugging workflow, and client configuration)
+- **macOS persistent service (`launchd`)**: [`references/launchd-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/launchd-service.md)
+- **Linux persistent service (`systemd --user`)**: [`references/systemd-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/systemd-service.md)
+- **Troubleshooting**: [`references/troubleshooting.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/troubleshooting.md) (port conflicts, MCP config errors, breakpoints, handshakes after a restart, and Playwright display setup)
+- **Demos**: [`references/demos.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/demos.md) (the demo targets in this repository)
+
+The guides are plain Markdown, so a person can follow them too. The skill is not part of the installed package. To give it to an agent, copy the `skills/py-debug-mcp` directory from a checkout into the directory where the agent looks for skills. For Claude Code that is `~/.claude/skills/`:
+
+```bash
+git clone https://github.com/lcjanke2020/py-debug-mcp.git
+mkdir -p ~/.claude/skills
+cp -R py-debug-mcp/skills/py-debug-mcp ~/.claude/skills/
+```
+
 ## Launch Configuration
 
 `create_session` supports three calling styles:
@@ -165,6 +183,14 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 .
 ├── docs/
 │   └── mystery_number_demo.md  Self-contained agent debugging demo
+├── skills/
+│   └── py-debug-mcp/           Agent Skill and operational guides
+│       ├── SKILL.md            Setup, launch modes, and debugging workflow
+│       └── references/
+│           ├── demos.md            Checked-in demo catalog
+│           ├── launchd-service.md  macOS Launch Agent setup
+│           ├── systemd-service.md  Linux systemd user service setup
+│           └── troubleshooting.md  Common issues and cleanup
 ├── scripts/
 │   └── check_dist.py           Release-artifact content check
 ├── CHANGELOG.md                Changes to the tool contract

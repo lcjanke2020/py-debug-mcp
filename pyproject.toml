@@ -52,7 +52,7 @@ packages = ["src/py_debug_mcp"]
 # adds pyproject.toml, README.md, LICENSE and .gitignore itself.
 # scripts/check_dist.py verifies the built archives.
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "tests", "docs", "scripts", "uv.lock", "CHANGELOG.md"]
+only-include = ["src", "tests", "docs", "skills", "scripts", "uv.lock", "CHANGELOG.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
