@@ -308,7 +308,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 - By default, the MCP server binds to `127.0.0.1` (configurable via `--host`), and `debugpy`/DAP listeners always bind to `127.0.0.1` on an ephemeral port.
 - **Localhost is not an authentication boundary.** `py-debug-mcp` does not implement authentication. Any local process or client that can reach the SSE endpoint can execute arbitrary Python code under the OS user account running `py-debug-mcp`.
 - **Do not bind `--host` to a non-loopback interface** (such as `0.0.0.0`) or expose the port to a network without strong authentication and network isolation.
-- The server does not attach to arbitrary pre-existing processes: each `create_session` call spawns a new child subprocess that the server tracks and terminates on cleanup or shutdown.
+- The server does not attach to arbitrary pre-existing processes: each `create_session` call spawns a new child subprocess that the server tracks and terminates on cleanup or shutdown. Shutdown covers `Ctrl+C` (SIGINT) and SIGTERM. A server that is ended with SIGKILL cannot terminate anything.
 
 ### High-Privilege Tools
 

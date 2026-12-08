@@ -223,9 +223,9 @@ before it was not possible or left something behind.
    kill -INT <PID>
    ```
 
-   `kill -INT` is the same signal as `Ctrl+C`. In 0.1.0 a plain `kill`
-   (SIGTERM) stops the server and leaves the programs of open sessions
-   running.
+   `kill -INT` is the same signal as `Ctrl+C`. A plain `kill` (SIGTERM)
+   works as well from 0.1.1 on. In 0.1.0 it stops the server and leaves
+   the programs of open sessions running.
 3. **Look for orphaned debug processes.** List them first:
 
    ```bash

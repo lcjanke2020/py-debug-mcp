@@ -4,6 +4,18 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
+## 0.1.1
+
+### Server shutdown
+
+- **Fix: SIGTERM ends the programs under debug.** When the server received SIGTERM while debug sessions were open, it exited and left their programs running. It now terminates every open session first, as it already did for `Ctrl+C` (SIGINT). The server still ends by the signal, so a service manager sees the same exit status as before. SIGTERM is what `kill <PID>`, `launchctl stop` and `systemctl stop` send.
+
+No tool accepts or returns anything different in this version.
+
+### Documentation
+
+- The Agent Skill under `skills/py-debug-mcp/`, with guides for running the server as a `launchd` or `systemd` service and for troubleshooting, is part of the source distribution from this version on.
+
 ## 0.1.0
 
 ### Names

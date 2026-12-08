@@ -15,7 +15,7 @@ of this file via the `file=` parameter to add_breakpoints / remove_breakpoints
 
 Resolve labels to line numbers with:
 
-    grep -n "# BP:" src/py_debug_mcp/demo/demo_helpers.py
+    grep -nE "# BP:[A-Z0-9_]+$" src/py_debug_mcp/demo/demo_helpers.py
 """
 
 from typing import Any

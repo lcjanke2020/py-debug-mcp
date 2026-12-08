@@ -14,13 +14,18 @@ service layer, and return structured results.
 import atexit
 import logging
 import os
-from typing import Any
+import signal
+from typing import Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
 
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
 from py_debug_mcp.server.session_manager import SessionManager
+
+
+if TYPE_CHECKING:
+    from types import FrameType
 
 logger = logging.getLogger(__name__)
 
@@ -677,6 +682,29 @@ def resolve_port(port: int | None) -> int:
     return int(os.environ.get("PY_DEBUG_MCP_PORT", str(DEFAULT_PORT)))
 
 
+def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
+    """Make SIGTERM end the debug sessions before it ends the server.
+
+    The web server handles SIGTERM itself: it shuts down, puts back the
+    handler that was installed before it started, and raises the signal
+    again.  With the default handler the process dies at that point, and
+    `atexit` hooks do not run, so the programs under debug would be left
+    running.  The handler installed here is the one that is put back.  It
+    terminates the sessions and then lets the signal end the process in
+    the default way, so the exit status still shows the signal.
+
+    SIGINT needs nothing: Python turns it into `KeyboardInterrupt`, the
+    interpreter exits normally, and the `atexit` hook runs.
+    """
+
+    def handle(signum: int, _frame: FrameType | None) -> None:
+        manager.terminate_all()
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+
+    signal.signal(signal.SIGTERM, handle)
+
+
 def run_server(
     port: int | None = None,
     host: str = "127.0.0.1",
@@ -691,6 +719,7 @@ def run_server(
 
     manager = SessionManager()
     atexit.register(manager.terminate_all)
+    terminate_sessions_on_sigterm(manager)
     server = create_mcp_server(host=host, port=port, manager=manager)
 
     logger.info(

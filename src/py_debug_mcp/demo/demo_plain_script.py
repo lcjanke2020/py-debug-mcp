@@ -10,7 +10,7 @@ Breakpoint locations are marked with "# BP:<LABEL>" comments so the demo
 stays resilient when nearby edits move line numbers.  Resolve labels to
 line numbers before calling create_session::
 
-    grep -n "# BP:" src/py_debug_mcp/demo/demo_plain_script.py
+    grep -nE "# BP:[A-Z0-9_]+$" src/py_debug_mcp/demo/demo_plain_script.py
 
 Station labels:
   BP:STATION_1 — fizz_buzz function call
