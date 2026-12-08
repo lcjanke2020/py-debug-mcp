@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 # runner can need a while before it starts Python at all: a first `uv run`
 # builds the environment.
 DEFAULT_CONNECT_TIMEOUT = 30.0
+# How long `SessionManager.terminate_all` waits for sessions that are still
+# being created: the default time to connect, plus room for the setup after it.
+STARTING_SESSIONS_WAIT = DEFAULT_CONNECT_TIMEOUT + 15.0
 _CONNECT_RETRY_INTERVAL = 0.25
 # After debugpy reports the end of the program, how long to wait for the
 # process itself to finish so that its exit code can be reported.
@@ -965,6 +968,10 @@ class SessionManager:
     def __init__(self) -> None:
         self._sessions: dict[str, DebugSession] = {}
         self._lock = threading.Lock()
+        # Sessions whose constructor is still running.  Their program has
+        # been launched, but they are not in `_sessions` yet.
+        self._starting = 0
+        self._none_starting = threading.Condition(self._lock)
 
     def create_session(
         self,
@@ -1044,13 +1051,20 @@ class SessionManager:
             config=config,
         )
 
-        session = DebugSession(
-            config=resolved_config,
-            breakpoint_lines=breakpoint_lines,
-            connect_timeout=connect_timeout if connect_timeout is not None else DEFAULT_CONNECT_TIMEOUT,
-        )
         with self._lock:
-            self._sessions[session.session_id] = session
+            self._starting += 1
+        try:
+            session = DebugSession(
+                config=resolved_config,
+                breakpoint_lines=breakpoint_lines,
+                connect_timeout=connect_timeout if connect_timeout is not None else DEFAULT_CONNECT_TIMEOUT,
+            )
+            with self._lock:
+                self._sessions[session.session_id] = session
+        finally:
+            with self._none_starting:
+                self._starting -= 1
+                self._none_starting.notify_all()
         logger.info(
             "Created session %s for %s",
             session.session_id,
@@ -1070,8 +1084,22 @@ class SessionManager:
             logger.info("Terminated session %s", session_id)
 
     def terminate_all(self) -> None:
-        """Terminate all active sessions (used on server shutdown)."""
-        with self._lock:
+        """Terminate all active sessions (used on server shutdown).
+
+        A session that is still being created has launched its program
+        but is not registered yet.  Wait for such sessions first, so that
+        their programs are terminated too.  A constructor that fails
+        terminates its own program.  The wait is limited to
+        `STARTING_SESSIONS_WAIT` seconds, so that a launch that hangs
+        cannot keep the server from stopping.
+        """
+        with self._none_starting:
+            if not self._none_starting.wait_for(lambda: self._starting == 0, timeout=STARTING_SESSIONS_WAIT):
+                logger.warning(
+                    "%d session(s) still starting after %.0f seconds; their programs may be left running",
+                    self._starting,
+                    STARTING_SESSIONS_WAIT,
+                )
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for session in sessions:

@@ -15,6 +15,7 @@ import atexit
 import logging
 import os
 import signal
+import threading
 from typing import Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
@@ -693,14 +694,29 @@ def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
     terminates the sessions and then lets the signal end the process in
     the default way, so the exit status still shows the signal.
 
-    SIGINT needs nothing: Python turns it into `KeyboardInterrupt`, the
-    interpreter exits normally, and the `atexit` hook runs.
+    While the sessions are terminated, further SIGTERM and SIGINT signals
+    are ignored.  Terminating a session can take seconds, and a second
+    signal in that time would otherwise end the process, or raise
+    `KeyboardInterrupt`, before the remaining sessions are done.
+
+    SIGINT alone needs nothing: Python turns it into `KeyboardInterrupt`,
+    the interpreter exits normally, and the `atexit` hook runs.
+
+    Signal handlers can only be set from the main thread.  From any other
+    thread this function does nothing, as the web server does with its
+    own handlers, so that `run_server` still works there.
     """
+    if threading.current_thread() is not threading.main_thread():
+        return
 
     def handle(signum: int, _frame: FrameType | None) -> None:
-        manager.terminate_all()
-        signal.signal(signum, signal.SIG_DFL)
-        signal.raise_signal(signum)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            manager.terminate_all()
+        finally:
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
 
     signal.signal(signal.SIGTERM, handle)
 

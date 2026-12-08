@@ -9,6 +9,8 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 ### Server shutdown
 
 - **Fix: SIGTERM ends the programs under debug.** When the server received SIGTERM while debug sessions were open, it exited and left their programs running. It now terminates every open session first, as it already did for `Ctrl+C` (SIGINT). The server still ends by the signal, so a service manager sees the same exit status as before. SIGTERM is what `kill <PID>`, `launchctl stop` and `systemctl stop` send.
+- **Fix: a stop also ends a session that is still being created.** `create_session` launches the program before the session is registered. A SIGTERM in that time used to leave the launched program running. The server now waits for such a session, for at most 45 seconds, and then terminates it with the others.
+- **Fix: a second SIGTERM or `Ctrl+C` does not cut the cleanup short.** While the server terminates its sessions after a SIGTERM, it ignores further SIGTERM and SIGINT signals.
 
 No tool accepts or returns anything different in this version.
 
