@@ -1,0 +1,375 @@
+---
+name: py-debug-mcp
+description: >
+  Use the py-debug-mcp MCP debug server as a general-purpose Python
+  debugger driven by an agent: launch any Python target (plain script,
+  `-m module`, or pytest test) under debugpy, set breakpoints, step
+  through code, inspect variables, and evaluate expressions over MCP.
+  The server handles all subprocess and debugpy lifecycle management,
+  so you never start debugpy manually. Use this skill for setup,
+  persistent service installation (macOS launchd and Linux systemd),
+  launch mode selection, workflow guidance, SSE transport configuration,
+  and troubleshooting. Playwright page-state inspection is available when
+  the debuggee happens to be a Playwright test, but is not required.
+---
+
+# py-debug-mcp Skill
+
+`py-debug-mcp` is a **general-purpose Python debugger** exposed over MCP.
+It launches any Python target (plain scripts, `-m module` invocations, or
+pytest tests) under `debugpy` and lets an agent control execution:
+breakpoints, stepping, variable inspection and mutation, expression
+evaluation, watch expressions, conditional breakpoints, logpoints,
+exception breakpoints, goto, and optional Playwright page-state
+inspection.
+
+> **Install note:** Prefer `uv tool install py-debug-mcp` for normal use.
+> A local repository checkout is only needed for running the checked-in
+> demos or developing `py-debug-mcp` from source. For arbitrary Python
+> targets, pass an explicit `cwd` and choose a `runner` /
+> `python_executable` combination whose environment can import `debugpy`
+> (see [Launch Modes](#launch-modes)).
+
+Use this skill for the parts of `py-debug-mcp` that are **not** obvious
+from raw MCP tool schemas:
+
+- one-time setup, installation, and persistent service configuration
+- choosing a launch mode (script / module / pytest shorthand)
+- the normal debugging workflow and 0.1.0 tool contract
+- SSE transport configuration across MCP clients
+- troubleshooting and cleanup
+- architecture context
+
+> **Important:** This skill is **not** the authoritative API reference for
+> `py-debug-mcp` tools. The authoritative tool surface lives in the live
+> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (27 registered
+> tools). See `CHANGELOG.md` for recent tool contract details, and check
+> live MCP tool metadata for exact parameter schemas.
+>
+> **Repository paths:** Paths in this skill that start with `src/` or
+> `docs/`, and `CHANGELOG.md`, are relative to the root of the
+> [py-debug-mcp repository](https://github.com/lcjanke2020/py-debug-mcp).
+> They are not part of the skill directory.
+
+---
+
+## What This Skill Covers
+
+Use this skill when you need to:
+
+- install or verify `py-debug-mcp` locally
+- wire the MCP server into Copilot CLI, Gemini CLI, Claude Code, or another MCP client
+- understand the usual debug session flow
+- run the SSE server manually or as a persistent service (launchd on macOS, systemd on Linux)
+- troubleshoot session startup, breakpoint, or Playwright display issues
+- run the checked-in demos
+
+---
+
+## Quick Start
+
+### 1. Install `py-debug-mcp`
+
+```bash
+uv tool install py-debug-mcp
+```
+
+> **Important:** Installing via `uv tool install` installs the server
+> command, not your debug target's dependencies. Point `create_session`
+> at your target project with `cwd` and ensure the selected target
+> interpreter can import `debugpy`.
+
+### 2. Start the MCP server
+
+```bash
+py-debug-mcp --port 9718
+```
+
+### 3. Add MCP server config
+
+**Copilot CLI**: add to `~/.copilot/mcp-config.json`:
+
+```json
+{
+  "mcpServers": {
+    "py-debug-mcp": {
+      "type": "sse",
+      "url": "http://127.0.0.1:9718/sse"
+    }
+  }
+}
+```
+
+**Gemini CLI**: add to `.gemini/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "py-debug-mcp": {
+      "url": "http://127.0.0.1:9718/sse"
+    }
+  }
+}
+```
+
+**Claude Code**: register the server from the command line:
+
+```bash
+claude mcp add --transport sse py-debug-mcp http://127.0.0.1:9718/sse
+```
+
+### 4. Sanity-check the server
+
+```text
+Tool: health_check
+Parameters: {}
+Response: {"ok": true, "status": "running"}
+```
+
+If that succeeds, the MCP wiring is working.
+
+> **Important:** Current Copilot CLI builds reject a bare `"url"` config
+> for remote MCP servers. If startup fails with an `invalid_union` error
+> mentioning `command`, `args`, or `type`, add `"type": "sse"` to the
+> `py-debug-mcp` entry.
+>
+> **Important:** After changing MCP config, restart your MCP client so it
+> reloads the server list.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    Client["Agent / MCP Client"] -->|"MCP over SSE (127.0.0.1:9718)"| Server["py-debug-mcp (FastMCP)"]
+    Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
+```
+
+- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 27 debugging tools.
+- **SessionManager** (`py_debug_mcp.server.session_manager`) owns active debug sessions and their subprocesses.
+- **DebugSession** wraps a single `debugpy` subprocess plus its DAP TCP connection.
+- **Service layer** (`py_debug_mcp.server.service`) bridges MCP tool calls to the session manager.
+
+### Why an MCP server instead of direct `debugpy` access?
+
+1. **Lifecycle management.** The server launches `debugpy`, allocates an ephemeral localhost port, connects DAP, drains subprocess pipes (avoiding OS pipe-buffer deadlocks), and ends the subprocess when the session is terminated.
+2. **Session persistence.** Sessions survive independently of any single client connection and can be resumed by `session_id` over SSE.
+3. **Protocol translation.** The agent calls structured MCP tools instead of speaking raw framed DAP over TCP.
+
+---
+
+## Setup & Installation
+
+### Prerequisites
+
+- Python 3.14+
+- [uv](https://docs.astral.sh/uv/) (recommended, or another standard Python environment manager)
+
+### Install via `uv tool install` (recommended)
+
+```bash
+uv tool install py-debug-mcp
+```
+
+This installs `py-debug-mcp` as a globally available command in an
+isolated environment managed by `uv`.
+
+Verify the installation:
+
+```bash
+py-debug-mcp --help
+```
+
+> **Version management:** Use `uv tool upgrade py-debug-mcp` to upgrade,
+> `uv tool install py-debug-mcp==<version> --force` to pin or roll back,
+> and `uv tool uninstall py-debug-mcp` to remove.
+
+### Alternative: Install from a local source checkout
+
+If you have the repository checked out (for development or running the
+checked-in demos):
+
+```bash
+cd /path/to/py-debug-mcp
+uv sync --dev
+```
+
+When running from a source checkout, use `uv run py-debug-mcp` instead
+of bare `py-debug-mcp` (or run `uv tool install .` to install the local
+checkout as a global tool).
+
+---
+
+## Launch Modes
+
+The MCP `create_session` tool accepts JSON-serializable launch fields
+that map to `LaunchConfig` in `src/py_debug_mcp/launch_config.py`. MCP
+clients pass flat keyword arguments; Python callers of `SessionManager`
+may construct `LaunchConfig` directly.
+
+Three launch modes are supported:
+
+| Mode | Use when | Required fields |
+|------|----------|-----------------|
+| **script** | Debugging an arbitrary Python script (`python path/to/foo.py ...`) | `script=`, `breakpoint_lines=` |
+| **module** | Debugging a runnable module (`python -m pkg.tool ...`) | `module=`, `primary_file=`, `breakpoint_lines=` |
+| **pytest** (shorthand / default) | Debugging a `test_*.py` collected by pytest | `test_file=`, `breakpoint_lines=` |
+
+Common optional launch fields:
+
+- `cwd`: working directory for the debuggee (defaults to the MCP server's cwd). Relative `script`, `primary_file`, `test_file`, and `env_file` paths, as well as relative `file` paths passed later to `add_breakpoints`, `remove_breakpoints`, and `goto_targets`, resolve against `cwd`.
+- `runner`: argv prefix wrapping the Python invocation. Defaults to `["uv", "run", "--"]`. To bypass `uv` entirely, pass `runner=[]` and set `python_executable` to the interpreter you want. When using a non-`uv` wrapper runner, omit `--`; `py-debug-mcp` does not inject one.
+- `python_executable`: interpreter token used after `runner` and before `-m debugpy` (default `"python"`). With `runner=[]`, use an explicit venv path or versioned executable such as `"/path/to/.venv/bin/python"` or `"python3.14"`.
+- `args`: extra arguments appended after the target (preferred over `pytest_args` when using `module="pytest"`).
+- `env`: extra environment variables for the subprocess (merged on top of the server's environment).
+- `env_file`: path to a dotenv-format (`KEY=VALUE` per line) file whose entries are loaded into the subprocess environment. **Precedence:** the file is loaded first, then `env=` overrides matching keys so callers can layer per-call overrides on top of a shared base. A missing path raises `FileNotFoundError`; blank entries (`KEY=` or bare `KEY`) are skipped so they do not shadow inherited variables with empty strings. Prefer `env_file` over `env=` for secret-bearing values so secrets do not land in MCP tool-call logs.
+- `connect_timeout`: seconds to wait for `debugpy` to start listening (default `30`). Raise this when a runner needs time before Python starts (for example, a first `uv run` building a virtualenv).
+- `pytest_args`: deprecated pytest-mode shorthand (e.g. `["-s", "--headed"]`); prefer `module="pytest"` with `args=`.
+
+> **`debugpy` requirement:** `py-debug-mcp` launches the debuggee as
+> `<runner...> <python_executable> -m debugpy --listen ... <target>`.
+> The interpreter selected by `runner` / `python_executable` must be able
+> to import `debugpy`. If the target environment does not include
+> `debugpy`, install it there (for example
+> `uv pip install --python /path/to/.venv/bin/python debugpy` or
+> `pip install debugpy`).
+
+Validation and scoping rules worth knowing:
+
+- `test_file` and `script` are mutually exclusive.
+- `args` cannot be used in the default pytest shorthand without an explicit `module=` or `script=`.
+- `pytest_args` is only valid in the pytest shorthand (not with explicit `module=` or `script=`).
+- `primary_file` requires explicit `module=` or `script=`; it is rejected in the default pytest shorthand.
+- Blank or whitespace-only string arguments (`test_file`, `primary_file`, `module`, `script`, `python_executable`, `cwd`, `env_file`) are rejected with an error naming the argument.
+- **Only the launched program is debugged.** Child Python processes started via `subprocess` or `multiprocessing` run without the debugger (`--configure-subProcess False`), so breakpoints in child processes are not hit.
+
+---
+
+## Demos
+
+For checked-in demo programs, breakpoint-label lookup, and example
+`create_session` calls, see **[references/demos.md](references/demos.md)**.
+Read that reference only when the user wants to run or present a
+`py-debug-mcp` demo.
+
+---
+
+## Recommended Workflow
+
+A normal debugging session looks like this:
+
+1. **Check connectivity** with `health_check`.
+2. **Create a session** with `create_session` (pick the right launch mode from [Launch Modes](#launch-modes)). Check `data.results` to confirm each requested breakpoint has `verified: true` and note its `bound_line` (debugpy moves breakpoints on blank or comment lines to nearby executable code).
+3. **Wait for a stop** with `wait_for_stopped`. `data.status` is always one of `"stopped"`, `"exited"`, or `"timeout"`:
+   - On `"stopped"`, `frame_id` is the frame where execution paused and `primary_frame_id` is the frame in the session's primary file.
+   - Pass `frame_id` to `get_scopes`, `evaluate_expression`, and `evaluate_watches` to inspect the stopped frame.
+   - If the debuggee is a Playwright test with a `page` object in scope, pass `primary_frame_id` to `get_page_state` (for non-Playwright targets it returns `available: false`).
+   - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
+   - On `"timeout"`, call `wait_for_stopped` again or call `pause` to interrupt the program.
+4. **Inspect state** with `get_stack_trace`, `get_threads`, `get_scopes`, `get_variables`, `evaluate_expression`, and watch tools. Logpoint messages appear in `get_status` under `debugger_output` (last 2000 characters), not in program `stdout`.
+5. **Drive execution** with `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `pause`, or `goto`:
+   - Resume, step, and `goto` require a paused program (they return an error if the program is running or has exited).
+   - Call `wait_for_stopped` after every request that resumes execution or moves the instruction pointer; uncollected stops are dropped on the next resume or step.
+6. **Terminate the session** with `terminate_session`.
+
+> **You never start `debugpy` manually.** The server owns subprocess
+> launch, DAP connection, and teardown.
+
+---
+
+## Server Management
+
+Start the server manually before connecting your agent:
+
+```bash
+# Default (127.0.0.1:9718)
+py-debug-mcp
+
+# Custom port (or set PY_DEBUG_MCP_PORT)
+py-debug-mcp --port 9800
+```
+
+> **Security note:** `py-debug-mcp` has no authentication and executes
+> arbitrary Python code under the OS user running the server. Keep it
+> bound to loopback (`127.0.0.1`, the default). Do not bind `--host` to
+> a non-loopback address such as `0.0.0.0` without strong authentication
+> and network isolation.
+>
+> **Source checkouts:** If running from a local checkout via `uv sync`,
+> prefix commands with `uv run` (for example `uv run py-debug-mcp --port 9718`).
+
+Point your MCP client at `http://127.0.0.1:<port>/sse`:
+
+```json
+{
+  "mcpServers": {
+    "py-debug-mcp": {
+      "type": "sse",
+      "url": "http://127.0.0.1:9718/sse"
+    }
+  }
+}
+```
+
+To stop a server that you started by hand, call `terminate_session`
+for every active session first, then press `Ctrl+C`.
+
+> **Stopping with open sessions (0.1.0):** `Ctrl+C` (SIGINT) also ends
+> the `debugpy` subprocesses of sessions that are still open.
+> `kill <PID>` (SIGTERM) does not: the server exits and the programs
+> under debug keep running. Terminate the sessions first, or see
+> [Full cleanup](references/troubleshooting.md#full-cleanup).
+
+### macOS: Install as a Persistent Service (launchd)
+
+Register `py-debug-mcp` as a macOS Launch Agent so it starts
+automatically on login and survives reboots. See
+**[references/launchd-service.md](references/launchd-service.md)** for
+full setup instructions covering:
+
+- Plist generation for the recommended `uv tool install` path plus a source-checkout variant
+- Loading, verifying, stopping, and unloading the service
+- Upgrading to a new version
+- Quick reference command table
+- launchd-specific troubleshooting
+
+### Linux: Install as a Persistent Service (systemd)
+
+Register `py-debug-mcp` as a systemd user service so it starts
+automatically on login (or at boot with lingering) and survives reboots.
+See **[references/systemd-service.md](references/systemd-service.md)**
+for full setup instructions covering:
+
+- Lingering setup (ensures the service survives reboots)
+- Unit file generation for the recommended `uv tool install` path plus a source-checkout variant
+- Enabling, starting, stopping, and removing the service
+- Upgrading to a new version
+- Quick reference command table
+- systemd-specific troubleshooting
+
+---
+
+## Troubleshooting
+
+See **[references/troubleshooting.md](references/troubleshooting.md)**
+for detailed troubleshooting including:
+
+- Port conflicts
+- Session creation failures (missing `uv`, missing `debugpy`, `connect_timeout`)
+- MCP config errors (`invalid_union`)
+- Breakpoints not firing or binding to a different line
+- Stale sessions
+- MCP handshake failures after server restart (`-32602`)
+- Headed and headless Playwright display / `XAUTHORITY` issues
+- Full cleanup commands
+
+---
+
+## Where to Find Tool Details
+
+Use these sources, in this order:
+
+1. **Live MCP tool docs** in the agent runtime: best source for exact parameters and return shapes.
+2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 27 registered tools and their docstrings.
+3. **`CHANGELOG.md`**: breaking and additive changes to tool behavior.
