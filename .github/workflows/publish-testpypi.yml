@@ -1,17 +1,24 @@
-name: Publish to TestPyPI (dry run)
+name: Publish to TestPyPI (rehearsal)
 
 # Manual rehearsal of the release path against TestPyPI: the same checks, build
-# and trusted-publishing upload as publish.yml, without touching PyPI. Start it
-# from the Actions tab, on the branch or tag to rehearse. No GitHub Release is
-# needed. A second run for a version that is already on TestPyPI uploads
-# nothing and still succeeds.
+# and trusted-publishing upload as publish.yml, without touching PyPI. It is a
+# real upload to TestPyPI. Start it from the Actions tab, on the branch or tag
+# to rehearse. No GitHub Release is needed.
 #
-# One-time setup on test.pypi.org, by the maintainer: a trusted publisher for
-#   owner:       lcjanke2020
-#   repository:  py-debug-mcp
-#   workflow:    publish-testpypi.yml
-#   environment: testpypi
-# TestPyPI is separate from PyPI and needs its own account and publisher.
+# TestPyPI keeps the first files it receives for a version. A later run whose
+# build differs from them fails at the upload, so that a green run always
+# means TestPyPI serves the files of that run. To rehearse changed content,
+# use a version that is not on TestPyPI yet.
+#
+# One-time setup by the maintainer:
+# 1. On test.pypi.org, a trusted publisher for
+#      owner:       lcjanke2020
+#      repository:  py-debug-mcp
+#      workflow:    publish-testpypi.yml
+#      environment: testpypi
+#    TestPyPI is separate from PyPI and needs its own account and publisher.
+#    It matches the workflow by this file's name.
+# 2. On GitHub, the environment `testpypi`. It needs no reviewer.
 on:
   workflow_dispatch:
 
@@ -23,10 +30,12 @@ jobs:
     name: Check and build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
           enable-cache: false
 
@@ -75,5 +84,4 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
           attestations: true

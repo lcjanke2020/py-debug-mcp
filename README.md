@@ -31,7 +31,7 @@ uv tool install py-debug-mcp
 py-debug-mcp
 ```
 
-`uvx py-debug-mcp` runs the server without installing it, and `pip install py-debug-mcp` works in any Python 3.14 environment.
+`uvx py-debug-mcp` runs the server without installing it, and `pip install py-debug-mcp` works in any environment with Python 3.14 or later.
 
 ### From a local checkout
 
@@ -233,17 +233,31 @@ CI runs the same check on every build.
 
 Releases go to [PyPI](https://pypi.org/project/py-debug-mcp/) from GitHub Actions with [trusted publishing](https://docs.pypi.org/trusted-publishers/). The repository stores no PyPI token, and PyPI receives an attestation for each file.
 
-1. Set `version` in `pyproject.toml`, run `uv lock`, and give the version's section in `CHANGELOG.md` its final heading. Merge that through a pull request.
-2. Optional rehearsal: run the "Publish to TestPyPI (dry run)" workflow from the Actions tab.
-3. Publish a GitHub Release whose tag is `v` followed by the version, on the merged commit:
+1. Set `version` in `pyproject.toml`, run `uv lock`, and give the version's section in `CHANGELOG.md` its final heading. Merge that through a pull request, and note the SHA of the merged commit.
+2. Rehearse: run the "Publish to TestPyPI (rehearsal)" workflow from the Actions tab on that commit. It is a real upload to TestPyPI. TestPyPI keeps the first files it receives for a version, so a later run with a different build of the same version fails at the upload.
+3. Publish a GitHub Release whose tag is `v` followed by the version, on the commit that was rehearsed. Pass its SHA, not `master`, so that a later merge cannot slip into the release:
 
    ```bash
-   gh release create v0.1.0 --target master --generate-notes
+   gh release create v0.1.0 --target <sha> --generate-notes
    ```
 
-Publishing the release starts [`publish.yml`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/.github/workflows/publish.yml). It fails before the upload if the tag does not match the version in `pyproject.toml`, or if lint, the type check, the tests or `check_dist.py` fail. PyPI does not accept a second upload of a version, so a release that needs a correction needs a new version number.
+4. Approve the deployment to the `pypi` environment when the run asks for it.
 
-The trusted publishers are configured once per index, by the maintainer, with the values in the comment at the top of each workflow file.
+Publishing the release starts [`publish.yml`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/.github/workflows/publish.yml). It fails before the upload if the tag does not match the version in `pyproject.toml`, or if lint, the type check, the tests or `check_dist.py` fail. A release marked as a pre-release on GitHub is not uploaded.
+
+If the run fails before the upload, the version is still unused on PyPI:
+
+- For a failure that has nothing to do with the code, run the failed jobs again: `gh run rerun <run-id> --failed`.
+- For a wrong commit or a wrong version, remove the release and its tag with `gh release delete v0.1.0 --cleanup-tag`, correct the problem, and publish the release again.
+
+After the upload, PyPI does not accept other files for that version. A correction then needs a new version number.
+
+#### One-time setup
+
+By the maintainer, once per index:
+
+- **Trusted publisher** on PyPI and on TestPyPI, with the values in the comment at the top of each workflow file. Each index matches the workflow by its file name, so renaming `publish.yml` or `publish-testpypi.yml` breaks publishing until the publisher entry is changed too.
+- **GitHub environments** `pypi` and `testpypi` (Settings, Environments). Give `pypi` a required reviewer, and limit its deployments to tags that match `v*`; a rule for protected branches only would block every release, because a release runs on a tag. The index does not check which branch or tag a workflow runs on. Without these rules, anyone who can push a branch to the repository can publish from it. `testpypi` needs no reviewer.
 
 ## Demo
 

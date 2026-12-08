@@ -5,12 +5,20 @@ name: Publish to PyPI
 # trusted publishing (OIDC). No token or password is stored in the repository.
 # PyPI receives PEP 740 attestations for both files.
 #
-# One-time setup on PyPI, by the maintainer: a trusted publisher for
-#   owner:       lcjanke2020
-#   repository:  py-debug-mcp
-#   workflow:    publish.yml
-#   environment: pypi
-# See "Releasing" in README.md.
+# A release marked as a pre-release on GitHub is not uploaded.
+#
+# One-time setup by the maintainer, see "Releasing" in README.md:
+# 1. On PyPI, a trusted publisher for
+#      owner:       lcjanke2020
+#      repository:  py-debug-mcp
+#      workflow:    publish.yml
+#      environment: pypi
+#    PyPI matches the workflow by this file's name. Renaming the file breaks
+#    publishing until the publisher entry on PyPI is changed too.
+# 2. On GitHub, the environment `pypi` with a required reviewer and with
+#    deployments limited to tags that match `v*`. PyPI does not check which
+#    ref a workflow runs on; the environment's rules are what keeps a copy of
+#    this workflow on some other branch from publishing.
 on:
   release:
     types: [published]
@@ -21,12 +29,27 @@ permissions:
 jobs:
   build:
     name: Check and build
+    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      # First, so that a mistyped tag fails within seconds. The runner's own
+      # Python is enough to read pyproject.toml.
+      - name: Check that the release tag matches the package version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::Release tag $RELEASE_TAG does not match v$version from pyproject.toml"
+            exit 1
+          fi
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
           # No cache: a release build must not take anything from an earlier run.
           enable-cache: false
@@ -36,16 +59,6 @@ jobs:
 
       - name: Sync dependencies
         run: uv sync --locked --dev
-
-      - name: Check that the release tag matches the package version
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          version="$(uv run --no-sync python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          if [ "$RELEASE_TAG" != "v$version" ]; then
-            echo "::error::Release tag $RELEASE_TAG does not match v$version from pyproject.toml"
-            exit 1
-          fi
 
       - name: Lint with ruff
         run: uv run --no-sync ruff check .
