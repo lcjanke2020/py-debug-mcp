@@ -683,6 +683,20 @@ def resolve_port(port: int | None) -> int:
     return int(os.environ.get("PY_DEBUG_MCP_PORT", str(DEFAULT_PORT)))
 
 
+def terminate_sessions_undisturbed(manager: SessionManager) -> None:
+    """Terminate all sessions; a further SIGTERM or SIGINT does not cut that short.
+
+    Terminating a session can take seconds.  A signal in that time would
+    otherwise end the process, or raise `KeyboardInterrupt`, before the
+    remaining sessions are done.  Both signals are therefore ignored from
+    here on; the caller is about to end the process anyway.
+    """
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    manager.terminate_all()
+
+
 def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
     """Make SIGTERM end the debug sessions before it ends the server.
 
@@ -694,13 +708,9 @@ def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
     terminates the sessions and then lets the signal end the process in
     the default way, so the exit status still shows the signal.
 
-    While the sessions are terminated, further SIGTERM and SIGINT signals
-    are ignored.  Terminating a session can take seconds, and a second
-    signal in that time would otherwise end the process, or raise
-    `KeyboardInterrupt`, before the remaining sessions are done.
-
-    SIGINT alone needs nothing: Python turns it into `KeyboardInterrupt`,
-    the interpreter exits normally, and the `atexit` hook runs.
+    SIGINT needs no handler: Python turns it into `KeyboardInterrupt`,
+    the interpreter exits normally, and the `atexit` hook that
+    `run_server` registers terminates the sessions.
 
     Signal handlers can only be set from the main thread.  From any other
     thread this function does nothing, as the web server does with its
@@ -710,10 +720,8 @@ def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
         return
 
     def handle(signum: int, _frame: FrameType | None) -> None:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            manager.terminate_all()
+            terminate_sessions_undisturbed(manager)
         finally:
             signal.signal(signum, signal.SIG_DFL)
             signal.raise_signal(signum)
@@ -734,7 +742,7 @@ def run_server(
     )
 
     manager = SessionManager()
-    atexit.register(manager.terminate_all)
+    atexit.register(terminate_sessions_undisturbed, manager)
     terminate_sessions_on_sigterm(manager)
     server = create_mcp_server(host=host, port=port, manager=manager)
 

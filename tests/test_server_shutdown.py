@@ -37,7 +37,6 @@ DEBUGGEE = """\
 import os
 import pathlib
 import sys
-import threading
 import time
 
 pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
@@ -227,6 +226,36 @@ def test_second_sigterm_does_not_cut_cleanup_short(
         _kill_leftover(launched)
 
 
+@pytest.mark.parametrize("second", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
+    server: tuple[subprocess.Popen[bytes], int],
+    tmp_path: Path,
+    second: signal.Signals,
+) -> None:
+    """After Ctrl+C the cleanup runs in the atexit hook; a further signal must not end the server before it is done."""
+    proc, port = server
+    script = tmp_path / "sleeper.py"
+    script.write_text(DEBUGGEE, encoding="utf-8")
+    launched_file = tmp_path / "launched.pid"
+    # As in test_second_sigterm_does_not_cut_cleanup_short: terminating this session takes the full wait.
+    runner = ["/bin/sh", "-c", f'trap "" TERM; echo $$ > "{launched_file}"; "$@"; exec sleep 300', "runner"]
+
+    asyncio.run(_create_session(port, script, tmp_path / "debuggee.pid", runner))
+    launched = _read_pid(launched_file, "the launched process")
+
+    try:
+        proc.send_signal(signal.SIGINT)
+        time.sleep(2)
+        assert proc.poll() is None, "the cleanup was expected to still be running"
+        proc.send_signal(second)
+        proc.wait(timeout=30)
+
+        assert _wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched}) is still running after the server exited"
+        assert proc.returncode == -signal.SIGINT
+    finally:
+        _kill_leftover(launched)
+
+
 class TestWithoutAServerProcess:
     """The parts of the shutdown handling that can be tested in process."""
 
@@ -296,3 +325,45 @@ class TestWithoutAServerProcess:
         stopper.start()
         stopper.join(timeout=5)
         assert not stopper.is_alive()
+
+    def test_terminate_all_waits_for_a_session_that_is_being_terminated(self) -> None:
+        terminating = threading.Event()
+        finish = threading.Event()
+
+        class SlowToEnd:
+            def terminate(self) -> None:
+                terminating.set()
+                finish.wait(timeout=10)
+
+        manager = SessionManager()
+        manager._sessions["slow"] = SlowToEnd()  # noqa: SLF001  # pyright: ignore[reportArgumentType]
+        client = threading.Thread(target=lambda: manager.terminate_session("slow"))
+        client.start()
+        assert terminating.wait(timeout=5)
+
+        stopper = threading.Thread(target=manager.terminate_all)
+        stopper.start()
+        stopper.join(timeout=0.5)
+        assert stopper.is_alive(), "terminate_all returned while a session was still being terminated"
+
+        finish.set()
+        stopper.join(timeout=5)
+        client.join(timeout=5)
+        assert not stopper.is_alive()
+
+    def test_no_session_is_created_after_shutdown_has_begun(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        created: list[object] = []
+
+        class Recorded:
+            session_id = "late"
+
+            def __init__(self, **_kwargs: object) -> None:
+                created.append(self)
+
+        monkeypatch.setattr(session_manager, "DebugSession", Recorded)
+        manager = SessionManager()
+        manager.terminate_all()
+
+        with pytest.raises(RuntimeError, match="shutting down"):
+            manager.create_session(script="program.py", breakpoint_lines=[], runner=[])
+        assert created == []

@@ -168,6 +168,13 @@ launchctl stop io.github.lcjanke2020.py-debug-mcp
 > processes of the job, which include the programs under debug, and a
 > program that catches or ignores SIGTERM keeps running without a
 > server (see [Full cleanup](troubleshooting.md#full-cleanup)).
+>
+> launchd kills a job that has not exited some seconds after the stop
+> signal. The time is the `ExitTimeOut` key of the plist, and the
+> default depends on the system. Terminating a stuck session can take
+> 10 seconds. If the server is killed before it has finished, add
+> `<key>ExitTimeOut</key><integer>60</integer>` to the plist. This key
+> has not been tested with the plists in this guide.
 
 ## 6. Unload or uninstall the service
 
