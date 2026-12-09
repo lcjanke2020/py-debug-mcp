@@ -202,7 +202,8 @@ leave it alone and change the port in the unit file instead.
 
 ```bash
 # -INT is the signal of Ctrl+C. It also ends the programs of sessions
-# that the old server still has open; a plain kill would leave them.
+# that the old server still has open. A plain kill leaves them running
+# when the old server is version 0.1.0.
 kill -INT <rogue-PID>
 # Confirm systemd recovered
 systemctl --user status py-debug-mcp.service

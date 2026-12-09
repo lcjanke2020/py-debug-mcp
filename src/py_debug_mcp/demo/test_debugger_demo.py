@@ -28,8 +28,8 @@ Labels are split across **two files**:
 Agent instructions: Resolve labels to line numbers by grepping **both**
 files before calling create_session / add_breakpoints:
 
-    grep -n "# BP:" src/py_debug_mcp/demo/test_debugger_demo.py
-    grep -n "# BP:" src/py_debug_mcp/demo/demo_helpers.py
+    grep -nE "# BP:[A-Z0-9_]+$" src/py_debug_mcp/demo/test_debugger_demo.py
+    grep -nE "# BP:[A-Z0-9_]+$" src/py_debug_mcp/demo/demo_helpers.py
 
 Pass test-file line numbers to create_session(breakpoint_lines=[...]).
 For breakpoints in demo_helpers.py, call:
@@ -78,7 +78,7 @@ STATION 3 — Step-In / Step-Out, cross-file (BP:STATION_3):
   ``calculate_score`` lives in demo_helpers.py — exercises cross-file BP.
   Try:
     ✓ Resolve BP:STEP_IN_TARGET in demo_helpers.py:
-        grep -n "# BP:STEP_IN_TARGET" src/py_debug_mcp/demo/demo_helpers.py
+        grep -n "# BP:STEP_IN_TARGET$" src/py_debug_mcp/demo/demo_helpers.py
     ✓ add_breakpoints(file="<abs path to demo_helpers.py>",
                       lines=[STEP_IN_TARGET_LINE])
     ✓ list_breakpoints() → returns dict keyed by file path; verify

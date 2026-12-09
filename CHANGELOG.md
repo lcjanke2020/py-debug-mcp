@@ -4,6 +4,21 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
+## 0.1.1
+
+### Server shutdown
+
+- **Fix: SIGTERM ends the programs under debug.** When the server received SIGTERM while debug sessions were open, it exited and left their programs running. It now terminates every open session first, as it already did for `Ctrl+C` (SIGINT). The server still ends by the signal, so a service manager sees the same exit status as before. SIGTERM is what `kill <PID>`, `launchctl stop` and `systemctl stop` send.
+- **Fix: a stop also ends a session that is still being created or terminated.** `create_session` launches the program before the session is registered, and `terminate_session` removes the session before it has ended the program. A SIGTERM in either time used to leave that program running. The server now waits for these calls before it terminates the sessions. The wait is limited to 45 seconds: a session that needs longer than that to start, for example with a large `connect_timeout` on a first `uv run`, is not terminated, and its program has to be ended by hand.
+- **Fix: a further SIGTERM or `Ctrl+C` does not cut the cleanup short.** Once the server has begun to terminate its sessions, after SIGTERM or after `Ctrl+C`, it ignores further SIGTERM and SIGINT signals. A second `Ctrl+C` therefore no longer forces an immediate exit; `kill -9` still does, and leaves the programs running.
+- **Additive: `create_session` fails once shutdown has begun.** The error says that the server is shutting down. Before, such a call could launch a program that nothing terminated.
+
+The input and output schemas of the 27 tools are unchanged in this version.
+
+### Documentation
+
+- The Agent Skill under `skills/py-debug-mcp/`, with guides for running the server as a `launchd` or `systemd` service and for troubleshooting, is part of the source distribution from this version on.
+
 ## 0.1.0
 
 ### Names

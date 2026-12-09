@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 # runner can need a while before it starts Python at all: a first `uv run`
 # builds the environment.
 DEFAULT_CONNECT_TIMEOUT = 30.0
+# How long `SessionManager.terminate_all` waits for sessions that are still
+# being created or terminated: the default time to connect, plus room for the
+# setup after it.
+SHUTDOWN_WAIT = DEFAULT_CONNECT_TIMEOUT + 15.0
 _CONNECT_RETRY_INTERVAL = 0.25
 # After debugpy reports the end of the program, how long to wait for the
 # process itself to finish so that its exit code can be reported.
@@ -965,6 +969,14 @@ class SessionManager:
     def __init__(self) -> None:
         self._sessions: dict[str, DebugSession] = {}
         self._lock = threading.Lock()
+        # Sessions that are being created or terminated by another thread.
+        # Their program may be running, but they are not in `_sessions`:
+        # a new session is registered only when its constructor returns,
+        # and `terminate_session` removes a session before it ends it.
+        self._in_flight = 0
+        self._none_in_flight = threading.Condition(self._lock)
+        # Set when `terminate_all` begins.  No session is created after that.
+        self._shutting_down = False
 
     def create_session(
         self,
@@ -1029,25 +1041,43 @@ class SessionManager:
         if breakpoint_lines is None:
             raise ValueError("create_session: `breakpoint_lines` is required")
 
-        resolved_config = resolve_launch_config(
-            test_file=test_file,
-            pytest_args=pytest_args,
-            primary_file=primary_file,
-            module=module,
-            script=script,
-            args=args,
-            cwd=cwd,
-            runner=runner,
-            env=env,
-            env_file=env_file,
-            python_executable=python_executable,
-            config=config,
-        )
+        with self._lock:
+            if self._shutting_down:
+                msg = "create_session: the server is shutting down"
+                raise RuntimeError(msg)
+            self._in_flight += 1
+        try:
+            return self._launch_and_register(
+                breakpoint_lines,
+                connect_timeout if connect_timeout is not None else DEFAULT_CONNECT_TIMEOUT,
+                resolve_launch_config(
+                    test_file=test_file,
+                    pytest_args=pytest_args,
+                    primary_file=primary_file,
+                    module=module,
+                    script=script,
+                    args=args,
+                    cwd=cwd,
+                    runner=runner,
+                    env=env,
+                    env_file=env_file,
+                    python_executable=python_executable,
+                    config=config,
+                ),
+            )
+        finally:
+            self._done()
 
+    def _launch_and_register(
+        self,
+        breakpoint_lines: list[int],
+        connect_timeout: float,
+        resolved_config: LaunchConfig,
+    ) -> DebugSession:
         session = DebugSession(
             config=resolved_config,
             breakpoint_lines=breakpoint_lines,
-            connect_timeout=connect_timeout if connect_timeout is not None else DEFAULT_CONNECT_TIMEOUT,
+            connect_timeout=connect_timeout,
         )
         with self._lock:
             self._sessions[session.session_id] = session
@@ -1058,6 +1088,12 @@ class SessionManager:
         )
         return session
 
+    def _done(self) -> None:
+        """Record that a creation or termination in flight has finished."""
+        with self._none_in_flight:
+            self._in_flight -= 1
+            self._none_in_flight.notify_all()
+
     def get_session(self, session_id: str) -> DebugSession | None:
         with self._lock:
             return self._sessions.get(session_id)
@@ -1065,13 +1101,43 @@ class SessionManager:
     def terminate_session(self, session_id: str) -> None:
         with self._lock:
             session = self._sessions.pop(session_id, None)
+            if session:
+                self._in_flight += 1
         if session:
-            session.terminate()
+            try:
+                session.terminate()
+            finally:
+                self._done()
             logger.info("Terminated session %s", session_id)
 
     def terminate_all(self) -> None:
-        """Terminate all active sessions (used on server shutdown)."""
-        with self._lock:
+        """Terminate all active sessions (used on server shutdown).
+
+        No session is created after this call has begun.
+
+        A session that another thread is still creating has launched its
+        program but is not registered yet, and a session that another
+        thread is terminating is no longer registered.  Wait for both
+        first, so that no program is left behind.  A constructor that
+        fails terminates its own program.  The wait is limited to
+        `SHUTDOWN_WAIT` seconds, so that a launch that hangs cannot keep
+        the server from stopping; a program that is still being launched
+        at that point may be left running.
+        """
+        with self._none_in_flight:
+            self._shutting_down = True
+            if self._sessions or self._in_flight:
+                logger.info(
+                    "Shutting down: %d open session(s), %d being created or terminated",
+                    len(self._sessions),
+                    self._in_flight,
+                )
+            if not self._none_in_flight.wait_for(lambda: self._in_flight == 0, timeout=SHUTDOWN_WAIT):
+                logger.warning(
+                    "%d session(s) still being created or terminated after %.0f seconds; their programs may be left running",
+                    self._in_flight,
+                    SHUTDOWN_WAIT,
+                )
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for session in sessions:

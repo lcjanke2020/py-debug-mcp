@@ -35,7 +35,7 @@ from raw MCP tool schemas:
 
 - one-time setup, installation, and persistent service configuration
 - choosing a launch mode (script / module / pytest shorthand)
-- the normal debugging workflow and 0.1.0 tool contract
+- the normal debugging workflow and 0.1 tool contract
 - SSE transport configuration across MCP clients
 - troubleshooting and cleanup
 - architecture context
@@ -315,10 +315,11 @@ Point your MCP client at `http://127.0.0.1:<port>/sse`:
 To stop a server that you started by hand, call `terminate_session`
 for every active session first, then press `Ctrl+C`.
 
-> **Stopping with open sessions (0.1.0):** `Ctrl+C` (SIGINT) also ends
-> the `debugpy` subprocesses of sessions that are still open.
-> `kill <PID>` (SIGTERM) does not: the server exits and the programs
-> under debug keep running. Terminate the sessions first, or see
+> **Stopping with open sessions:** `Ctrl+C` (SIGINT) and `kill <PID>`
+> (SIGTERM) also end the `debugpy` subprocesses of sessions that are
+> still open. In 0.1.0, SIGTERM stopped the server and left those
+> programs running. `kill -9` (SIGKILL) gives no version a chance to
+> clean up; see
 > [Full cleanup](references/troubleshooting.md#full-cleanup).
 
 ### macOS: Install as a Persistent Service (launchd)

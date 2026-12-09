@@ -160,13 +160,21 @@ launchctl stop io.github.lcjanke2020.py-debug-mcp
 > stop signal. The service has already been respawned by `KeepAlive`
 > with a new PID.
 >
-> **Open sessions:** Call `terminate_session` for every active session
-> before you stop, restart or unload the service. When the server
-> process ends, launchd sends SIGTERM to the other processes of the
-> job, and these include the programs under debug. Most programs end
-> there, without a clean disconnect from the debugger. A program that
-> catches or ignores SIGTERM keeps running without a server (see
-> [Full cleanup](troubleshooting.md#full-cleanup)).
+> **Open sessions:** From 0.1.1 on, the server terminates its open
+> sessions when it receives the stop signal. Calling `terminate_session`
+> for every active session before you stop, restart or unload the
+> service is still the tidy way, and with 0.1.0 it is necessary: there
+> the server exits first, launchd then sends SIGTERM to the other
+> processes of the job, which include the programs under debug, and a
+> program that catches or ignores SIGTERM keeps running without a
+> server (see [Full cleanup](troubleshooting.md#full-cleanup)).
+>
+> launchd kills a job that has not exited some seconds after the stop
+> signal. The time is the `ExitTimeOut` key of the plist, and the
+> default depends on the system. Terminating a stuck session can take
+> 10 seconds. If the server is killed before it has finished, add
+> `<key>ExitTimeOut</key><integer>60</integer>` to the plist. This key
+> has not been tested with the plists in this guide.
 
 ## 6. Unload or uninstall the service
 
