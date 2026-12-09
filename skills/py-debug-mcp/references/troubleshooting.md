@@ -226,7 +226,10 @@ before it was not possible or left something behind.
    `kill -INT` is the same signal as `Ctrl+C`. A plain `kill` (SIGTERM)
    works as well from 0.1.1 on. In 0.1.0 it stops the server and leaves
    the programs of open sessions running.
-3. **Look for orphaned debug processes.** List them first:
+3. **Look for orphaned debug processes.** Do this also after a forced
+   stop (`kill -9`, or a service manager that killed the server when
+   its stop timeout ran out): the server logs nothing then, and the
+   programs under debug are left running. List them first:
 
    ```bash
    ps ax -o pid=,command= | grep "[d]ebugpy"

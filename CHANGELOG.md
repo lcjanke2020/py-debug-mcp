@@ -13,7 +13,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 - **Fix: a further SIGTERM or `Ctrl+C` does not cut the cleanup short.** Once the server has begun to terminate its sessions, after SIGTERM or after `Ctrl+C`, it ignores further SIGTERM and SIGINT signals. A second `Ctrl+C` therefore no longer forces an immediate exit; `kill -9` still does, and leaves the programs running.
 - **Additive: `create_session` fails once shutdown has begun.** The error says that the server is shutting down. Before, such a call could launch a program that nothing terminated.
 
-No tool accepts or returns anything different in this version.
+The input and output schemas of the 27 tools are unchanged in this version.
 
 ### Documentation
 
