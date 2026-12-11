@@ -183,6 +183,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 .
 ├── docs/
 │   └── mystery_number_demo.md  Self-contained agent debugging demo
+├── evals/                      Agent evals: a separate project, see evals/README.md
 ├── skills/
 │   └── py-debug-mcp/           Agent Skill and operational guides
 │       ├── SKILL.md            Setup, launch modes, and debugging workflow
@@ -209,14 +210,20 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   ├── launch_config.py        LaunchConfig Pydantic model
 │   └── page_inspector.py       Optional Playwright page state extraction
 └── tests/                      Tests
+    ├── bp_markers.py           Finds the `# BP:` marker lines of the demos
+    ├── conftest.py             Shared fixtures
+    ├── server_process.py       Starts the real server as a subprocess
+    ├── test_bp_markers.py      Marker lookup tests
     ├── test_check_dist.py      Release-artifact check tests
     ├── test_dap_client.py      DAP framing and read-deadline tests
     ├── test_debug_session.py   Session paths, breakpoint answers and stop results
     ├── test_debugpy_smoke.py   End-to-end sessions against real debugpy
+    ├── test_demo_walkthrough.py  The ten-station demo in one session, through a real server
     ├── test_launch_config.py   LaunchConfig and dispatch tests
     ├── test_mcp_server.py      MCP tool tests (in-memory transport)
     ├── test_output_tail.py     Bounded debuggee-output buffer tests
     ├── test_page_inspector.py  Playwright graceful-degradation tests
+    ├── test_server_shutdown.py Signal handling of a real server process
     ├── test_service.py         Service layer tests
     └── test_session_startup.py Connect-timeout and startup-cleanup tests
 ```
@@ -224,14 +231,18 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 ## Development and Testing
 
 ```bash
-# Run all tests (no display or Playwright required; the smoke tests
-# start real debugpy sessions on localhost)
+# Run all tests (no display or Playwright required; some tests start
+# real debugpy sessions and a real server on localhost)
 uv run pytest -v
 
 # Lint and type-check
 uv run ruff check .
 uv run pyright
 ```
+
+### Agent evals
+
+[`evals/`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/evals/README.md) measures whether an agent can drive the tools: a model gets a debugging task, and a scorer reads its tool calls. It is a project of its own, with its own dependencies and lock file, and it is not part of the package. Its tests need no model: `cd evals && uv sync && uv run pytest`.
 
 ### Building release artifacts
 

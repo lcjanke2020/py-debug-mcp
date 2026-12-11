@@ -10,7 +10,6 @@ import asyncio
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -25,10 +24,10 @@ from mcp.client.sse import sse_client
 from py_debug_mcp.server import session_manager
 from py_debug_mcp.server.mcp_app import terminate_sessions_on_sigterm
 from py_debug_mcp.server.session_manager import SessionManager
+from tests.server_process import running_server, wait_until
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
@@ -44,12 +43,6 @@ time.sleep(120)
 """
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _is_running(pid: int) -> bool:
     """Tell whether *pid* is a live process; a zombie counts as gone."""
     try:
@@ -61,25 +54,6 @@ def _is_running(pid: int) -> bool:
     result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
     state = result.stdout.strip()
     return bool(state) and not state.startswith("Z")
-
-
-def _wait_until(condition, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.1)
-    return condition()
-
-
-def _wait_until_listening(port: int, server: subprocess.Popen[bytes], log: Path) -> None:
-    def listening() -> bool:
-        with socket.socket() as sock:
-            return sock.connect_ex(("127.0.0.1", port)) == 0
-
-    if not _wait_until(lambda: listening() or server.poll() is not None, timeout=30) or server.poll() is not None:
-        output = log.read_text(encoding="utf-8", errors="replace")
-        pytest.fail(f"the server did not start listening on port {port} (exit status {server.poll()}):\n{output}")
 
 
 async def _create_session(port: int, script: Path, pid_file: Path, runner: list[str] | None = None) -> None:
@@ -105,7 +79,7 @@ def _read_pid(pid_file: Path, what: str, timeout: float = 15) -> int:
     def written() -> bool:
         return pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() != ""
 
-    assert _wait_until(written, timeout=timeout), f"{what} did not start"
+    assert wait_until(written, timeout=timeout), f"{what} did not start"
     return int(pid_file.read_text(encoding="utf-8"))
 
 
@@ -114,24 +88,23 @@ def _kill_leftover(pid: int) -> None:
         os.kill(pid, signal.SIGKILL)
 
 
-@pytest.fixture
-def server(tmp_path: Path) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
-    port = _free_port()
-    log = tmp_path / "server.log"
-    with log.open("wb") as output:
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "from py_debug_mcp.entry import main_server; main_server()", "--port", str(port)],
-            cwd=tmp_path,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-        )
+def test_the_server_of_a_test_ends_the_program_of_a_session_that_is_left_open(tmp_path: Path) -> None:
+    """A test that fails does not terminate its session; the end of its server has to."""
+    script = tmp_path / "sleeper.py"
+    script.write_text(DEBUGGEE, encoding="utf-8")
+    pid_file = tmp_path / "debuggee.pid"
+
+    with running_server(tmp_path) as (proc, port):
+        asyncio.run(_create_session(port, script, pid_file))
+        debuggee = _read_pid(pid_file, "the debuggee")
+        assert _is_running(debuggee)
+
     try:
-        _wait_until_listening(port, proc, log)
-        yield proc, port
+        # The server was asked to end and was not killed, and it ended the program before it went.
+        assert proc.returncode == -signal.SIGTERM
+        assert not _is_running(debuggee), f"the debuggee (pid {debuggee}) is still running after its server has ended"
     finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=10)
+        _kill_leftover(debuggee)
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
@@ -153,7 +126,7 @@ def test_signal_ends_the_program_under_debug(
         proc.send_signal(signum)
         proc.wait(timeout=30)
 
-        assert _wait_until(lambda: not _is_running(debuggee), timeout=15), f"the debuggee (pid {debuggee}) is still running after the server got {signum.name}"
+        assert wait_until(lambda: not _is_running(debuggee), timeout=15), f"the debuggee (pid {debuggee}) is still running after the server got {signum.name}"
         if signum == signal.SIGTERM:
             # The exit status must still show the signal: service managers
             # treat death by SIGTERM as a clean stop.
@@ -188,9 +161,7 @@ def test_sigterm_while_a_session_is_starting(
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=30)
 
-        assert _wait_until(lambda: not _is_running(launched), timeout=15), (
-            f"the launched process (pid {launched}) is still running after the server got SIGTERM"
-        )
+        assert wait_until(lambda: not _is_running(launched), timeout=15), f"the launched process (pid {launched}) is still running after the server got SIGTERM"
         assert proc.returncode == -signal.SIGTERM
     finally:
         _kill_leftover(launched)
@@ -220,7 +191,7 @@ def test_second_sigterm_does_not_cut_cleanup_short(
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=30)
 
-        assert _wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched}) is still running after the server exited"
+        assert wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched}) is still running after the server exited"
         assert proc.returncode == -signal.SIGTERM
     finally:
         _kill_leftover(launched)
@@ -250,7 +221,7 @@ def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
         proc.send_signal(second)
         proc.wait(timeout=30)
 
-        assert _wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched}) is still running after the server exited"
+        assert wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched}) is still running after the server exited"
         assert proc.returncode == -signal.SIGINT
     finally:
         _kill_leftover(launched)

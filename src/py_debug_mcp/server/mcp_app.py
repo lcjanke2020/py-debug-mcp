@@ -386,7 +386,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         Optional per-line parameters (keyed by line number as string):
         - conditions: Only stop when expression evaluates to true.
           Example: {"15": "x > 100"}
-        - hit_conditions: Stop after N hits. Example: {"15": "3"}
+        - hit_conditions: Stop by hit count.  `"3"` stops on the third
+          hit only, `">= 3"` on the third hit and on every later one,
+          `"% 3"` on every third hit.  The count starts again whenever
+          breakpoints of the same file are added or removed.
+          Example: {"15": "3"}
         - log_messages: Log a message instead of stopping (logpoint).
           Use {expr} for interpolation. Example: {"15": "x = {x}"}
           Read the messages with `get_status` (`debugger_output`); they
@@ -465,7 +469,10 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         """Set exception breakpoint filters for an active debug session.
 
         Controls when the debugger breaks on exceptions. Common filters:
-        - "raised": Break on ALL raised exceptions (including caught ones)
+        - "raised": Break on ALL raised exceptions (including caught ones).
+          The program stops where the exception is raised, and again in
+          each calling function that the exception reaches, at the line
+          of the call.
         - "uncaught": Break only on uncaught exceptions
         - "userUnhandled": Break on exceptions unhandled in user code
 

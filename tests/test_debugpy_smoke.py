@@ -16,20 +16,13 @@ import pytest
 
 from py_debug_mcp.demo import demo_plain_script
 from py_debug_mcp.server.session_manager import DebugSession, SessionManager
+from tests.bp_markers import resolve_markers
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 SCRIPT = Path(demo_plain_script.__file__).resolve()
-
-
-def _line_of(label: str) -> int:
-    marker = f"# BP:{label}"
-    for number, line in enumerate(SCRIPT.read_text(encoding="utf-8").splitlines(), start=1):
-        if line.rstrip().endswith(marker):
-            return number
-    pytest.fail(f"{marker} not found in {SCRIPT}")
 
 
 def _first_blank_line_after(text: str) -> int:
@@ -74,7 +67,7 @@ def manager() -> Iterator[SessionManager]:
 
 
 def test_plain_script_session_from_breakpoint_to_exit(manager) -> None:
-    line = _line_of("STATION_2")
+    line = resolve_markers(SCRIPT, ["STATION_2"])["STATION_2"]
     session = manager.create_session(
         script=str(SCRIPT),
         breakpoint_lines=[line],
@@ -371,3 +364,106 @@ def test_a_goto_is_reported_once_and_not_again_after_a_resume(manager, tmp_path)
 
     session.continue_execution(thread_id)
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
+
+
+def _passes_that_stop(session: DebugSession, stop: dict[str, Any]) -> list[int]:
+    """Continue until the program ends; return the value of `i` at every stop on the way."""
+    passes: list[int] = []
+    while True:
+        session.continue_execution(stop["thread_id"])
+        stop = session.wait_for_stopped(timeout=30)
+        if stop["status"] != "stopped":
+            assert stop == {"status": "exited", "return_code": 0}
+            return passes
+        passes.append(int(session.evaluate("i", stop["frame_id"])))
+
+
+@pytest.mark.parametrize(
+    ("hit_condition", "passes"),
+    [
+        ("3", [3]),
+        (">= 10", [10, 11, 12]),
+        ("% 4", [4, 8, 12]),
+    ],
+)
+def test_a_hit_condition_selects_stops_by_hit_count(manager, tmp_path, hit_condition: str, passes: list[int]) -> None:
+    (tmp_path / "app.py").write_text("total = 0\nfor i in range(1, 13):\n    total += i\nprint(total)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[1],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    stop = session.wait_for_stopped(timeout=30)
+    session.add_breakpoints([3], options={3: {"hitCondition": hit_condition}})
+
+    assert _passes_that_stop(session, stop) == passes
+
+
+def test_a_hit_count_starts_again_when_the_breakpoints_of_the_file_change(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("total = 0\nfor i in range(1, 13):\n    half = i / 2\n    total += i\nprint(total)\n", encoding="utf-8")
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[1],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    stop = session.wait_for_stopped(timeout=30)
+    # Line 3 stops in every pass.  Line 4 is to stop on its fifth hit.
+    session.add_breakpoints([3, 4], options={4: {"hitCondition": "5"}})
+    for expected_pass in (1, 2):
+        session.continue_execution(stop["thread_id"])
+        stop = session.wait_for_stopped(timeout=30)
+        assert (stop["line"], session.evaluate("i", stop["frame_id"])) == (3, str(expected_pass))
+
+    # Line 4 has been hit once, in the first pass.  Removing line 3 sends
+    # the breakpoints of the file to debugpy again, and the count of line 4
+    # starts over: its fifth hit from here is in pass 6, not in pass 5.
+    session.remove_breakpoints([3])
+
+    assert _passes_that_stop(session, stop) == [6]
+
+
+def test_a_raised_exception_stops_in_every_function_it_reaches(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "def inner():\n"
+        "    raise ValueError('no')\n"
+        "\n"
+        "\n"
+        "def middle():\n"
+        "    return inner()\n"
+        "\n"
+        "\n"
+        "def outer():\n"
+        "    try:\n"
+        "        return middle()\n"
+        "    except ValueError:\n"
+        "        return 'caught'\n"
+        "\n"
+        "\n"
+        "print(outer())\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(
+        script="app.py",
+        cwd=str(tmp_path),
+        breakpoint_lines=[16],
+        runner=[],
+        python_executable=sys.executable,
+    )
+    stop = session.wait_for_stopped(timeout=30)
+    session.set_exception_breakpoints(["raised"])
+
+    stops: list[tuple[str, str, int]] = []
+    while True:
+        session.continue_execution(stop["thread_id"])
+        stop = session.wait_for_stopped(timeout=30)
+        if stop["status"] != "stopped":
+            break
+        stops.append((stop["reason"], stop["function"], stop["line"]))
+
+    # Where it is raised, then at the call in each caller, up to the one that handles it.
+    assert stops == [("exception", "inner", 2), ("exception", "middle", 6), ("exception", "outer", 11)]
+    assert stop == {"status": "exited", "return_code": 0}

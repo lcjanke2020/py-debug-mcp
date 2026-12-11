@@ -18,6 +18,7 @@ Labels are split across **two files**:
 
   Primary test file — src/py_debug_mcp/demo/test_debugger_demo.py
     BP:STATION_1 .. BP:STATION_10
+    BP:STATION_3_CALL
     BP:COND_LOOP
 
   Helpers module   — src/py_debug_mcp/demo/demo_helpers.py
@@ -46,6 +47,10 @@ Primary station labels (10 stations):
   BP:STATION_8   — Watch expressions
   BP:STATION_9   — Final report & goto
   BP:STATION_10  — Cross-file breakpoint inventory
+
+Other labels in this file:
+  BP:STATION_3_CALL — the first calculate_score call (where to step in)
+  BP:COND_LOOP      — inside the loop of 20 iterations
 
 Cross-file labels (defined in demo_helpers.py):
   BP:STEP_IN_TARGET    — inside calculate_score
@@ -77,15 +82,22 @@ STATION 3 — Step-In / Step-Out, cross-file (BP:STATION_3):
   Expected: score_a=125.0, score_b=64.0, combined_score=189.0
   ``calculate_score`` lives in demo_helpers.py — exercises cross-file BP.
   Try:
+    ✓ Stop at the call site: add_breakpoints(lines=[STATION_3_CALL_LINE])
+      (BP:STATION_3_CALL), then continue_execution
+    ✓ Use step_in to enter calculate_score from the call site. Do this
+      before the helpers file has a breakpoint: a step that lands on a
+      line with a breakpoint is reported as "breakpoint", not as "step"
+    ✓ Use step_over, then inspect intermediate/adjusted inside the
+      function (a name exists once its line has run)
+    ✓ Use step_out to return to the caller in test_debugger_demo.py
     ✓ Resolve BP:STEP_IN_TARGET in demo_helpers.py:
         grep -n "# BP:STEP_IN_TARGET$" src/py_debug_mcp/demo/demo_helpers.py
     ✓ add_breakpoints(file="<abs path to demo_helpers.py>",
                       lines=[STEP_IN_TARGET_LINE])
     ✓ list_breakpoints() → returns dict keyed by file path; verify
       both files appear with their respective line numbers
-    ✓ Use step_in to enter calculate_score from the call site
-    ✓ Inspect intermediate/adjusted inside the function
-    ✓ Use step_out to return to the caller in test_debugger_demo.py
+    ✓ continue_execution → stops at that breakpoint, in the second
+      calculate_score call (base=30)
 
 STATION 4 — Stack Trace Depth, cross-file (BP:STATION_4):
   Expected: summary={"total": 50, "average": ~16.7, "count": 3, "valid": True}
@@ -113,12 +125,17 @@ STATION 5 — Complex Nested Structures (BP:STATION_5):
 
 STATION 6 — Conditional Breakpoints (BP:COND_LOOP / BP:STATION_6):
   The loop runs 20 iterations. Instead of stopping on every one:
-    ✓ Resolve BP:COND_LOOP to a line number (call it LOOP_LINE)
-    ✓ add_breakpoints(lines=[LOOP_LINE], conditions={"LOOP_LINE": "i == 10"})
+    ✓ Resolve BP:COND_LOOP to a line number (call it LOOP_LINE). The
+      options of a line are keyed by its number as a string, written
+      str(LOOP_LINE) below: the key for line 57 is "57"
+    ✓ add_breakpoints(lines=[LOOP_LINE], conditions={str(LOOP_LINE): "i == 10"})
       → debugger stops ONLY on the 10th iteration
-    ✓ Verify counter==10, len(iteration_results)==10
-    ✓ Try hit_conditions={"LOOP_LINE": "5"} → stops every 5th hit
-    ✓ Try log_messages={"LOOP_LINE": "iteration i={i} sum={final_sum}"}
+    ✓ Verify counter==10, len(iteration_results)==9 (the stop is before
+      the marked line has appended the tenth value)
+    ✓ Try hit_conditions={str(LOOP_LINE): "5"} → stops on the 5th hit only;
+      "% 5" stops on every 5th hit. The count starts again whenever
+      breakpoints of this file are added or removed
+    ✓ Try log_messages={str(LOOP_LINE): "iteration i={i} sum={final_sum}"}
       → logs without stopping (logpoint)
   After loop: counter=20, iteration_results=[1..20], final_sum=210
 
@@ -130,7 +147,11 @@ STATION 7 — Exception Breakpoints, cross-file (BP:STATION_7):
     ✓ Debugger stops at the raise statements **inside demo_helpers.py**
       even though the caller catches them. Verify get_stack_trace shows
       the raise frame in demo_helpers.py and the caller in this file.
-    ✓ Inspect the exception value and call stack at the raise point
+    ✓ continue_execution stops once more for the same exception: in this
+      file, at the line of the call, before the except clause handles it
+    ✓ Inspect the exception and the call stack at the raise point:
+      evaluate_expression("__exception__") gives the type, the value
+      and the traceback (the name is not among the local variables)
     ✓ set_exception_breakpoints(filters=["uncaught"]) for only uncaught
     ✓ set_exception_breakpoints(filters=[]) to clear
 
@@ -176,7 +197,11 @@ STATION 10 — Cross-File Breakpoint Inventory (BP:STATION_10):
       primary file entry is unchanged
 
 ADVANCED TESTING:
-  • Pause: Use pause(thread_id) to interrupt between breakpoints
+  • Pause: Use pause(thread_id) to interrupt between breakpoints. The
+    demo never runs for long, so first give the loop line a condition
+    that takes time and is never true, for example
+    conditions={str(LOOP_LINE): "__import__('time').sleep(0.5)"}, then
+    continue_execution and pause
   • Dynamic BPs: add_breakpoints/remove_breakpoints during a session
   • Logpoints: log_messages without stopping execution
   • Variable modification: set_variable to change values at runtime

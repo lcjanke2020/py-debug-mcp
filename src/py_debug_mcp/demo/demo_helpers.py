@@ -52,9 +52,10 @@ def calculate_score(base: int, multiplier: float, bonus: int = 0) -> float:
     """
     Helper for step-in/step-out testing.
 
-    Set a breakpoint inside this function (BP:STEP_IN_TARGET) using
-    add_breakpoints(file=<abs path to this module>, lines=[...]),
-    then use step_in from the call site to land here.
+    Use step_in from the call site to land here.  After that, set a
+    breakpoint inside this function (BP:STEP_IN_TARGET) using
+    add_breakpoints(file=<abs path to this module>, lines=[...]);
+    the next call stops there.
     """
     intermediate = base * multiplier  # BP:STEP_IN_TARGET
     adjusted = intermediate + bonus
@@ -91,6 +92,8 @@ def risky_operation(value: int) -> str:
     set_exception_breakpoints(filters=["raised"]) the debugger will stop
     at the raise statements even though the caller catches them — and the
     stop happens in this module, exercising cross-file source resolution.
+    The next continue stops once more for the same exception, in the
+    caller's file, at the line of the call.
     """
     if value < 0:
         raise ValueError(f"Negative value not allowed: {value}")  # BP:RISKY_RAISE
