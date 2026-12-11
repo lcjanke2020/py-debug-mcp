@@ -41,3 +41,38 @@ jobs:
 
       - name: Check that the distributions contain only tracked files
         run: uv run --no-sync python scripts/check_dist.py dist
+
+  # The eval project under evals/: its type check and its tests.  They need
+  # no model and no key: a scripted model drives the real server.  Ruff
+  # covers evals/ in the job above.
+  evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      # With the dev group, for pytest: one scenario launches a test, and
+      # the program under debug runs with the server's Python.
+      - name: Sync the server's environment
+        run: uv sync --locked
+
+      - name: Sync the eval project
+        working-directory: evals
+        run: uv sync --locked --dev
+
+      - name: Type-check with pyright
+        working-directory: evals
+        run: uv run --no-sync pyright
+
+      - name: Run tests
+        working-directory: evals
+        run: uv run --no-sync pytest -v

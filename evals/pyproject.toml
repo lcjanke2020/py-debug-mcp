@@ -1,0 +1,39 @@
+[project]
+name = "py-debug-mcp-evals"
+version = "0"
+description = "Agent evals for py-debug-mcp. Not published, and not a part of the py-debug-mcp package."
+requires-python = "==3.14.*"
+dependencies = [
+    "anyio>=4.14",
+    # Pinned: the runner uses Inspect's SSE client for MCP, which Inspect
+    # marks as deprecated, and reads its transcript events.
+    "inspect-ai==0.3.296",
+    "mcp>=2.3,<3",
+    "openai>=3.66,<4",
+    "psutil>=7,<8",
+    "rich>=13",
+]
+
+[project.scripts]
+debug-evals = "debug_evals.cli:main"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.400",
+    "pytest>=9.0,<10",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["debug_evals"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pyright]
+include = ["debug_evals", "tests"]
+pythonVersion = "3.14"
+typeCheckingMode = "basic"

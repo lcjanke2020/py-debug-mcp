@@ -4,6 +4,22 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
+## Unreleased
+
+### Tool descriptions
+
+- **Additive: `add_breakpoints` says what a hit condition means.** The description said "Stop after N hits". It now gives the forms that debugpy accepts: `"3"` stops on the third hit only, `">= 3"` on the third hit and on every later one, and `"% 3"` on every third hit. It also says that the count starts again whenever breakpoints of the same file are added or removed.
+- **Additive: `set_exception_breakpoints` says that one exception can stop the program several times.** With the `raised` filter the program stops where the exception is raised, and again in each calling function that the exception reaches, at the line of the call.
+
+Only these two descriptions changed. What the tools accept, do and return is unchanged.
+
+### Demo
+
+- The instructions at the top of `src/py_debug_mcp/demo/test_debugger_demo.py` are corrected in three places: `len(iteration_results)` is 9 at the conditional stop, not 10; the hit condition `"5"` stops on the fifth hit only, not on every fifth; and a caught exception stops the program a second time, in the caller.
+- The examples of station 6 key the options of a line by its number, as the tool expects. They had the placeholder name in quotes, which the tool rejects.
+- Station 3 steps into the helper before it sets the breakpoint there. A step that lands on a line with a breakpoint is reported as a breakpoint stop, so the old order did not show the step.
+- The instructions now also list the `BP:STATION_3_CALL` marker, and say how to try `pause` and how to read the exception at an exception stop.
+
 ## 0.1.1
 
 ### Server shutdown
