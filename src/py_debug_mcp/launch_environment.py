@@ -143,22 +143,25 @@ class LaunchEnvironment(BaseModel):
             )
         return stderr[-2000:]
 
-    def check(self, timeout: float) -> dict[str, str | bool]:
-        """Run the chosen debugpy entry point with --version, without launching a program."""
-        python = self.python_argv()
-        command, env = self.prepare([*python, "-c", _PROBE, *self.debugger_argv(), "--version"])
+    def start(self, command: list[str], *, probe: bool = False) -> subprocess.Popen[bytes]:
+        """Start a probe or session with the same environment and path diagnostics."""
+        command, env = self.prepare(command)
         try:
-            process = subprocess.Popen(
+            return subprocess.Popen(
                 command,
                 cwd=self.cwd,
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                start_new_session=os.name == "posix",
+                start_new_session=probe and os.name == "posix",
             )
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"Cannot start {command[0]!r}. Check cwd and PATH or set python_executable.") from exc
-        with process:
+        except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
+            raise RuntimeError(f"Cannot start {command[0]!r}: {exc}. Check cwd, PATH and permissions or set python_executable.") from exc
+
+    def check(self, timeout: float) -> dict[str, str | bool]:
+        """Run the chosen debugpy entry point with --version, without launching a program."""
+        python = self.python_argv()
+        with self.start([*python, "-c", _PROBE, *self.debugger_argv(), "--version"], probe=True) as process:
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:

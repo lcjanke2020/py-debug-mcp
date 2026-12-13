@@ -249,17 +249,8 @@ class DebugSession:
     def _launch(self) -> None:
         """Launch the program under debugpy, waiting for DAP client connection."""
         self._dap_port = _find_free_port()
-        command, env = self._config.prepare(self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port))
-        try:
-            self.proc = subprocess.Popen(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=self._config.cwd,
-                env=env,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"Cannot start {command[0]!r}. Check cwd and PATH or set python_executable.") from exc
+        command = self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port)
+        self.proc = self._config.start(command)
         if self.proc.stdout:
             self.stdout_buf = _start_pipe_drain(self.proc.stdout)
         if self.proc.stderr:

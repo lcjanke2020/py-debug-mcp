@@ -161,6 +161,19 @@ def test_custom_probe_rejects_output_from_shadowed_debugpy(tmp_path: Path) -> No
         check_environment(cwd=str(tmp_path), runner=runner, python_executable=sys.executable)
 
 
+@pytest.mark.parametrize("invalid", ["cwd", "python_executable"])
+def test_invalid_paths_have_the_same_diagnostics_for_checks_and_sessions(manager: SessionManager, tmp_path: Path, invalid: str) -> None:
+    file = tmp_path / "file"
+    file.touch()
+    cwd = str(file if invalid == "cwd" else tmp_path)
+    python = sys.executable if invalid == "cwd" else str(tmp_path)
+    with pytest.raises(RuntimeError, match=r"Cannot start.*python_executable") as check_error:
+        check_environment(cwd=cwd, python_executable=python)
+    with pytest.raises(RuntimeError, match=r"Cannot start.*python_executable") as launch_error:
+        manager.create_session(script="app.py", cwd=cwd, python_executable=python, breakpoint_lines=[])
+    assert str(check_error.value) == str(launch_error.value)
+
+
 def test_probe_reports_wrapper_stdout_on_failure() -> None:
     runner = [sys.executable, "-c", "print('wrapper failed'); raise SystemExit(2)"]
     with pytest.raises(RuntimeError, match=r"exit code 2\).*wrapper failed"):
