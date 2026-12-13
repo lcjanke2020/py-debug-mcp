@@ -185,6 +185,21 @@ def test_relative_executable_paths_are_anchored_to_target_cwd(project: Path) -> 
     assert wrapped.prepare(wrapped.python_argv())[0] == [str(cwd / "wrapper"), relative]
 
 
+def test_noisy_wrapper_cannot_displace_probe_record() -> None:
+    wrapper = """\
+import subprocess, sys
+for _ in range(256):
+    sys.stdout.buffer.write(b'x' * 4096)
+    sys.stderr.buffer.write(b'y' * 4096)
+sys.stdout.flush()
+sys.stderr.flush()
+subprocess.run(sys.argv[1:], check=True)
+print('z' * 100000)
+"""
+    result = check_environment(runner=[sys.executable, "-c", wrapper], python_executable=sys.executable)
+    assert result["debugpy_version"] == debugpy.__version__
+
+
 def test_check_and_session_report_wrapper_stdout_on_failure(manager: SessionManager) -> None:
     runner = [sys.executable, "-c", "print('wrapper failed'); raise SystemExit(2)"]
     with pytest.raises(RuntimeError, match=r"exit code 2\).*wrapper failed"):

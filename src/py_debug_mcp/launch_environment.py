@@ -14,6 +14,8 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from py_debug_mcp.process_output import OUTPUT_TAIL_BYTES, OutputTail, start_pipe_drain
+
 
 def _project_python(cwd: str | None) -> str | None:
     """Find an existing venv without following its Python symlink out of the venv."""
@@ -91,6 +93,35 @@ def _stop_probe(process: subprocess.Popen[bytes]) -> None:
         with suppress(OSError, subprocess.TimeoutExpired):
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False, timeout=5)
     process.kill()
+
+
+class _ProbeOutput(OutputTail):
+    """Save the tagged result even when later output displaces it from the tail."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.record: bytes | None = None
+        self._partial = b""
+
+    def append(self, chunk: bytes) -> None:
+        super().append(chunk)
+        lines = (self._partial + chunk).split(b"\n")
+        # A wrapper can write an arbitrarily long line without a newline.
+        self._partial = lines.pop()[:OUTPUT_TAIL_BYTES]
+        for line in lines:
+            if line.startswith(b"PY_DEBUG_MCP_PROBE="):
+                self.record = line.removeprefix(b"PY_DEBUG_MCP_PROBE=")
+
+
+def _wait_for_probe(process: subprocess.Popen[bytes], stdout: OutputTail, stderr: OutputTail, timeout: float) -> None:
+    """Wait for both pipes and the process under one deadline."""
+    deadline = time.monotonic() + timeout
+    # Keep the leader unreaped until both pipes close. A child may
+    # still hold a pipe after the wrapper has exited.
+    for stream in (stdout, stderr):
+        if not stream.drained.wait(deadline - time.monotonic()):
+            raise subprocess.TimeoutExpired(process.args, timeout)
+    process.wait(timeout=deadline - time.monotonic())
 
 
 class LaunchEnvironment(BaseModel):
@@ -173,6 +204,9 @@ class LaunchEnvironment(BaseModel):
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                # Allow timeout cleanup to close a probe pipe even if a reader
+                # is blocked on a handle inherited by a detached child.
+                bufsize=0 if probe else -1,
                 start_new_session=probe and os.name == "posix",
             )
         except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
@@ -182,21 +216,20 @@ class LaunchEnvironment(BaseModel):
         """Run the chosen debugpy entry point with --version, without launching a program."""
         python = self.python_argv()
         with self.start([*python, "-c", _PROBE, *self.debugger_argv(), "--version"], probe=True) as process:
+            stdout = _ProbeOutput()
+            start_pipe_drain(process.stdout, stdout)
+            stderr = start_pipe_drain(process.stderr)
             try:
-                stdout, stderr = process.communicate(timeout=timeout)
+                _wait_for_probe(process, stdout, stderr, timeout)
             except subprocess.TimeoutExpired:
                 _stop_probe(process)
                 raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.") from None
-        output = stdout.decode(errors="replace").splitlines()
-        # Wrapper or import-time output is not a debugger version.
-        marker = next((line for line in reversed(output) if line.startswith("PY_DEBUG_MCP_PROBE=")), None)
-        if marker is None:
-            diagnostics = stderr.strip() or stdout.strip()
-            detail = self.startup_error(diagnostics.decode(errors="replace"))
+        if stdout.record is None:
+            detail = self.startup_error(stderr.text().strip() or stdout.text().strip())
             raise RuntimeError(f"Could not identify Python (exit code {process.returncode}). {detail}".rstrip())
-        executable, version, debugger = json.loads(marker.removeprefix("PY_DEBUG_MCP_PROBE="))
+        executable, version, debugger = json.loads(stdout.record)
         if process.returncode or not isinstance(debugger, str) or not debugger:
-            detail = self.startup_error(stderr.decode(errors="replace"))
+            detail = self.startup_error(stderr.text())
             raise RuntimeError(f"Cannot load debugpy with {executable} (Python {version}). {detail}")
         return {
             "python_executable": executable,

@@ -21,6 +21,7 @@ from py_debug_mcp.dap_client import DAPClient
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
+from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 
 
 if TYPE_CHECKING:
@@ -58,76 +59,12 @@ NOT_PAUSED = (
     "It is running or has ended: call wait_for_stopped to find out, or pause to interrupt a running thread."
 )
 
-# How much of each debuggee output stream a session keeps for status and
-# error reports.
-OUTPUT_TAIL_BYTES = 64 * 1024
-
 
 def _find_free_port() -> int:
     """Ask the OS for a free TCP port on localhost."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-class OutputTail:
-    """Thread-safe buffer that keeps only the most recent bytes of a stream.
-
-    A debuggee can run for a long time and print without limit, while
-    status and error reports only show the end of its output.
-    """
-
-    def __init__(self, max_bytes: int = OUTPUT_TAIL_BYTES) -> None:
-        self._max_bytes = max_bytes
-        self._data = bytearray()
-        self.drained = threading.Event()
-        self._lock = threading.Lock()
-
-    def append(self, chunk: bytes) -> None:
-        """Add *chunk*, discarding the oldest bytes beyond the limit."""
-        with self._lock:
-            self._data += chunk
-            excess = len(self._data) - self._max_bytes
-            if excess > 0:
-                del self._data[:excess]
-
-    def text(self) -> str:
-        """Return the retained output decoded as UTF-8; undecodable bytes are replaced."""
-        with self._lock:
-            data = bytes(self._data)
-        return data.decode("utf-8", errors="replace")
-
-
-def _start_pipe_drain(pipe: Any) -> OutputTail:
-    """Drain a subprocess pipe in a background thread to prevent buffer deadlock.
-
-    On macOS the OS pipe buffer is typically 64 KB.  When the child process
-    writes more than that without a reader, it blocks on the write and can
-    no longer service DAP requests, which deadlocks the debug session.
-    Continuously reading keeps the pipe empty; only the tail of what was
-    read is retained.
-    """
-    buffer = OutputTail()
-
-    def _drain() -> None:
-        try:
-            while True:
-                # read1() returns as soon as any data is available.  read()
-                # would wait for a full 4096 bytes or end-of-file, and
-                # end-of-file does not come when the debuggee exits: the
-                # debugpy adapter process it started still holds the pipe
-                # open, so a short final output would never be delivered.
-                chunk = pipe.read1(4096)
-                if not chunk:
-                    break
-                buffer.append(chunk)
-        except (ValueError, OSError) as e:
-            logger.debug("Pipe drain ended: %s", e)
-        finally:
-            buffer.drained.set()
-
-    threading.Thread(target=_drain, daemon=True).start()
-    return buffer
 
 
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
@@ -252,9 +189,9 @@ class DebugSession:
         command = self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port)
         self.proc = self._config.start(command)
         if self.proc.stdout:
-            self.stdout_buf = _start_pipe_drain(self.proc.stdout)
+            self.stdout_buf = start_pipe_drain(self.proc.stdout)
         if self.proc.stderr:
-            self.stderr_buf = _start_pipe_drain(self.proc.stderr)
+            self.stderr_buf = start_pipe_drain(self.proc.stderr)
 
     def _connect_dap(self) -> None:
         """Connect to debugpy, retrying until it listens or the connect timeout passes."""
