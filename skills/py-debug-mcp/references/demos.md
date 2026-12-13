@@ -78,9 +78,8 @@ create_session(
 ```
 
 For code outside this repository, point `cwd` and `script` / `module` at
-that project. If you do not want the default `["uv", "run", "--"]`
-wrapper, pass `runner=[]` plus `python_executable=` pointing at an
-interpreter that can import `debugpy`.
+that project. To select a prepared interpreter, pass `python_executable`
+with its full path. The server supplies the debugger.
 
 ## Mystery-number demo
 

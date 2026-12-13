@@ -78,7 +78,7 @@ PLIST
 
 > **Recommended for most users.** This plist runs the `py-debug-mcp`
 > binary installed by `uv tool install`. `PATH` is set so that debug
-> sessions using the default `["uv", "run", "--"]` runner work from any
+> sessions that need `uv run --isolated` can start from any
 > working directory. Point `create_session` at any Python project by
 > providing `cwd` and, if needed, `runner` / `python_executable`.
 >
@@ -228,7 +228,7 @@ CLI) so it re-establishes the MCP handshake with the new server process
 | `launchctl load` prints `Load failed: 5: Input/output error` (the agent is already loaded; older macOS versions say "service already loaded") | Run `launchctl unload ...` first, then `load` again (or `launchctl bootout gui/$UID/io.github.lcjanke2020.py-debug-mcp` then `bootstrap`). launchd prints the same text for a plist it cannot read; if unloading does not help, check the file with `plutil -lint <plist>` |
 | Server not starting after reboot | Verify the plist is in `~/Library/LaunchAgents/` (not `LaunchDaemons`). Agents run per-user on login |
 | `uv: command not found` in logs or `create_session` | The plist generated above includes `PATH` automatically. If you hand-authored the plist without it, add an `EnvironmentVariables` -> `PATH` entry that includes `uv`'s directory (for example `~/.local/bin`) |
-| `No module named debugpy` during `create_session` | The debuggee interpreter selected by `runner` / `python_executable` cannot import `debugpy`. Install `debugpy` in the target venv/project, or pass `runner=[]` with a `python_executable` that already has it |
+| `No module named debugpy` during `create_session` | Call `check_environment` with the same options. Omit the custom runner to use the server's debugpy or install debugpy in the wrapper's Python environment |
 | Port conflict after restart | Another process grabbed port 9718. Find it with `lsof -i tcp:9718 -sTCP:LISTEN` and look at it with `ps -o pid=,args= -p <PID>`. If it is an old `py-debug-mcp` server that you started by hand, stop it with `kill -INT <PID>`. If it is another program, leave it and change the port in the plist |
 | Permission denied | Ensure the plist file is owned by your user: `chown $(whoami) ~/Library/LaunchAgents/io.github.lcjanke2020.py-debug-mcp.plist` |
 

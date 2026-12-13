@@ -12,6 +12,8 @@ import asyncio
 import logging
 from typing import Any, TYPE_CHECKING
 
+from py_debug_mcp.server import session_manager
+
 
 if TYPE_CHECKING:
     from py_debug_mcp.server.session_manager import DebugSession, SessionManager
@@ -38,6 +40,12 @@ def _require_session(manager: SessionManager, session_id: str) -> DebugSession:
 async def health_check() -> dict[str, Any]:
     """Return server health status."""
     return {"ok": True, "status": "running"}
+
+
+async def check_environment(**options: Any) -> dict[str, Any]:
+    """Report the chosen Python and debugger without opening a session."""
+    data = await asyncio.to_thread(session_manager.check_environment, **options)
+    return {"ok": True, "data": data}
 
 
 async def create_session(

@@ -1,0 +1,166 @@
+"""First sessions in projects that do not depend on the debugger."""
+
+import os
+import shutil
+import subprocess
+import sys
+import venv
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import debugpy  # noqa: T100 - compare the launched debugger with the installed package
+import pytest
+
+from py_debug_mcp import launch_environment
+from py_debug_mcp.server.session_manager import SessionManager, check_environment
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+@pytest.fixture
+def manager() -> Iterator[SessionManager]:
+    sessions = SessionManager()
+    try:
+        yield sessions
+    finally:
+        sessions.terminate_all()
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """An offline project with one module available only in the target environment."""
+    root = tmp_path / "target project"
+    root.mkdir()
+    (root / "pyproject.toml").write_text('[project]\nname = "target"\nversion = "1.0"\n')
+    env = root / ".venv"
+    venv.EnvBuilder(symlinks=os.name != "nt").create(env)
+    python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    site = subprocess.check_output([str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True)
+    (Path(site.strip()) / "target_only.py").write_text("value = 42\n")
+    return python
+
+
+def _run(manager: SessionManager, cwd: Path, **options) -> None:
+    session = manager.create_session(script="app.py", cwd=str(cwd), breakpoint_lines=[2], **options)
+    stop = session.wait_for_stopped(timeout=10)
+    assert stop["status"] == "stopped", session.get_status()
+    assert stop["line"] == 2
+    assert session.evaluate("debugpy.__version__", stop["frame_id"]) == repr(debugpy.__version__)
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=10) == {"status": "exited", "return_code": 0}, session.get_status()
+
+
+def test_existing_environment_keeps_its_interpreter_and_dependencies(manager: SessionManager, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = project.parents[2]
+    cwd = root / "src"
+    cwd.mkdir()
+    (cwd / "app.py").write_text(
+        "import debugpy, importlib.util, os, sys, target_only\n"
+        "assert target_only.value == 42\n"
+        f"assert sys.executable == {str(project)!r}\n"
+        "assert os.environ['VIRTUAL_ENV'] == sys.prefix\n"
+        "assert importlib.util.find_spec('py_debug_mcp') is None\n",
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    monkeypatch.setenv("PATH", "")
+    (root / "uv.lock").write_text("leave this alone")
+    assert check_environment(cwd=str(cwd))["python_executable"] == str(project)
+    _run(manager, cwd)
+    assert (root / "uv.lock").read_text() == "leave this alone"
+    subprocess.run([str(project), "-c", "import importlib.util; assert importlib.util.find_spec('debugpy') is None"], check=True)
+
+
+@pytest.mark.parametrize("is_project", [True, False], ids=["fresh-uv-project", "plain-directory"])
+def test_uv_first_session_without_python_on_path(manager: SessionManager, tmp_path: Path, is_project: bool) -> None:
+    uv = shutil.which("uv")
+    if not uv or os.name == "nt":
+        pytest.skip("requires uv and POSIX executable symlinks")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "uv").symlink_to(uv)
+    (tools / "python3").symlink_to(sys.executable)
+    cwd = tmp_path / "target"
+    cwd.mkdir()
+    if is_project:
+        (cwd / "pyproject.toml").write_text('[project]\nname = "target"\nversion = "1.0"\n')
+    (cwd / "app.py").write_text("import debugpy, sys\nassert sys.prefix != sys.base_prefix\n")
+    before = {path.name: path.read_bytes() for path in cwd.iterdir()}
+    env = {"PATH": str(tools), "UV_OFFLINE": "1", "UV_NO_MANAGED_PYTHON": "1"}
+    checked = check_environment(cwd=str(cwd), env=env)
+    assert checked["temporary"] is True
+    assert checked["debugpy_version"] == debugpy.__version__
+    _run(manager, cwd, env=env)
+    assert {path.name: path.read_bytes() for path in cwd.iterdir()} == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable symlinks")
+def test_direct_launch_prefers_earlier_python3_over_later_python(manager: SessionManager, tmp_path: Path, project: Path) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "python3").symlink_to(sys.executable)
+    (tmp_path / "app.py").write_text("import debugpy, sys\nassert sys.executable.endswith('python3')\n")
+    (tmp_path / "settings.env").write_text(f"PATH={tools}{os.pathsep}{project.parent}\n")
+    assert check_environment(cwd=str(tmp_path), env_file="settings.env", runner=[])["python_executable"] == str(tools / "python3")
+    _run(manager, tmp_path, env_file="settings.env", runner=[])
+
+
+def test_explicit_interpreter_without_debugpy(manager: SessionManager, tmp_path: Path, project: Path) -> None:
+    (tmp_path / "app.py").write_text(f"import debugpy, sys\nassert sys.executable == {str(project)!r}\n")
+    _run(manager, tmp_path, python_executable=str(project))
+
+
+def test_custom_runner_missing_debugpy_names_interpreter_and_fix(manager: SessionManager, tmp_path: Path, project: Path) -> None:
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text("import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n")
+    runner = [sys.executable, str(wrapper)]
+    with pytest.raises(RuntimeError, match="uv pip install --python") as error:
+        manager.create_session(script="app.py", breakpoint_lines=[], runner=runner, python_executable=str(project))
+    assert str(project) in str(error.value)
+    with pytest.raises(RuntimeError, match="debugpy") as check_error:
+        check_environment(runner=runner, python_executable=str(project))
+    assert str(project) in str(check_error.value)
+
+
+def test_missing_server_debugpy_names_interpreter_and_fix(manager: SessionManager, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(launch_environment, "find_spec", lambda name: None)
+    with pytest.raises(RuntimeError, match="uv tool install --reinstall") as error:
+        manager.create_session(script="app.py", breakpoint_lines=[], runner=[], python_executable=sys.executable)
+    assert sys.executable in str(error.value)
+
+
+def test_missing_direct_interpreter() -> None:
+    with pytest.raises(RuntimeError, match="python_executable"):
+        check_environment(runner=[], env={"PATH": ""})
+
+
+def test_probe_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired("python", 1)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(TimeoutError, match="connect_timeout"):
+        check_environment(python_executable=sys.executable, connect_timeout=1)
+
+
+def test_no_outer_venv_for_a_fresh_nested_project(project: Path) -> None:
+    child = project.parents[2] / "child"
+    child.mkdir()
+    (child / "pyproject.toml").touch()
+    assert launch_environment.LaunchEnvironment(cwd=str(child)).python_argv() == ["uv", "run", "--isolated", "--", "python"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable names")
+def test_venv_with_only_python3(manager: SessionManager, project: Path) -> None:
+    root = project.parents[2]
+    other = project.with_name("python3")
+    # venv may make python3 a symlink to python. Keep the original interpreter.
+    base = project.resolve()
+    other.unlink(missing_ok=True)
+    other.symlink_to(base)
+    project.unlink()
+    (root / "app.py").write_text("import debugpy, target_only\nassert target_only.value == 42\n")
+    assert check_environment(cwd=str(root))["python_executable"] == str(other)
+    _run(manager, root)

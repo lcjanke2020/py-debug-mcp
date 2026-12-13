@@ -1,7 +1,7 @@
 """
 Test file designed for py-debug-mcp debugger demonstration and testing.
 
-This test exercises the full py-debug-mcp debugger API across all 27 tools,
+This test exercises the full py-debug-mcp debugger API across all 28 tools,
 covering: variable inspection, modification, expression evaluation,
 conditional breakpoints, exception handling, watch expressions,
 class attribute drilling, step-in/out with helper functions,
@@ -32,6 +32,7 @@ files before calling create_session / add_breakpoints:
     grep -nE "# BP:[A-Z0-9_]+$" src/py_debug_mcp/demo/test_debugger_demo.py
     grep -nE "# BP:[A-Z0-9_]+$" src/py_debug_mcp/demo/demo_helpers.py
 
+Use check_environment with your launch options to check Python and debugpy.
 Pass test-file line numbers to create_session(breakpoint_lines=[...]).
 For breakpoints in demo_helpers.py, call:
     add_breakpoints(file="<abs path to demo_helpers.py>", lines=[...])

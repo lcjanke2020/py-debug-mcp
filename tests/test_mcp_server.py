@@ -568,6 +568,7 @@ class TestToolListing:
 
             expected_tools = {
                 "health_check",
+                "check_environment",
                 "create_session",
                 "terminate_session",
                 "get_status",

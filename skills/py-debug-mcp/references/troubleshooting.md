@@ -44,9 +44,9 @@ py-debug-mcp --port 9800
 
 Common causes:
 
-1. **`uv` not found**: The default runner is `["uv", "run", "--"]`. Ensure `uv` is installed and on `PATH`, or pass `runner=[]` with an explicit `python_executable`.
+1. **`uv` not found**: A target without a local `.venv` uses `uv run --isolated`. Put `uv` on the service PATH or set `python_executable` to a prepared interpreter.
 2. **Target file not found**: Set `cwd` and pass a `script`, `test_file`, or `primary_file` that resolves from that directory. Relative `env_file` paths also resolve against `cwd`. Absolute paths are safest when troubleshooting.
-3. **`debugpy` not installed in the debuggee environment**: Install `debugpy` in the target venv/project (for example `uv pip install --python /path/to/.venv/bin/python debugpy` or `pip install debugpy`), or pass a `python_executable` whose environment already has `debugpy`.
+3. **Missing debugger**. Run `check_environment` with the same launch options. Local sessions use the server's debugger. Repair a missing server dependency with `uv tool install --reinstall py-debug-mcp` and restart the service. For a custom runner, omit it or install debugpy with `uv pip install --python /path/to/python debugpy` in the wrapper's environment.
 4. **Slow runner startup (`connect_timeout`)**: The default `connect_timeout` is 30 seconds. A first `uv run` that builds a virtualenv can take longer; check the debuggee stderr tail in the error message and retry with a larger `connect_timeout`.
 5. **Blank string argument**: Empty or whitespace-only values for `test_file`, `primary_file`, `module`, `script`, `python_executable`, `cwd`, or `env_file` are rejected. Omit any optional argument you do not want to set.
 6. **Target exits immediately**: Check `get_status` for `stdout` and `stderr` output.
@@ -237,12 +237,13 @@ before it was not possible or left something behind.
 
    The brackets keep the command from listing itself. Each session
    shows two processes: the launched program, and the adapter that
-   `debugpy` starts for it (`.../debugpy/adapter ...`). With the default
-   `uv run --` runner there are three, and the `uv` wrapper comes
+   `debugpy` starts for it (`.../debugpy/adapter ...`). With the automatic
+   `uv run --isolated` runner there are three, and the `uv` wrapper comes
    first. Killing the wrapper or the launched program ends the rest.
 
    A program that `py-debug-mcp` launched has
-   `-m debugpy --listen 127.0.0.1:<port> --wait-for-client --configure-subProcess False`
+   `.../debugpy --listen 127.0.0.1:<port> --wait-for-client --configure-subProcess False`
+   (or `-m debugpy` in place of the package path with a custom runner)
    in its command line, followed by the script or module of the
    session. That alone does not prove where it came from: an IDE or a
    person can start `debugpy` in the same way. Kill a process only when

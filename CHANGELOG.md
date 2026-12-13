@@ -6,12 +6,17 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
+### Launching Python
+
+- **Breaking for callers relying on automatic sync.** `create_session` reuses an existing project `.venv` as installed. Otherwise uv builds an isolated environment. Prepare the project's environment separately to update it, or pass the old `runner=["uv", "run", "--"]` explicitly.
+- **Changed interpreter selection.** An explicit `python_executable` runs directly when no runner is supplied. With `runner=[]` and no interpreter, each PATH directory is checked for `python` and then `python3`.
+- **Local launches use the server's debugpy.** Nonempty custom runners keep their previous `-m debugpy` invocation. A missing debugger now comes with a suggested fix.
+- **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment.
+
 ### Tool descriptions
 
 - **Additive: `add_breakpoints` says what a hit condition means.** The description said "Stop after N hits". It now gives the forms that debugpy accepts: `"3"` stops on the third hit only, `">= 3"` on the third hit and on every later one, and `"% 3"` on every third hit. It also says that the count starts again whenever breakpoints of the same file are added or removed.
 - **Additive: `set_exception_breakpoints` says that one exception can stop the program several times.** With the `raised` filter the program stops where the exception is raised, and again in each calling function that the exception reaches, at the line of the call.
-
-Only these two descriptions changed. What the tools accept, do and return is unchanged.
 
 ### Demo
 

@@ -6,6 +6,9 @@ output for module and script modes, and the dispatch logic that maps
 SessionManager.create_session kwargs to a LaunchConfig.
 """
 
+from pathlib import Path
+
+import debugpy  # noqa: T100 - compare the launched debugger with the installed package
 import pytest
 
 from py_debug_mcp.launch_config import LaunchConfig
@@ -113,25 +116,29 @@ class TestLaunchConfigValidation:
 
 
 # ---------------------------------------------------------------------------
-# LaunchConfig.build_argv / build_target_argv
+# LaunchConfig.build_argv
 # ---------------------------------------------------------------------------
 
 
+DEBUGGER = str(Path(debugpy.__file__).parent)
+
+
 class TestBuildArgv:
-    def test_pytest_mode_argv_layout(self) -> None:
+    def test_pytest_mode_argv_layout(self, tmp_path: Path) -> None:
         """The pytest factory produces the expected debugpy argv layout."""
         cfg = LaunchConfig.for_pytest(
             test_file="/tmp/test_x.py",
             pytest_args=["-s", "--headed"],
+            cwd=str(tmp_path),
         )
         argv = cfg.build_argv(dap_host="127.0.0.1", dap_port=5678)
         assert argv == [
             "uv",
             "run",
+            "--isolated",
             "--",
             "python",
-            "-m",
-            "debugpy",
+            DEBUGGER,
             "--listen",
             "127.0.0.1:5678",
             "--wait-for-client",
@@ -156,20 +163,21 @@ class TestBuildArgv:
         assert cfg.primary_file == expected_primary_file
         assert cfg.args == ["-s", expected_primary_file]
 
-    def test_module_mode_argv(self) -> None:
+    def test_module_mode_argv(self, tmp_path: Path) -> None:
         cfg = LaunchConfig(
             module="myapp",
             primary_file="/tmp/myapp/handler.py",
             args=["--port", "8080"],
+            cwd=str(tmp_path),
         )
         argv = cfg.build_argv(dap_host="127.0.0.1", dap_port=5000)
         assert argv == [
             "uv",
             "run",
+            "--isolated",
             "--",
             "python",
-            "-m",
-            "debugpy",
+            DEBUGGER,
             "--listen",
             "127.0.0.1:5000",
             "--wait-for-client",
@@ -181,19 +189,20 @@ class TestBuildArgv:
             "8080",
         ]
 
-    def test_script_mode_argv(self) -> None:
+    def test_script_mode_argv(self, tmp_path: Path) -> None:
         cfg = LaunchConfig(
             script="/tmp/myscript.py",
             args=["--flag", "value"],
+            cwd=str(tmp_path),
         )
         argv = cfg.build_argv(dap_host="127.0.0.1", dap_port=6000)
         assert argv == [
             "uv",
             "run",
+            "--isolated",
             "--",
             "python",
-            "-m",
-            "debugpy",
+            DEBUGGER,
             "--listen",
             "127.0.0.1:6000",
             "--wait-for-client",
@@ -224,26 +233,19 @@ class TestBuildArgv:
             python_executable="python3.12",
         )
         argv = cfg.build_argv(dap_host="127.0.0.1", dap_port=7100)
-        assert argv[:3] == ["python3.12", "-m", "debugpy"]
+        assert argv[:3] == ["python3.12", DEBUGGER, "--listen"]
         assert "--" not in argv
 
-    def test_custom_python_executable_used_in_target_argv(self) -> None:
-        """``python_executable`` should override the default ``python`` token."""
-        cfg = LaunchConfig(
-            script="/tmp/x.py",
-            python_executable="/opt/venvs/foo/bin/python",
-        )
-        target = cfg.build_target_argv(dap_host="127.0.0.1", dap_port=5556)
-        assert target[0] == "/opt/venvs/foo/bin/python"
-        assert target[1:3] == ["-m", "debugpy"]
+    def test_explicit_interpreter_bypasses_uv(self) -> None:
+        cfg = LaunchConfig(script="/tmp/x.py", python_executable="/opt/my project/bin/python")
+        argv = cfg.build_argv(dap_host="127.0.0.1", dap_port=5556)
+        assert argv[:3] == ["/opt/my project/bin/python", DEBUGGER, "--listen"]
 
-    def test_target_argv_excludes_runner_and_separator(self) -> None:
-        """build_target_argv() returns the python invocation only — no runner, no separator."""
-        cfg = LaunchConfig(script="/tmp/x.py")
-        target = cfg.build_target_argv(dap_host="127.0.0.1", dap_port=5555)
-        assert target[0] == "python"
-        assert target[1] == "-m"
-        assert "--" not in target
+    def test_custom_runner_uses_its_own_debugpy(self) -> None:
+        cfg = LaunchConfig(script="/tmp/x.py", runner=["wrapper", "--"], python_executable="python3.12")
+        argv = cfg.build_argv(dap_host="127.0.0.1", dap_port=5555)
+        assert argv[:6] == ["wrapper", "--", "python3.12", "-m", "debugpy", "--listen"]
+        assert cfg.build_target_argv(dap_host="127.0.0.1", dap_port=5555) == argv[2:]
 
 
 # ---------------------------------------------------------------------------

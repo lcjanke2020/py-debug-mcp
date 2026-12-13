@@ -18,16 +18,16 @@ The server handles three responsibilities that every client would otherwise have
 
 1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
 2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
-3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 27 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 28 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
 
 ## Installation and Running
 
-Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/) (or any standard Python environment manager).
+The server requires Python 3.14+. [uv](https://docs.astral.sh/uv/) can install it alongside your project's own Python. The server supplies `debugpy` for local launches. Your project only needs its usual dependencies.
 
 ### From PyPI
 
 ```bash
-uv tool install py-debug-mcp
+uv tool install --python 3.14 py-debug-mcp
 py-debug-mcp
 ```
 
@@ -69,6 +69,30 @@ Point your MCP client at the server's SSE endpoint. For example, in Copilot CLI 
 ```
 
 Restart your MCP client after updating its configuration so it loads the `py-debug-mcp` tools.
+
+### First session
+
+With the server running and your MCP client connected, save these two lines as `hello.py` in a directory of your choice.
+
+```python
+answer = 6 * 7
+print(answer)
+```
+
+Ask the client to make these tool calls. Replace `/path/to/example` with the absolute directory containing the file. Each call uses the previous result where indicated.
+
+```python
+check_environment(cwd="/path/to/example")
+created = create_session(cwd="/path/to/example", script="hello.py", breakpoint_lines=[2])
+session = created["session_id"]
+stop = wait_for_stopped(session_id=session)["data"]
+evaluate_expression(session_id=session, frame_id=stop["frame_id"], expression="answer")
+terminate_session(session_id=session)
+```
+
+You should stop before `print` and see `42`. This works in a uv project or a plain directory, including on systems with only `python3` on PATH. For a persistent service, put `uv` on the **service's** PATH and always pass the target's `cwd`.
+
+`check_environment` is optional. It runs the selected Python and debugger with the same launch options as `create_session`, including any custom runner. It can download Python or build dependencies. It reports `python_executable`, `python_version`, `debugpy_version` and `temporary` in `data`. When `temporary` is true, repeat the same options for the launch. The reported interpreter path expires with the check.
 
 ### Agent Skill, persistent services, and troubleshooting
 
@@ -129,12 +153,19 @@ When neither `module` nor `script` is set, `create_session` defaults to `module=
 
 ### Notes on `runner`, `python_executable`, `env_file`, and `cwd`
 
-- **`runner`** (default `["uv", "run", "--"]`) is the command prefix prepended to every launch command. The trailing `--` is `uv`'s end-of-options separator and belongs to the `uv` runner contract. When overriding with a non-`uv` runner (such as a wrapper script), omit `--`; `py-debug-mcp` does not inject one.
-- **Bypassing `uv`:** Pass `runner=[]` to invoke `python_executable` directly without `uv`.
-- **`python_executable`** (default `"python"`) is the interpreter used to invoke `debugpy`. When bypassing `uv`, set this to a specific interpreter path such as `"/path/to/.venv/bin/python"` or a versioned executable like `"python3.14"`. When using the default `uv` runner inside a `uv` project, `"python"` resolves that project's virtual environment.
+| Launch options | Python used by the target |
+|---|---|
+| Omit both `runner` and `python_executable` | Look for an existing `.venv` from `cwd` up to and including the nearest directory with `pyproject.toml`. Use it as installed. Otherwise run `uv run --isolated -- python` in `cwd`. |
+| `python_executable="/path/to/venv/bin/python"` | Use this interpreter directly. This also works with other environment managers and without uv. |
+| `runner=[]` | Skip uv. Use the specified interpreter, or search PATH in directory order for `python` then `python3` in each directory. |
+| Nonempty `runner` | Keep the exact prefix, including any separator, and run `<prefix> <python_executable> -m debugpy ...`. Python defaults to `python` inside the wrapper. |
 
-  > **Important: `debugpy` must be importable by the target interpreter.**
-  > `py-debug-mcp` launches the debuggee as `<runner...> <python_executable> -m debugpy --listen ... <target>`. If you debug a target project whose environment does not include `debugpy`, install it there (for example `uv pip install --python /path/to/.venv/bin/python debugpy` or `pip install debugpy`). If `debugpy` is missing in the target environment, the session exits with `No module named debugpy` in stderr before DAP connects.
+For local launches the target Python runs the server's `debugpy` package directory. This leaves the target's dependency declarations alone, even when it pins another debugger version. The target Python must be supported by the installed debugpy version. Compiled debugger extensions may be unavailable across Python versions.
+
+An existing `.venv` is never synced automatically. Prepare it with your normal project setup if dependencies are missing. For a fresh project, uv prepares an isolated environment from the declared dependencies. In a plain directory it provides a clean Python. Use an explicit interpreter for undeclared dependencies, a custom venv location, or offline use with a prepared environment.
+
+A custom runner may run on another filesystem, so its Python still needs `debugpy`. If it reports `No module named debugpy`, omit the wrapper for local launches or install the package in the environment named by the error with `uv pip install --python /path/to/python debugpy`.
+
 - **`connect_timeout`** (default `30`) is how many seconds `create_session` waits for `debugpy` to start listening. A runner can need a while before it starts Python at all: a first `uv run` builds the environment. If the time runs out, the error names the limit and includes the end of the debuggee's stderr; pass a larger value and try again.
 - **`env_file`** is an optional path to a dotenv-format (`KEY=VALUE` per line) file whose entries are merged into the debuggee's subprocess environment (for example `.env` or `config/dev.env`). When both `env_file` and `env` are supplied, `env` overrides matching keys from the file. Missing files raise `FileNotFoundError` rather than being silently ignored, and blank entries (`KEY` or `KEY=`) are skipped so they do not shadow inherited variables with empty strings.
 - **`cwd`** sets the subprocess working directory. Relative `script`, `primary_file`, `test_file` and `env_file` paths, and relative `file` paths passed to `add_breakpoints`, `remove_breakpoints` and `goto_targets`, are resolved against `cwd` (not the server's own working directory) so `debugpy` and the breakpoint table agree on absolute paths.
@@ -149,7 +180,7 @@ When debugging a Playwright test with a `page` object in scope, `get_page_state`
 
 ## MCP Tools
 
-The server exposes 27 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 28 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
@@ -201,13 +232,14 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo covering all 27 tools
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 28 tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target
 │   ├── entry.py                CLI entry point (`py-debug-mcp`)
 │   ├── dap_client.py           Minimal DAP protocol client over TCP
 │   ├── launch_config.py        LaunchConfig Pydantic model
+│   ├── launch_environment.py   Python and debugger selection
 │   └── page_inspector.py       Optional Playwright page state extraction
 └── tests/                      Tests
     ├── bp_markers.py           Finds the `# BP:` marker lines of the demos
@@ -220,6 +252,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
     ├── test_debugpy_smoke.py   End-to-end sessions against real debugpy
     ├── test_demo_walkthrough.py  The ten-station demo in one session, through a real server
     ├── test_launch_config.py   LaunchConfig and dispatch tests
+    ├── test_launch_environment.py  Interpreter selection and first sessions
     ├── test_mcp_server.py      MCP tool tests (in-memory transport)
     ├── test_output_tail.py     Bounded debuggee-output buffer tests
     ├── test_page_inspector.py  Playwright graceful-degradation tests
@@ -325,6 +358,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 
 | Tool | Risk | Why |
 |---|---|---|
+| `check_environment` | **Command execution** | Runs the selected interpreter and wrapper and may build project dependencies |
 | `create_session` | **Arbitrary command/file execution** | Launches a Python script, module, or custom runner under `debugpy` |
 | `evaluate_expression` | **Arbitrary code evaluation** | Evaluates any Python expression inside the active `debugpy` stack frame |
 | `set_variable` | **Runtime state mutation** | Evaluates and assigns expressions in the debuggee's frame |

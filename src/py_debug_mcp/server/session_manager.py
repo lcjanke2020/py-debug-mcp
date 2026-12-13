@@ -8,7 +8,6 @@ and handles dynamic port allocation so multiple sessions can coexist.
 
 import logging
 import os
-import shutil
 import socket
 import subprocess
 import threading
@@ -20,6 +19,7 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
+from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
 
 
@@ -80,6 +80,7 @@ class OutputTail:
     def __init__(self, max_bytes: int = OUTPUT_TAIL_BYTES) -> None:
         self._max_bytes = max_bytes
         self._data = bytearray()
+        self.drained = threading.Event()
         self._lock = threading.Lock()
 
     def append(self, chunk: bytes) -> None:
@@ -122,6 +123,8 @@ def _start_pipe_drain(pipe: Any) -> OutputTail:
                 buffer.append(chunk)
         except (ValueError, OSError) as e:
             logger.debug("Pipe drain ended: %s", e)
+        finally:
+            buffer.drained.set()
 
     threading.Thread(target=_drain, daemon=True).start()
     return buffer
@@ -245,37 +248,18 @@ class DebugSession:
 
     def _launch(self) -> None:
         """Launch the program under debugpy, waiting for DAP client connection."""
-        # Resolve the runner's first executable (e.g. "uv") on PATH so
-        # subprocess.Popen gets an absolute path and clear errors when
-        # the binary is missing.  Subsequent runner args (e.g. "run") are
-        # passed through unchanged.  An empty runner is legal and means
-        # "no prefix" — the python_executable is invoked directly.
-        if self._config.runner:
-            runner_head = self._config.runner[0]
-            resolved = shutil.which(runner_head) if not os.path.isabs(runner_head) else runner_head
-            if resolved is None:
-                raise RuntimeError(f"{runner_head!r} not found on PATH")
-            resolved_runner = [resolved, *self._config.runner[1:]]
-        else:
-            resolved_runner = []
-
         self._dap_port = _find_free_port()
-        launch_command = [
-            *resolved_runner,
-            *self._config.build_target_argv(dap_host="127.0.0.1", dap_port=self._dap_port),
-        ]
-
-        popen_env: dict[str, str] | None = None
-        if self._config.env:
-            popen_env = {**os.environ, **self._config.env}
-
-        self.proc = subprocess.Popen(
-            launch_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=self._config.cwd,
-            env=popen_env,
-        )
+        command, env = self._config.prepare(self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port))
+        try:
+            self.proc = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=self._config.cwd,
+                env=env,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Cannot start {command[0]!r}. Check cwd and PATH or set python_executable.") from exc
         if self.proc.stdout:
             self.stdout_buf = _start_pipe_drain(self.proc.stdout)
         if self.proc.stderr:
@@ -289,9 +273,13 @@ class DebugSession:
         deadline = time.monotonic() + self._connect_timeout
         while True:
             if self.proc and self.proc.poll() is not None:
-                stderr = self.stderr_buf.text()
+                # A fast import failure can exit before the drain thread runs.
+                # A grandchild can hold the pipe open, so bound the wait.
+                if self.proc.stderr:
+                    self.stderr_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
+                detail = self._config.startup_error(self.stderr_buf.text())
                 raise RuntimeError(
-                    f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{stderr[-2000:]}",
+                    f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{detail}",
                 )
             try:
                 self.dap.connect()
@@ -819,7 +807,30 @@ def _resolve_env(env: dict[str, str] | None, env_file: str | None, cwd: str | No
     return merged
 
 
-def _reject_blank_arguments(arguments: dict[str, str | None]) -> None:
+def check_environment(
+    *,
+    cwd: str | None = None,
+    runner: list[str] | None = None,
+    python_executable: str | None = None,
+    env: dict[str, str] | None = None,
+    env_file: str | None = None,
+    connect_timeout: float | None = None,
+) -> dict[str, str | bool]:
+    """Use the same working directory, overrides and timeout as a launch."""
+    timeout = DEFAULT_CONNECT_TIMEOUT if connect_timeout is None else connect_timeout
+    if timeout <= 0:
+        raise ValueError("check_environment: `connect_timeout` must be greater than 0")
+    _reject_blank_arguments({"cwd": cwd, "python_executable": python_executable, "env_file": env_file}, tool="check_environment")
+    launch = LaunchEnvironment(
+        cwd=cwd,
+        runner=runner,
+        python_executable=python_executable,
+        env=_resolve_env(env, env_file, cwd) or {},
+    )
+    return launch.check(timeout)
+
+
+def _reject_blank_arguments(arguments: dict[str, str | None], *, tool: str = "create_session") -> None:
     """Raise for the first argument that was given but is empty or only whitespace.
 
     A client that fills an optional parameter with ``""`` means "not
@@ -829,7 +840,7 @@ def _reject_blank_arguments(arguments: dict[str, str | None]) -> None:
     """
     for name, value in arguments.items():
         if value is not None and not value.strip():
-            raise ValueError(f"create_session: `{name}` must not be empty or blank; omit it instead")
+            raise ValueError(f"{tool}: `{name}` must not be empty or blank; omit it instead")
 
 
 def resolve_launch_config(

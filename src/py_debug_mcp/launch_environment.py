@@ -1,0 +1,168 @@
+"""Select Python and the debugger separately for each launch."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+def _project_python(cwd: str | None) -> str | None:
+    """Find an existing venv without following its Python symlink out of the venv."""
+    directory = Path(os.path.abspath(cwd or os.curdir))
+    for root in (directory, *directory.parents):
+        venv = root / ".venv"
+        if (venv / "pyvenv.cfg").is_file():
+            for path in ("Scripts/python.exe",) if os.name == "nt" else ("bin/python", "bin/python3"):
+                python = venv / path
+                if python.is_file():
+                    return str(python)
+            raise RuntimeError(f"Missing interpreter in {venv}. Repair the project environment or set python_executable.")
+        # A fresh checkout must not pick up an unrelated outer project's venv.
+        if (root / "pyproject.toml").is_file():
+            break
+    return None
+
+
+def _path_python(env: dict[str, str], cwd: str | None) -> str:
+    """Prefer a python3-only bin directory over an unrelated python farther down PATH."""
+    for directory in os.get_exec_path(env):
+        search = os.path.abspath(os.path.join(cwd or os.curdir, directory))
+        for name in ("python", "python3"):
+            if executable := shutil.which(name, path=search):
+                return executable
+    raise RuntimeError("No python or python3 on PATH. Set python_executable to the target interpreter or omit runner to use uv.")
+
+
+def _debugpy_directory() -> str:
+    """Python can run the debugpy package directory as a script, even in a different venv."""
+    spec = find_spec("debugpy")
+    if spec and spec.origin:
+        directory = Path(spec.origin).parent
+        if (directory / "__main__.py").is_file():
+            return str(directory)
+    raise RuntimeError(
+        f"Server Python {sys.executable} is missing debugpy. Reinstall the server with 'uv tool install --reinstall py-debug-mcp' and restart it.",
+    )
+
+
+class LaunchEnvironment(BaseModel):
+    """Options shared by check_environment and create_session.
+
+    Only an explicitly supplied, nonempty runner uses the target's
+    debugpy. A wrapper may run Python in another filesystem.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    cwd: str | None = None
+    runner: list[str] | None = None
+    python_executable: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_environment(self) -> Self:
+        for name in ("cwd", "python_executable"):
+            value = getattr(self, name)
+            if value is not None and not value.strip():
+                raise ValueError(f"`{name}` must not be empty or blank")
+        return self
+
+    def python_argv(self) -> list[str]:
+        """Return the runner and interpreter in launch order."""
+        if self.runner:
+            return [*self.runner, self.python_executable or "python"]
+        if self.python_executable:
+            return [self.python_executable]
+        if self.runner == []:
+            return [_path_python({**os.environ, **self.env}, self.cwd)]
+        python = _project_python(self.cwd)
+        if python:
+            return [python]
+        # Let uv handle Python discovery, workspace metadata and dependencies.
+        # An isolated run builds outside the checkout, even on a first run.
+        return ["uv", "run", "--isolated", "--", "python"]
+
+    def debugger_argv(self) -> list[str]:
+        return ["-m", "debugpy"] if self.runner else [_debugpy_directory()]
+
+    def prepare(self, command: list[str]) -> tuple[list[str], dict[str, str]]:
+        """Resolve the runner on the service PATH, then apply the target environment."""
+        env = dict(os.environ)
+        uses_uv = self.runner is None and self.python_executable is None and command[0] == "uv"
+        if self.runner or uses_uv:
+            resolved = shutil.which(command[0])
+            if resolved is None:
+                raise RuntimeError(f"{command[0]!r} not found on the server PATH. Check runner or specify a local python_executable.")
+            command = [os.path.abspath(resolved), *command[1:]]
+        if self.runner is None:
+            env.pop("VIRTUAL_ENV", None)
+            env.pop("UV_PROJECT_ENVIRONMENT", None)
+            if not uses_uv and os.path.dirname(command[0]):
+                executable = Path(os.path.abspath(os.path.join(self.cwd or os.curdir, command[0])))
+                venv = executable.parent.parent
+                if (venv / "pyvenv.cfg").is_file():
+                    env["VIRTUAL_ENV"] = str(venv)
+                    env["PATH"] = os.pathsep.join([str(executable.parent), env.get("PATH", os.defpath)])
+        return command, {**env, **self.env}
+
+    def startup_error(self, stderr: str) -> str:
+        """Explain an import failure without running a custom wrapper a second time."""
+        if self.runner and ("No module named debugpy" in stderr or "No module named 'debugpy'" in stderr):
+            return (
+                f"{stderr[-1500:]}\nThe custom runner needs debugpy in its Python environment. "
+                "Omit runner to use the server's debugpy, or run 'uv pip install --python <interpreter> debugpy' "
+                "with the interpreter shown above."
+            )
+        return stderr[-2000:]
+
+    def check(self, timeout: float) -> dict[str, str | bool]:
+        """Run the chosen debugpy entry point with --version, without launching a program."""
+        python = self.python_argv()
+        command, env = self.prepare([*python, "-c", _PROBE, *self.debugger_argv(), "--version"])
+        try:
+            result = subprocess.run(
+                command,
+                cwd=self.cwd,
+                env=env,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.") from None
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Cannot start {command[0]!r}. Check cwd and PATH or set python_executable.") from exc
+        output = result.stdout.decode(errors="replace").splitlines()
+        # A wrapper can print its own startup messages before the probe.
+        marker = next((i for i, line in enumerate(output) if line.startswith("PY_DEBUG_MCP_PROBE=")), None)
+        detail = self.startup_error(result.stderr.decode(errors="replace"))
+        if marker is None:
+            raise RuntimeError(f"Could not identify Python. {detail}")
+        executable, version = json.loads(output[marker].removeprefix("PY_DEBUG_MCP_PROBE="))
+        if result.returncode or len(output) <= marker + 1:
+            raise RuntimeError(f"Cannot load debugpy with {executable} (Python {version}). {detail}")
+        return {
+            "python_executable": executable,
+            "python_version": version,
+            "debugpy_version": output[marker + 1],
+            "temporary": self.runner is None and len(python) > 1,
+        }
+
+
+# Identify the interpreter *inside* the runner, including when debugpy fails to load.
+_PROBE = """\
+import json, runpy, sys
+print("PY_DEBUG_MCP_PROBE=" + json.dumps([sys.executable, sys.version.split()[0]]), flush=True)
+sys.argv = sys.argv[1:]
+if sys.argv[0] == "-m":
+    sys.argv.pop(0)
+    runpy.run_module("debugpy", run_name="__main__", alter_sys=True)
+else:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
