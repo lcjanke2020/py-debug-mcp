@@ -34,6 +34,8 @@ def _project_python(cwd: str | None) -> str | None:
 def _path_python(env: dict[str, str], cwd: str | None) -> str:
     """Prefer a python3-only bin directory over an unrelated python farther down PATH."""
     for directory in os.get_exec_path(env):
+        if not directory:
+            continue
         search = os.path.abspath(os.path.join(cwd or os.curdir, directory))
         for name in ("python", "python3"):
             if executable := shutil.which(name, path=search):
@@ -128,7 +130,7 @@ class LaunchEnvironment(BaseModel):
                 venv = executable.parent.parent
                 if (venv / "pyvenv.cfg").is_file():
                     env["VIRTUAL_ENV"] = str(venv)
-                    env["PATH"] = os.pathsep.join([str(executable.parent), env.get("PATH", os.defpath)])
+                    env["PATH"] = os.pathsep.join([str(executable.parent), *filter(None, os.get_exec_path(env))])
         return command, {**env, **self.env}
 
     def startup_error(self, stderr: str) -> str:

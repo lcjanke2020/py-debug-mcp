@@ -62,6 +62,7 @@ def test_existing_environment_keeps_its_interpreter_and_dependencies(manager: Se
         "assert target_only.value == 42\n"
         f"assert sys.executable == {str(project)!r}\n"
         "assert os.environ['VIRTUAL_ENV'] == sys.prefix\n"
+        "assert os.environ['PATH'] == os.path.dirname(sys.executable)\n"
         "assert importlib.util.find_spec('py_debug_mcp') is None\n",
     )
     monkeypatch.delenv("PYTHONPATH", raising=False)
@@ -164,9 +165,12 @@ def test_missing_server_debugpy_names_interpreter_and_fix(manager: SessionManage
     assert sys.executable in str(error.value)
 
 
-def test_missing_direct_interpreter() -> None:
-    with pytest.raises(RuntimeError, match="python_executable"):
-        check_environment(runner=[], env={"PATH": ""})
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable symlinks")
+@pytest.mark.parametrize("path", ["", "missing:", ":missing", "missing::other"])
+def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
+    (tmp_path / "python").symlink_to(sys.executable)
+    with pytest.raises(RuntimeError, match="No python or python3 on PATH"):
+        check_environment(cwd=str(tmp_path), runner=[], env={"PATH": path})
 
 
 @pytest.mark.parametrize("custom", [False, True], ids=["uv", "wrapper"])
