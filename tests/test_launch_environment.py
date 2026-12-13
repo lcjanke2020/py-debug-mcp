@@ -98,14 +98,27 @@ def test_uv_first_session_without_python_on_path(manager: SessionManager, tmp_pa
     assert {path.name: path.read_bytes() for path in cwd.iterdir()} == before
 
 
+def _keep_python3(python: Path) -> Path:
+    # venv may make python3 a symlink to python. Keep the original interpreter.
+    base = python.resolve()
+    python3 = python.with_name("python3")
+    python3.unlink(missing_ok=True)
+    python3.symlink_to(base)
+    python.unlink()
+    return python3
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable symlinks")
 def test_direct_launch_prefers_earlier_python3_over_later_python(manager: SessionManager, tmp_path: Path, project: Path) -> None:
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    (tools / "python3").symlink_to(sys.executable)
-    (tmp_path / "app.py").write_text("import debugpy, sys\nassert sys.executable.endswith('python3')\n")
-    (tmp_path / "settings.env").write_text(f"PATH={tools}{os.pathsep}{project.parent}\n")
-    assert check_environment(cwd=str(tmp_path), env_file="settings.env", runner=[])["python_executable"] == str(tools / "python3")
+    first = tmp_path / "first"
+    venv.EnvBuilder(symlinks=True).create(first)
+    python3 = _keep_python3(first / "bin/python")
+    (tmp_path / "app.py").write_text(f"import debugpy, sys\nassert sys.prefix == {str(first)!r}\n")
+    (tmp_path / "settings.env").write_text(f"PATH={python3.parent}{os.pathsep}{project.parent}\n")
+    checked = check_environment(cwd=str(tmp_path), env_file="settings.env", runner=[])
+    executable = checked["python_executable"]
+    assert isinstance(executable, str)
+    assert Path(executable).parent == python3.parent
     _run(manager, tmp_path, env_file="settings.env", runner=[])
 
 
@@ -157,12 +170,7 @@ def test_no_outer_venv_for_a_fresh_nested_project(project: Path) -> None:
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable names")
 def test_venv_with_only_python3(manager: SessionManager, project: Path) -> None:
     root = project.parents[2]
-    other = project.with_name("python3")
-    # venv may make python3 a symlink to python. Keep the original interpreter.
-    base = project.resolve()
-    other.unlink(missing_ok=True)
-    other.symlink_to(base)
-    project.unlink()
+    other = _keep_python3(project)
     (root / "app.py").write_text("import debugpy, target_only\nassert target_only.value == 42\n")
     assert check_environment(cwd=str(root))["python_executable"] == str(other)
     _run(manager, root)
