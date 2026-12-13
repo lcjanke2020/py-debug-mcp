@@ -185,10 +185,12 @@ def test_relative_executable_paths_are_anchored_to_target_cwd(project: Path) -> 
     assert wrapped.prepare(wrapped.python_argv())[0] == [str(cwd / "wrapper"), relative]
 
 
-def test_probe_reports_wrapper_stdout_on_failure() -> None:
+def test_check_and_session_report_wrapper_stdout_on_failure(manager: SessionManager) -> None:
     runner = [sys.executable, "-c", "print('wrapper failed'); raise SystemExit(2)"]
     with pytest.raises(RuntimeError, match=r"exit code 2\).*wrapper failed"):
         check_environment(runner=runner)
+    with pytest.raises(RuntimeError, match=r"(?s)exited with code 2.*wrapper failed"):
+        manager.create_session(script="app.py", runner=runner, breakpoint_lines=[])
 
 
 def test_custom_runner_missing_debugpy_names_interpreter_and_fix(manager: SessionManager, tmp_path: Path, project: Path) -> None:

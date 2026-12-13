@@ -268,7 +268,11 @@ class DebugSession:
                 # A grandchild can hold the pipe open, so bound the wait.
                 if self.proc.stderr:
                     self.stderr_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
-                detail = self._config.startup_error(self.stderr_buf.text())
+                diagnostics = self.stderr_buf.text().strip()
+                if not diagnostics and self.proc.stdout:
+                    self.stdout_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
+                    diagnostics = self.stdout_buf.text().strip()
+                detail = self._config.startup_error(diagnostics)
                 raise RuntimeError(
                     f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{detail}",
                 )
