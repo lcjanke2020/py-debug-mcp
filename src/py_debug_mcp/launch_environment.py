@@ -136,20 +136,23 @@ class LaunchEnvironment(BaseModel):
         return ["-m", "debugpy"] if self.runner else [_debugpy_directory()]
 
     def prepare(self, command: list[str]) -> tuple[list[str], dict[str, str]]:
-        """Resolve the runner on the service PATH, then apply the target environment."""
+        """Anchor executable paths to cwd and find bare runner names on the service PATH."""
         env = dict(os.environ) if self.runner else _local_environment()
         uses_uv = self.runner is None and self.python_executable is None and command[0] == "uv"
-        if self.runner or uses_uv:
+        if os.path.dirname(command[0]):
+            executable = os.path.abspath(os.path.join(self.cwd or os.curdir, command[0]))
+            command = [executable, *command[1:]]
+        elif self.runner or uses_uv:
             resolved = shutil.which(command[0])
             if resolved is None:
                 raise RuntimeError(f"{command[0]!r} not found on the server PATH. Check runner or specify a local python_executable.")
             command = [os.path.abspath(resolved), *command[1:]]
-        elif os.path.dirname(command[0]):
-            executable = Path(os.path.abspath(os.path.join(self.cwd or os.curdir, command[0])))
-            venv = executable.parent.parent
+        if not self.runner and not uses_uv and os.path.isabs(command[0]):
+            bin_dir = Path(command[0]).parent
+            venv = bin_dir.parent
             if (venv / "pyvenv.cfg").is_file():
                 env["VIRTUAL_ENV"] = str(venv)
-                env["PATH"] = os.pathsep.join([str(executable.parent), *filter(None, os.get_exec_path(env))])
+                env["PATH"] = os.pathsep.join([str(bin_dir), *filter(None, os.get_exec_path(env))])
         return command, {**env, **self.env}
 
     def startup_error(self, stderr: str) -> str:

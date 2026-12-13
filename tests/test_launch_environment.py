@@ -174,6 +174,17 @@ def test_invalid_paths_have_the_same_diagnostics_for_checks_and_sessions(manager
     assert str(check_error.value) == str(launch_error.value)
 
 
+def test_relative_executable_paths_are_anchored_to_target_cwd(project: Path) -> None:
+    cwd = project.parents[2]
+    relative = str(project.relative_to(cwd))
+    direct = launch_environment.LaunchEnvironment(cwd=str(cwd), python_executable=relative)
+    command, env = direct.prepare(direct.python_argv())
+    assert command == [str(project)]
+    assert env["VIRTUAL_ENV"] == str(project.parent.parent)
+    wrapped = launch_environment.LaunchEnvironment(cwd=str(cwd), runner=["./wrapper"], python_executable=relative)
+    assert wrapped.prepare(wrapped.python_argv())[0] == [str(cwd / "wrapper"), relative]
+
+
 def test_probe_reports_wrapper_stdout_on_failure() -> None:
     runner = [sys.executable, "-c", "print('wrapper failed'); raise SystemExit(2)"]
     with pytest.raises(RuntimeError, match=r"exit code 2\).*wrapper failed"):

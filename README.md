@@ -162,6 +162,8 @@ When neither `module` nor `script` is set, `create_session` defaults to `module=
 
 For local launches the target Python runs the server's `debugpy` package directory. This leaves the target's dependency declarations alone, even when it pins another debugger version. The target Python must be supported by the installed debugpy version. Compiled debugger extensions may be unavailable across Python versions.
 
+Relative paths to a local interpreter or wrapper, such as `.venv/bin/python` or `./wrapper`, start at `cwd`. A bare wrapper name is looked up on the server's PATH. The wrapper resolves its own Python argument.
+
 An existing `.venv` is never synced automatically. Prepare it with your normal project setup if dependencies are missing. For a fresh project, uv prepares an isolated environment from the declared dependencies. In a plain directory it provides a clean Python. Use an explicit interpreter for undeclared dependencies, a custom venv location, or offline use with a prepared environment.
 
 In a uv workspace, discovery stops at the member's `pyproject.toml`. If `cwd` is inside a member and you want to reuse the shared environment, pass `python_executable="/path/to/workspace/.venv/bin/python"` to both `check_environment` and `create_session`.
