@@ -88,7 +88,9 @@ def test_uv_first_session_without_python_on_path(manager: SessionManager, tmp_pa
         (cwd / "pyproject.toml").write_text('[project]\nname = "target"\nversion = "1.0"\n')
     (cwd / "app.py").write_text("import debugpy, sys\nassert sys.prefix != sys.base_prefix\n")
     before = {path.name: path.read_bytes() for path in cwd.iterdir()}
-    env = {"PATH": str(tools), "UV_OFFLINE": "1", "UV_NO_MANAGED_PYTHON": "1"}
+    # Require discovery through PATH. Excluding managed interpreters would
+    # also reject the python3 symlink when uv installed the test interpreter.
+    env = {"PATH": str(tools), "UV_OFFLINE": "1", "UV_PYTHON_INSTALL_DIR": str(tmp_path / "empty-installs")}
     checked = check_environment(cwd=str(cwd), env=env)
     assert checked["temporary"] is True
     assert checked["debugpy_version"] == debugpy.__version__
