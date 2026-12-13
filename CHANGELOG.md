@@ -9,7 +9,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 ### Launching Python
 
 - **Breaking for callers relying on automatic sync.** `create_session` reuses an existing project `.venv` as installed. Otherwise uv builds an isolated environment. Prepare the project's environment separately to update it, or pass the old `runner=["uv", "run", "--"]` explicitly.
-- **Changed interpreter selection.** An explicit `python_executable` runs directly when no runner is supplied. With `runner=[]` and no interpreter, each PATH directory is checked for `python` and then `python3`.
+- **Changed interpreter selection.** An explicit `python_executable` runs directly when no runner is supplied. With `runner=[]` and no interpreter, each PATH directory is checked for `python` and then `python3`. Local launches now exclude the server's virtual environment from the inherited PATH. If you relied on it, set `python_executable` explicitly.
 - **Local launches use the server's debugpy.** Nonempty custom runners keep their previous `-m debugpy` invocation. A missing debugger now comes with a suggested fix.
 - **Breaking for scripts that import from a separate working directory.** Local script launches now follow `python path/to/script.py` and put the script's directory on the import path. If your script also imports packages from `cwd`, use `module=` with `primary_file=` or include the working directory in `env={"PYTHONPATH": "/path/to/project"}`.
 - **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment.
