@@ -167,11 +167,13 @@ class LaunchEnvironment(BaseModel):
         output = stdout.decode(errors="replace").splitlines()
         # Wrapper or import-time output is not a debugger version.
         marker = next((line for line in reversed(output) if line.startswith("PY_DEBUG_MCP_PROBE=")), None)
-        detail = self.startup_error(stderr.decode(errors="replace"))
         if marker is None:
-            raise RuntimeError(f"Could not identify Python. {detail}")
+            diagnostics = stderr.strip() or stdout.strip()
+            detail = self.startup_error(diagnostics.decode(errors="replace"))
+            raise RuntimeError(f"Could not identify Python (exit code {process.returncode}). {detail}".rstrip())
         executable, version, debugger = json.loads(marker.removeprefix("PY_DEBUG_MCP_PROBE="))
         if process.returncode or not isinstance(debugger, str) or not debugger:
+            detail = self.startup_error(stderr.decode(errors="replace"))
             raise RuntimeError(f"Cannot load debugpy with {executable} (Python {version}). {detail}")
         return {
             "python_executable": executable,

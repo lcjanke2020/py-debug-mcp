@@ -161,6 +161,12 @@ def test_custom_probe_rejects_output_from_shadowed_debugpy(tmp_path: Path) -> No
         check_environment(cwd=str(tmp_path), runner=runner, python_executable=sys.executable)
 
 
+def test_probe_reports_wrapper_stdout_on_failure() -> None:
+    runner = [sys.executable, "-c", "print('wrapper failed'); raise SystemExit(2)"]
+    with pytest.raises(RuntimeError, match=r"exit code 2\).*wrapper failed"):
+        check_environment(runner=runner)
+
+
 def test_custom_runner_missing_debugpy_names_interpreter_and_fix(manager: SessionManager, tmp_path: Path, project: Path) -> None:
     wrapper = tmp_path / "wrapper.py"
     wrapper.write_text("import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n")
