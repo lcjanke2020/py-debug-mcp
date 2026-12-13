@@ -124,9 +124,24 @@ def test_direct_launch_prefers_earlier_python3_over_later_python(manager: Sessio
     _run(manager, tmp_path, env_file="settings.env", runner=[])
 
 
-def test_explicit_interpreter_without_debugpy(manager: SessionManager, tmp_path: Path, project: Path) -> None:
-    (tmp_path / "app.py").write_text(f"import debugpy, sys\nassert sys.executable == {str(project)!r}\n")
-    _run(manager, tmp_path, python_executable=str(project))
+@pytest.mark.parametrize("runner", [None, []], ids=["default", "direct"])
+def test_explicit_interpreter_without_debugpy(
+    manager: SessionManager,
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: list[str] | None,
+) -> None:
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", sys.prefix)
+    (tmp_path / "app.py").write_text(
+        "import debugpy, os, sys\n"
+        f"assert sys.executable == {str(project)!r}\n"
+        "assert os.environ['VIRTUAL_ENV'] == sys.prefix\n"
+        "assert 'UV_PROJECT_ENVIRONMENT' not in os.environ\n"
+        "assert os.environ['PATH'].split(os.pathsep)[0] == os.path.dirname(sys.executable)\n",
+    )
+    _run(manager, tmp_path, python_executable=str(project), runner=runner)
 
 
 @pytest.mark.parametrize("module", ["json", "signal"])

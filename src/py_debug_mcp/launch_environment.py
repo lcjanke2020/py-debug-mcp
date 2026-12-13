@@ -122,7 +122,7 @@ class LaunchEnvironment(BaseModel):
             if resolved is None:
                 raise RuntimeError(f"{command[0]!r} not found on the server PATH. Check runner or specify a local python_executable.")
             command = [os.path.abspath(resolved), *command[1:]]
-        if self.runner is None:
+        if not self.runner:
             env.pop("VIRTUAL_ENV", None)
             env.pop("UV_PROJECT_ENVIRONMENT", None)
             if not uses_uv and os.path.dirname(command[0]):
