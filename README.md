@@ -164,6 +164,8 @@ For local launches the target Python runs the server's `debugpy` package directo
 
 An existing `.venv` is never synced automatically. Prepare it with your normal project setup if dependencies are missing. For a fresh project, uv prepares an isolated environment from the declared dependencies. In a plain directory it provides a clean Python. Use an explicit interpreter for undeclared dependencies, a custom venv location, or offline use with a prepared environment.
 
+In a uv workspace, discovery stops at the member's `pyproject.toml`. If `cwd` is inside a member and you want to reuse the shared environment, pass `python_executable="/path/to/workspace/.venv/bin/python"` to both `check_environment` and `create_session`.
+
 A custom runner may run on another filesystem, so its Python still needs `debugpy`. If it reports `No module named debugpy`, omit the wrapper for local launches or install the package in the environment named by the error with `uv pip install --python /path/to/python debugpy`.
 
 - **`connect_timeout`** (default `30`) is how many seconds `create_session` waits for `debugpy` to start listening. A runner can need a while before it starts Python at all: a first `uv run` builds the environment. If the time runs out, the error names the limit and includes the end of the debuggee's stderr; pass a larger value and try again.
