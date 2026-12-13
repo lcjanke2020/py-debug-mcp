@@ -200,6 +200,20 @@ print('z' * 100000)
     assert result["debugpy_version"] == debugpy.__version__
 
 
+@pytest.mark.parametrize("warning", ["", "startup warning"])
+def test_wrapper_failure_after_probe_preserves_stdout(warning: str) -> None:
+    wrapper = """\
+import subprocess, sys
+subprocess.run(sys.argv[2:], check=True, stderr=subprocess.DEVNULL)
+print(sys.argv[1], file=sys.stderr)
+print("wrapper cleanup failed")
+sys.exit(42)
+"""
+    with pytest.raises(RuntimeError, match=r"(?s)exited with code 42.*wrapper cleanup failed") as error:
+        check_environment(runner=[sys.executable, "-c", wrapper, warning], python_executable=sys.executable)
+    assert "PY_DEBUG_MCP_PROBE=" not in str(error.value)
+
+
 def test_check_and_session_report_wrapper_stdout_on_failure(manager: SessionManager) -> None:
     runner = [sys.executable, "-c", "print('wrapper failed'); raise SystemExit(2)"]
     with pytest.raises(RuntimeError, match=r"exit code 2\).*wrapper failed"):

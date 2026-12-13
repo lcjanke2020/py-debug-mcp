@@ -112,6 +112,11 @@ class _ProbeOutput(OutputTail):
             if line.startswith(b"PY_DEBUG_MCP_PROBE="):
                 self.record = line.removeprefix(b"PY_DEBUG_MCP_PROBE=")
 
+    def wrapper_output(self) -> str:
+        """Return diagnostics after the version record, excluding probe metadata."""
+        _, marker, tail = self.text().rpartition("PY_DEBUG_MCP_PROBE=")
+        return (tail.partition("\n")[2] if marker else tail).strip()
+
 
 def _wait_for_probe(process: subprocess.Popen[bytes], stdout: OutputTail, stderr: OutputTail, timeout: float) -> None:
     """Wait for both pipes and the process under one deadline."""
@@ -228,9 +233,14 @@ class LaunchEnvironment(BaseModel):
             detail = self.startup_error(stderr.text().strip() or stdout.text().strip())
             raise RuntimeError(f"Could not identify Python (exit code {process.returncode}). {detail}".rstrip())
         executable, version, debugger = json.loads(stdout.record)
-        if process.returncode or not isinstance(debugger, str) or not debugger:
-            detail = self.startup_error(stderr.text())
+        if not isinstance(debugger, str) or not debugger:
+            detail = self.startup_error(stderr.text().strip() or stdout.wrapper_output())
             raise RuntimeError(f"Cannot load debugpy with {executable} (Python {version}). {detail}")
+        if process.returncode:
+            # debugpy may emit a startup warning on stderr even when the
+            # only explanation of the wrapper's failure is on stdout.
+            detail = "\n".join(filter(None, (stderr.text().strip()[-1000:], stdout.wrapper_output()[-1000:])))
+            raise RuntimeError(f"Environment check for {executable} exited with code {process.returncode}.\n{detail}".rstrip())
         return {
             "python_executable": executable,
             "python_version": version,
