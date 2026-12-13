@@ -53,12 +53,17 @@ def _debugpy_directory() -> str:
     )
 
 
-def _kill_probe(process: subprocess.Popen[bytes]) -> None:
+def _stop_probe(process: subprocess.Popen[bytes]) -> None:
     """Stop the runner and the interpreter it may have spawned."""
     if os.name == "posix":
-        # The wrapper can already have exited while children still hold the pipes.
+        # Give uv time to remove its temporary environment. A child may
+        # still hold the pipes after the wrapper exits, so drain both.
         with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
         return
     if os.name == "nt":
         with suppress(OSError, subprocess.TimeoutExpired):
@@ -155,7 +160,7 @@ class LaunchEnvironment(BaseModel):
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                _kill_probe(process)
+                _stop_probe(process)
                 raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.") from None
         output = stdout.decode(errors="replace").splitlines()
         # Wrapper or import-time output is not a debugger version.

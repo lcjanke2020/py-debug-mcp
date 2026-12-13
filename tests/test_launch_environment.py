@@ -177,12 +177,18 @@ def test_probe_timeout_stops_python_child(tmp_path: Path, custom: bool) -> None:
     # Hold a lock while the interpreter lives. This also works when a dead
     # child is still visible as a zombie waiting to be reaped.
     (tmp_path / "sitecustomize.py").write_text("""\
-import fcntl, time
+import fcntl, os, signal, sys, time
+if os.environ.get("IGNORE_TERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 with open("probe.lock", "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    lock.write(sys.prefix)
+    lock.flush()
     time.sleep(10)
 """)
     env = {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", "UV_PYTHON": sys.executable}
+    if custom:
+        env["IGNORE_TERM"] = "1"
     runner = [sys.executable, "-S", "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"] if custom else None
     with pytest.raises(TimeoutError, match="connect_timeout"):
         check_environment(cwd=str(tmp_path), env=env, runner=runner, python_executable=sys.executable if custom else None, connect_timeout=1)
@@ -196,6 +202,8 @@ with open("probe.lock", "w") as lock:
                 if time.monotonic() >= deadline:
                     pytest.fail("probe child still running after timeout")
                 time.sleep(0.02)
+        if not custom:
+            assert not Path(lock.read()).exists(), "uv left the temporary environment behind"
 
 
 def test_no_outer_venv_for_a_fresh_nested_project(project: Path) -> None:
