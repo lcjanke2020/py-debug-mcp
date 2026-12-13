@@ -92,6 +92,7 @@ class TestEnvironment:
         assert "PYTEST_ADDOPTS" not in environment
         assert environment["KEPT"] == "yes"
         assert environment[MARKER_VARIABLE] == "the-marker"
+        assert environment["PY_DEBUG_MCP_KEEP_SERVER_PATH"] == "1"
         assert environment["PATH"] == "/server/venv/bin:/runner/venv/bin:/usr/bin"
         # An interpreter without a directory adds none.  An empty entry would stand for the working directory.
         assert server_environment("python3", "the-marker")["PATH"] == "/runner/venv/bin:/usr/bin"

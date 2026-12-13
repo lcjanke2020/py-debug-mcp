@@ -119,7 +119,7 @@ A scenario is one Python file that declares:
 
 `create_session` looks for a prepared project environment by default. In a temporary fixture directory without one, it would start an isolated uv environment. Each prompt supplies `cwd` and `runner=[]` to skip this setup.
 
-With `runner=[]`, the server searches each directory on `PATH` for `python` and then `python3`. The evaluation runner puts the directory of the server's own Python first so that fixtures use a known interpreter. The server supplies debugpy. Keeping the interpreter path out of prompts also keeps the checkout path private.
+With `runner=[]`, the server searches each directory on `PATH` for `python` and then `python3`. The evaluation runner puts the directory of the server's own Python first and sets `PY_DEBUG_MCP_KEEP_SERVER_PATH=1` so fixtures use the interpreter checked for scenario dependencies. The server supplies debugpy. Keeping the interpreter path out of prompts also keeps the checkout path private.
 
 `create_session` takes breakpoint lines without conditions. A scenario about a conditional breakpoint therefore has a line before the loop for the first stop.
 

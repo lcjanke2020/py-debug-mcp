@@ -51,6 +51,7 @@ py-debug-mcp [--port PORT] [--host HOST] [--help]
 | Variable / Flag | Default | Description |
 |---|---|---|
 | `PY_DEBUG_MCP_PORT` / `--port` | `9718` | Port for the SSE server (`--port` overrides the env var) |
+| `PY_DEBUG_MCP_KEEP_SERVER_PATH` | unset | Set to `1` to keep the server virtual environment on the inherited PATH for local launches. |
 | `--host` | `127.0.0.1` | Bind address for the SSE server |
 
 ### MCP client configuration
@@ -164,7 +165,7 @@ For local launches the target Python runs the server's `debugpy` package directo
 
 Relative paths to a local interpreter or wrapper, such as `.venv/bin/python` or `./wrapper`, start at `cwd`. A bare wrapper name is looked up on the server's PATH. The wrapper resolves its own Python argument.
 
-Local launches remove directories under the server's `VIRTUAL_ENV` and `UV_PROJECT_ENVIRONMENT` from the inherited PATH before looking up Python or activating the target environment. An explicit PATH in `env` or `env_file` takes precedence. To use the server's interpreter deliberately, pass its path as `python_executable`.
+Local launches remove directories under the running server's own virtual environment from the inherited PATH before looking up Python or activating the target environment. A different project environment activated in the shell stays on PATH. An explicit PATH in `env` or `env_file` takes precedence. To use the server's interpreter deliberately, pass its path as `python_executable`.
 
 An existing `.venv` is never synced automatically. Prepare it with your normal project setup if dependencies are missing. For a fresh project, uv prepares an isolated environment from the declared dependencies. In a plain directory it provides a clean Python. Use an explicit interpreter for undeclared dependencies, a custom venv location, or offline use with a prepared environment.
 

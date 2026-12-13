@@ -268,11 +268,17 @@ def test_no_outer_venv_for_a_fresh_nested_project(project: Path) -> None:
     assert launch_environment.LaunchEnvironment(cwd=str(child)).python_argv() == ["uv", "run", "--isolated", "--", "python"]
 
 
-def test_direct_discovery_skips_the_service_venv_unless_explicit(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("activated", [True, False], ids=["activated-project", "no-activation"])
+def test_direct_discovery_skips_the_service_venv_unless_explicit(project: Path, monkeypatch: pytest.MonkeyPatch, activated: bool) -> None:
     service_bin = Path(sys.executable).parent
-    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+    if activated:
+        monkeypatch.setenv("VIRTUAL_ENV", str(project.parent.parent))
     monkeypatch.setenv("PATH", os.pathsep.join(map(str, (service_bin, project.parent))))
     assert check_environment(runner=[])["python_executable"] == str(project)
+    if os.name == "posix":
+        assert check_environment(python_executable="python")["python_executable"] == str(project)
     explicit = check_environment(runner=[], env={"PATH": str(service_bin)})["python_executable"]
     assert isinstance(explicit, str)
     assert Path(explicit).parent == service_bin
@@ -283,17 +289,29 @@ def test_local_launch_removes_only_inherited_service_paths(tmp_path: Path, monke
     other = tmp_path / "uv"
     tools = tmp_path / "service-tools" / "bin"
     path = os.pathsep.join(map(str, (service / "bin", tools, other / "bin", service / "extras")))
-    monkeypatch.setenv("VIRTUAL_ENV", str(service))
+    monkeypatch.setattr(sys, "prefix", str(service))
+    monkeypatch.setenv("VIRTUAL_ENV", str(other))
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(other))
     monkeypatch.setenv("PATH", path)
     command = [str(tools / "python")]
     for runner in (None, []):
         launch = launch_environment.LaunchEnvironment(runner=runner)
-        assert launch.prepare(command)[1]["PATH"] == str(tools)
+        assert launch.prepare(command)[1]["PATH"] == os.pathsep.join((str(tools), str(other / "bin")))
         launch.env["PATH"] = path
         assert launch.prepare(command)[1]["PATH"] == path
     wrapped = launch_environment.LaunchEnvironment(runner=[sys.executable])
     assert wrapped.prepare([sys.executable, "python"])[1]["PATH"] == path
+    monkeypatch.setenv("PY_DEBUG_MCP_KEEP_SERVER_PATH", "1")
+    assert launch_environment.LaunchEnvironment().prepare(command)[1]["PATH"] == path
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlinks")
+def test_service_venv_alias_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    alias = tmp_path / "alias"
+    alias.symlink_to(sys.prefix, target_is_directory=True)
+    monkeypatch.setenv("PATH", str(alias / "bin"))
+    with pytest.raises(RuntimeError, match="No python or python3 on PATH"):
+        check_environment(runner=[])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable names")

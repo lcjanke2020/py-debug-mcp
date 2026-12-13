@@ -47,15 +47,13 @@ def _path_python(env: dict[str, str], cwd: str | None) -> str:
 def _local_environment() -> dict[str, str]:
     """Keep subprocesses in the target from finding tools in the service venv."""
     env = dict(os.environ)
-    roots = (env.pop("VIRTUAL_ENV", None), env.pop("UV_PROJECT_ENVIRONMENT", None))
-    prefixes = {Path(os.path.abspath(root)) for root in roots if root}
-    if prefixes and "PATH" in env:
-        paths = []
-        for entry in os.get_exec_path(env):
-            directory = Path(os.path.abspath(entry))
-            if entry and not any(directory.is_relative_to(root) for root in prefixes):
-                paths.append(entry)
-        env["PATH"] = os.pathsep.join(paths)
+    # Shell activation can refer to the target. uvx may set neither variable.
+    env.pop("VIRTUAL_ENV", None)
+    env.pop("UV_PROJECT_ENVIRONMENT", None)
+    keep_path = env.pop("PY_DEBUG_MCP_KEEP_SERVER_PATH", None) == "1"
+    if not keep_path and sys.prefix != sys.base_prefix and "PATH" in env:
+        prefix = Path(sys.prefix).resolve()
+        env["PATH"] = os.pathsep.join(entry for entry in os.get_exec_path(env) if entry and not Path(entry).resolve().is_relative_to(prefix))
     return env
 
 
