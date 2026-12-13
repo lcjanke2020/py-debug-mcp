@@ -117,9 +117,9 @@ A scenario is one Python file that declares:
 
 ### Launch contract
 
-`create_session` uses `["uv", "run", "--"]` as its default runner. A fixture copied to a temporary directory has no project file, so the default would fail or start resolving an environment. Each prompt therefore states `cwd` and `runner=[]`. Launch friction in the first turn is not what these scenarios measure.
+`create_session` looks for a prepared project environment by default. In a temporary fixture directory without one, it would start an isolated uv environment. Each prompt supplies `cwd` and `runner=[]` to skip this setup.
 
-A prompt does not name an interpreter. `create_session` launches with `python` when it is given none, and the runner puts the directory of the server's own Python first on the server's `PATH`, so that `python` is an interpreter that has `debugpy`. The first version of phase 1 named the interpreter's path in the prompt. That path is inside the checkout by default, and the provider of the model reads every prompt.
+With `runner=[]`, the server searches each directory on `PATH` for `python` and then `python3`. The evaluation runner puts the directory of the server's own Python first so that fixtures use a known interpreter. The server supplies debugpy. Keeping the interpreter path out of prompts also keeps the checkout path private.
 
 `create_session` takes breakpoint lines without conditions. A scenario about a conditional breakpoint therefore has a line before the loop for the first stop.
 
