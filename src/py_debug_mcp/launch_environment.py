@@ -3,8 +3,10 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+from contextlib import suppress
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Self
@@ -49,6 +51,19 @@ def _debugpy_directory() -> str:
     raise RuntimeError(
         f"Server Python {sys.executable} is missing debugpy. Reinstall the server with 'uv tool install --reinstall py-debug-mcp' and restart it.",
     )
+
+
+def _kill_probe(process: subprocess.Popen[bytes]) -> None:
+    """Stop the runner and the interpreter it may have spawned."""
+    if os.name == "posix":
+        # The wrapper can already have exited while children still hold the pipes.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        return
+    if os.name == "nt":
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False, timeout=5)
+    process.kill()
 
 
 class LaunchEnvironment(BaseModel):
@@ -126,26 +141,30 @@ class LaunchEnvironment(BaseModel):
         python = self.python_argv()
         command, env = self.prepare([*python, "-c", _PROBE, *self.debugger_argv(), "--version"])
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 command,
                 cwd=self.cwd,
                 env=env,
-                capture_output=True,
-                timeout=timeout,
-                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=os.name == "posix",
             )
-        except subprocess.TimeoutExpired:
-            raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.") from None
         except FileNotFoundError as exc:
             raise RuntimeError(f"Cannot start {command[0]!r}. Check cwd and PATH or set python_executable.") from exc
-        output = result.stdout.decode(errors="replace").splitlines()
+        with process:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_probe(process)
+                raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.") from None
+        output = stdout.decode(errors="replace").splitlines()
         # Wrapper or import-time output is not a debugger version.
         marker = next((line for line in reversed(output) if line.startswith("PY_DEBUG_MCP_PROBE=")), None)
-        detail = self.startup_error(result.stderr.decode(errors="replace"))
+        detail = self.startup_error(stderr.decode(errors="replace"))
         if marker is None:
             raise RuntimeError(f"Could not identify Python. {detail}")
         executable, version, debugger = json.loads(marker.removeprefix("PY_DEBUG_MCP_PROBE="))
-        if result.returncode or not isinstance(debugger, str) or not debugger:
+        if process.returncode or not isinstance(debugger, str) or not debugger:
             raise RuntimeError(f"Cannot load debugpy with {executable} (Python {version}). {detail}")
         return {
             "python_executable": executable,

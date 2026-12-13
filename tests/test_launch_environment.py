@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import venv
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -168,13 +169,33 @@ def test_missing_direct_interpreter() -> None:
         check_environment(runner=[], env={"PATH": ""})
 
 
-def test_probe_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    def slow(*args, **kwargs):
-        raise subprocess.TimeoutExpired("python", 1)
-
-    monkeypatch.setattr(subprocess, "run", slow)
+@pytest.mark.parametrize("custom", [False, True], ids=["uv", "wrapper"])
+def test_probe_timeout_stops_python_child(tmp_path: Path, custom: bool) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    if not custom and not shutil.which("uv"):
+        pytest.skip("requires uv")
+    # Hold a lock while the interpreter lives. This also works when a dead
+    # child is still visible as a zombie waiting to be reaped.
+    (tmp_path / "sitecustomize.py").write_text("""\
+import fcntl, time
+with open("probe.lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    time.sleep(10)
+""")
+    env = {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", "UV_PYTHON": sys.executable}
+    runner = [sys.executable, "-S", "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"] if custom else None
     with pytest.raises(TimeoutError, match="connect_timeout"):
-        check_environment(python_executable=sys.executable, connect_timeout=1)
+        check_environment(cwd=str(tmp_path), env=env, runner=runner, python_executable=sys.executable if custom else None, connect_timeout=1)
+    with (tmp_path / "probe.lock").open() as lock:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.fail("probe child still running after timeout")
+                time.sleep(0.02)
 
 
 def test_no_outer_venv_for_a_fresh_nested_project(project: Path) -> None:
