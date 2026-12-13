@@ -43,6 +43,19 @@ def _path_python(env: dict[str, str], cwd: str | None) -> str:
     raise RuntimeError("No python or python3 on PATH. Set python_executable to the target interpreter or omit runner to use uv.")
 
 
+def _remove_service_venvs(env: dict[str, str]) -> None:
+    """Keep subprocesses in the target from finding tools in the service venv."""
+    roots = (env.pop("VIRTUAL_ENV", None), env.pop("UV_PROJECT_ENVIRONMENT", None))
+    prefixes = {Path(os.path.abspath(root)) for root in roots if root}
+    if prefixes and "PATH" in env:
+        paths = []
+        for entry in os.get_exec_path(env):
+            directory = Path(os.path.abspath(entry))
+            if entry and not any(directory.is_relative_to(root) for root in prefixes):
+                paths.append(entry)
+        env["PATH"] = os.pathsep.join(paths)
+
+
 def _debugpy_directory() -> str:
     """Python can run the debugpy package directory as a script, even in a different venv."""
     spec = find_spec("debugpy")
@@ -123,8 +136,7 @@ class LaunchEnvironment(BaseModel):
                 raise RuntimeError(f"{command[0]!r} not found on the server PATH. Check runner or specify a local python_executable.")
             command = [os.path.abspath(resolved), *command[1:]]
         if not self.runner:
-            env.pop("VIRTUAL_ENV", None)
-            env.pop("UV_PROJECT_ENVIRONMENT", None)
+            _remove_service_venvs(env)
             if not uses_uv and os.path.dirname(command[0]):
                 executable = Path(os.path.abspath(os.path.join(self.cwd or os.curdir, command[0])))
                 venv = executable.parent.parent

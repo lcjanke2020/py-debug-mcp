@@ -251,10 +251,35 @@ def test_no_outer_venv_for_a_fresh_nested_project(project: Path) -> None:
     assert launch_environment.LaunchEnvironment(cwd=str(child)).python_argv() == ["uv", "run", "--isolated", "--", "python"]
 
 
+def test_local_launch_removes_only_inherited_service_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = tmp_path / "service"
+    other = tmp_path / "uv"
+    tools = tmp_path / "service-tools" / "bin"
+    path = os.pathsep.join(map(str, (service / "bin", tools, other / "bin", service / "extras")))
+    monkeypatch.setenv("VIRTUAL_ENV", str(service))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(other))
+    monkeypatch.setenv("PATH", path)
+    command = [str(tools / "python")]
+    for runner in (None, []):
+        launch = launch_environment.LaunchEnvironment(runner=runner)
+        assert launch.prepare(command)[1]["PATH"] == str(tools)
+        launch.env["PATH"] = path
+        assert launch.prepare(command)[1]["PATH"] == path
+    wrapped = launch_environment.LaunchEnvironment(runner=[sys.executable])
+    assert wrapped.prepare([sys.executable, "python"])[1]["PATH"] == path
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable names")
-def test_venv_with_only_python3(manager: SessionManager, project: Path) -> None:
+def test_venv_with_only_python3(manager: SessionManager, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = project.parents[2]
     other = _keep_python3(project)
-    (root / "app.py").write_text("import debugpy, target_only\nassert target_only.value == 42\n")
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
+    (root / "app.py").write_text(
+        "import debugpy, shutil, sys, target_only\n"
+        "assert target_only.value == 42\n"
+        "assert shutil.which('python3') == sys.executable\n"
+        "assert shutil.which('python') is None\n",
+    )
     assert check_environment(cwd=str(root))["python_executable"] == str(other)
     _run(manager, root)
