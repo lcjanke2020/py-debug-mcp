@@ -207,9 +207,10 @@ def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
         check_environment(cwd=str(tmp_path), runner=[], env={"PATH": path})
 
 
-@pytest.mark.parametrize("custom", [False, True], ids=["uv", "wrapper"])
-def test_probe_timeout_stops_python_child(tmp_path: Path, custom: bool) -> None:
+@pytest.mark.parametrize("mode", ["uv", "wrapper", "capturing-wrapper"])
+def test_probe_timeout_stops_python_child(tmp_path: Path, mode: str) -> None:
     fcntl = pytest.importorskip("fcntl")
+    custom = mode != "uv"
     if not custom and not shutil.which("uv"):
         pytest.skip("requires uv")
     # Hold a lock while the interpreter lives. This also works when a dead
@@ -225,9 +226,12 @@ with open("probe.lock", "w") as lock:
     time.sleep(10)
 """)
     env = {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", "UV_PYTHON": sys.executable}
+    runner = None
     if custom:
         env["IGNORE_TERM"] = "1"
-    runner = [sys.executable, "-S", "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"] if custom else None
+        capture = mode == "capturing-wrapper"
+        script = f"import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], capture_output={capture}).returncode)"
+        runner = [sys.executable, "-S", "-c", script]
     with pytest.raises(TimeoutError, match="connect_timeout"):
         check_environment(cwd=str(tmp_path), env=env, runner=runner, python_executable=sys.executable if custom else None, connect_timeout=1)
     with (tmp_path / "probe.lock").open() as lock:

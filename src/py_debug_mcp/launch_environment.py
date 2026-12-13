@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from importlib.util import find_spec
 from pathlib import Path
@@ -71,14 +72,20 @@ def _debugpy_directory() -> str:
 def _stop_probe(process: subprocess.Popen[bytes]) -> None:
     """Stop the runner and the interpreter it may have spawned."""
     if os.name == "posix":
-        # Give uv time to remove its temporary environment. A child may
-        # still hold the pipes after the wrapper exits, so drain both.
+        # Give uv time to remove its temporary environment. Keep the leader
+        # unreaped so its group ID cannot be reused before the final signal.
+        # Descendants may have their own pipes, so EOF cannot prove exit.
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.communicate(timeout=1)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                        break
+                    time.sleep(0.02)
+            else:
+                time.sleep(1)
+            os.killpg(process.pid, signal.SIGKILL)
         return
     if os.name == "nt":
         with suppress(OSError, subprocess.TimeoutExpired):
