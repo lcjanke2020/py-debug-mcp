@@ -139,30 +139,38 @@ class LaunchEnvironment(BaseModel):
         except FileNotFoundError as exc:
             raise RuntimeError(f"Cannot start {command[0]!r}. Check cwd and PATH or set python_executable.") from exc
         output = result.stdout.decode(errors="replace").splitlines()
-        # A wrapper can print its own startup messages before the probe.
-        marker = next((i for i, line in enumerate(output) if line.startswith("PY_DEBUG_MCP_PROBE=")), None)
+        # Wrapper or import-time output is not a debugger version.
+        marker = next((line for line in reversed(output) if line.startswith("PY_DEBUG_MCP_PROBE=")), None)
         detail = self.startup_error(result.stderr.decode(errors="replace"))
         if marker is None:
             raise RuntimeError(f"Could not identify Python. {detail}")
-        executable, version = json.loads(output[marker].removeprefix("PY_DEBUG_MCP_PROBE="))
-        if result.returncode or len(output) <= marker + 1:
+        executable, version, debugger = json.loads(marker.removeprefix("PY_DEBUG_MCP_PROBE="))
+        if result.returncode or not isinstance(debugger, str) or not debugger:
             raise RuntimeError(f"Cannot load debugpy with {executable} (Python {version}). {detail}")
         return {
             "python_executable": executable,
             "python_version": version,
-            "debugpy_version": output[marker + 1],
+            "debugpy_version": debugger,
             "temporary": self.runner is None and len(python) > 1,
         }
 
 
 # Identify the interpreter *inside* the runner, including when debugpy fails to load.
-_PROBE = """\
-import json, runpy, sys
-print("PY_DEBUG_MCP_PROBE=" + json.dumps([sys.executable, sys.version.split()[0]]), flush=True)
+_PROBE = r"""
+import sys
+# Only -m launches search the working directory. run_path adds the package
+# directory itself, so remove the implicit -c entry before any other imports.
+if sys.argv[1] != "-m" and sys.path[:1] == [""]:
+    sys.path.pop(0)
+import json, runpy
 sys.argv = sys.argv[1:]
-if sys.argv[0] == "-m":
-    sys.argv.pop(0)
-    runpy.run_module("debugpy", run_name="__main__", alter_sys=True)
-else:
-    runpy.run_path(sys.argv[0], run_name="__main__")
+try:
+    if sys.argv[0] == "-m":
+        sys.argv.pop(0)
+        runpy.run_module("debugpy", run_name="__main__", alter_sys=True)
+    else:
+        runpy.run_path(sys.argv[0], run_name="__main__")
+finally:
+    version = getattr(sys.modules.get("debugpy"), "__version__", None)
+    print("\nPY_DEBUG_MCP_PROBE=" + json.dumps([sys.executable, sys.version.split()[0], version]), flush=True)
 """

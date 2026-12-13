@@ -127,6 +127,23 @@ def test_explicit_interpreter_without_debugpy(manager: SessionManager, tmp_path:
     _run(manager, tmp_path, python_executable=str(project))
 
 
+@pytest.mark.parametrize("module", ["json", "signal"])
+def test_local_probe_does_not_import_project_modules(tmp_path: Path, module: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    (tmp_path / f"{module}.py").write_text('open("imported", "w").close()\nprint("project output")\n')
+    checked = check_environment(cwd=str(tmp_path), python_executable=sys.executable)
+    assert not (tmp_path / "imported").exists()
+    assert checked["debugpy_version"] == debugpy.__version__
+
+
+def test_custom_probe_rejects_output_from_shadowed_debugpy(tmp_path: Path) -> None:
+    # A custom runner uses -m debugpy, which can find a project module first.
+    (tmp_path / "debugpy.py").write_text('print("project output")\n')
+    runner = [sys.executable, "-c", "import os, sys; os.execv(sys.argv[1], sys.argv[1:])"]
+    with pytest.raises(RuntimeError, match="Cannot load debugpy"):
+        check_environment(cwd=str(tmp_path), runner=runner, python_executable=sys.executable)
+
+
 def test_custom_runner_missing_debugpy_names_interpreter_and_fix(manager: SessionManager, tmp_path: Path, project: Path) -> None:
     wrapper = tmp_path / "wrapper.py"
     wrapper.write_text("import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n")
