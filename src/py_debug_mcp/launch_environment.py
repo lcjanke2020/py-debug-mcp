@@ -44,8 +44,9 @@ def _path_python(env: dict[str, str], cwd: str | None) -> str:
     raise RuntimeError("No python or python3 on PATH. Set python_executable to the target interpreter or omit runner to use uv.")
 
 
-def _remove_service_venvs(env: dict[str, str]) -> None:
+def _local_environment() -> dict[str, str]:
     """Keep subprocesses in the target from finding tools in the service venv."""
+    env = dict(os.environ)
     roots = (env.pop("VIRTUAL_ENV", None), env.pop("UV_PROJECT_ENVIRONMENT", None))
     prefixes = {Path(os.path.abspath(root)) for root in roots if root}
     if prefixes and "PATH" in env:
@@ -55,6 +56,7 @@ def _remove_service_venvs(env: dict[str, str]) -> None:
             if entry and not any(directory.is_relative_to(root) for root in prefixes):
                 paths.append(entry)
         env["PATH"] = os.pathsep.join(paths)
+    return env
 
 
 def _debugpy_directory() -> str:
@@ -122,7 +124,7 @@ class LaunchEnvironment(BaseModel):
         if self.python_executable:
             return [self.python_executable]
         if self.runner == []:
-            return [_path_python({**os.environ, **self.env}, self.cwd)]
+            return [_path_python({**_local_environment(), **self.env}, self.cwd)]
         python = _project_python(self.cwd)
         if python:
             return [python]
@@ -135,21 +137,19 @@ class LaunchEnvironment(BaseModel):
 
     def prepare(self, command: list[str]) -> tuple[list[str], dict[str, str]]:
         """Resolve the runner on the service PATH, then apply the target environment."""
-        env = dict(os.environ)
+        env = dict(os.environ) if self.runner else _local_environment()
         uses_uv = self.runner is None and self.python_executable is None and command[0] == "uv"
         if self.runner or uses_uv:
             resolved = shutil.which(command[0])
             if resolved is None:
                 raise RuntimeError(f"{command[0]!r} not found on the server PATH. Check runner or specify a local python_executable.")
             command = [os.path.abspath(resolved), *command[1:]]
-        if not self.runner:
-            _remove_service_venvs(env)
-            if not uses_uv and os.path.dirname(command[0]):
-                executable = Path(os.path.abspath(os.path.join(self.cwd or os.curdir, command[0])))
-                venv = executable.parent.parent
-                if (venv / "pyvenv.cfg").is_file():
-                    env["VIRTUAL_ENV"] = str(venv)
-                    env["PATH"] = os.pathsep.join([str(executable.parent), *filter(None, os.get_exec_path(env))])
+        elif os.path.dirname(command[0]):
+            executable = Path(os.path.abspath(os.path.join(self.cwd or os.curdir, command[0])))
+            venv = executable.parent.parent
+            if (venv / "pyvenv.cfg").is_file():
+                env["VIRTUAL_ENV"] = str(venv)
+                env["PATH"] = os.pathsep.join([str(executable.parent), *filter(None, os.get_exec_path(env))])
         return command, {**env, **self.env}
 
     def startup_error(self, stderr: str) -> str:

@@ -255,6 +255,16 @@ def test_no_outer_venv_for_a_fresh_nested_project(project: Path) -> None:
     assert launch_environment.LaunchEnvironment(cwd=str(child)).python_argv() == ["uv", "run", "--isolated", "--", "python"]
 
 
+def test_direct_discovery_skips_the_service_venv_unless_explicit(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service_bin = Path(sys.executable).parent
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (service_bin, project.parent))))
+    assert check_environment(runner=[])["python_executable"] == str(project)
+    explicit = check_environment(runner=[], env={"PATH": str(service_bin)})["python_executable"]
+    assert isinstance(explicit, str)
+    assert Path(explicit).parent == service_bin
+
+
 def test_local_launch_removes_only_inherited_service_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = tmp_path / "service"
     other = tmp_path / "uv"
