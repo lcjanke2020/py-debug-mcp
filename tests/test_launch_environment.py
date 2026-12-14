@@ -255,7 +255,7 @@ def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 @pytest.mark.parametrize("returncode", [None, 0])
 def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: pytest.MonkeyPatch, returncode: int | None) -> None:
-    process = Mock(spec=subprocess.Popen, pid=123, returncode=None, poll=Mock(return_value=None))
+    process = Mock(spec=subprocess.Popen, pid=123, returncode=None)
 
     def finish_wait(timeout: float) -> int:
         if returncode is None:
@@ -294,8 +294,9 @@ def test_exited_wrapper_with_detached_pipe_holder_preserves_timeout(tmp_path: Pa
         "from pathlib import Path\n"
         "child = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
         f"Path({str(child_pid)!r}).write_text(str(child.pid))\n"
-        "sys.exit(subprocess.run(sys.argv[1:]).returncode)\n"
     )
+    # Exit without running the probe: this tests pipe cleanup independently
+    # of debugpy startup time, including on a busy macOS CI runner.
     start = time.monotonic()
     try:
         with pytest.raises(TimeoutError, match="connect_timeout"):
