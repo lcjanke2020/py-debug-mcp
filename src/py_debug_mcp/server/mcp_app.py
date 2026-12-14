@@ -19,6 +19,7 @@ import threading
 from typing import Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
@@ -111,7 +112,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         env_file: str | None = None,
         python_executable: str | None = None,
         connect_timeout: float | None = None,
-        breakpoint_config: str | None = None,
+        # FastMCP pre-parses JSON for unions, turning the name "null" into
+        # None. Only omission supplies the empty default, which cannot be a name.
+        breakpoint_config: str = Field(default_factory=str, min_length=1),
     ) -> dict[str, Any]:
         """Create a new debug session.
 
@@ -192,7 +195,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             env_file=env_file,
             python_executable=python_executable,
             connect_timeout=connect_timeout,
-            breakpoint_config=breakpoint_config,
+            breakpoint_config=breakpoint_config or None,
         )
 
     @mcp.tool()

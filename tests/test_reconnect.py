@@ -49,6 +49,7 @@ async def test_restore_before_the_first_line_after_server_restart(tmp_path, isol
             first = (await _call(client, "create_session", **launch, breakpoint_lines=[1, 2]))["session_id"]
             assert (await _call(client, "wait_for_stopped", session_id=first, timeout=15))["data"]["line"] == 1
             await _call(client, "save_breakpoint_config", session_id=first, name="imports")
+            assert (await _call(client, "list_sessions"))["data"]["sessions"][0]["breakpoint_config"] == "imports"
             await _call(client, "remove_breakpoints", session_id=first, lines=[2])
             await _call(
                 client,
@@ -78,6 +79,7 @@ async def test_restore_before_the_first_line_after_server_restart(tmp_path, isol
             assert second != first
             data = created["data"]
             assert data["breakpoint_config"] == "imports"
+            assert (await _call(client, "list_sessions"))["data"]["sessions"][0]["breakpoint_config"] == "imports"
             assert data["breakpoints"] == {str(script): [1], str(helper): [1, 2], str(removed): [1], str(changed): [2]}
             answers = {(r["file"], r["line"]): r for r in data["results"]}
             assert answers[str(removed), 1]["verified"] is False

@@ -127,6 +127,8 @@ def test_require_explicit_project_and_selection(session: DebugSession, project: 
     manager = SessionManager()
     with pytest.raises(ValueError, match="explicit project cwd"):
         manager.create_session(script="app.py", breakpoint_lines=[], breakpoint_config="example")
+    with pytest.raises(ValueError, match=r"breakpoint_config.*blank.*omit"):
+        manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[4], breakpoint_config="")
     with pytest.raises(ValueError, match="breakpoint_lines"):
         manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[4], breakpoint_config="example")
     temporary = manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[])

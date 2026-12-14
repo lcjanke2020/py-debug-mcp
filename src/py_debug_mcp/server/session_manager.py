@@ -146,6 +146,7 @@ class DebugSession:
         self._exception_filters: list[str] | None = None
         self._selection: BreakpointConfig | None = None
         if breakpoint_config is not None:
+            _reject_blank_arguments({"breakpoint_config": breakpoint_config})
             if breakpoint_lines:
                 raise ValueError("Use breakpoint_lines=[] when restoring a breakpoint_config")
             self._selection = self._config_for_project(breakpoint_config)
