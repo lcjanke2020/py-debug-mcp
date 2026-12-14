@@ -60,6 +60,10 @@ jobs:
       - name: Test saved breakpoints on Python 3.14
         run: uv run --locked --python 3.14 pytest -v tests/test_breakpoint_store.py
 
+      - name: Test launch probes and shutdown on macOS
+        if: runner.os == 'macOS'
+        run: uv run --locked --python 3.14 pytest -v tests/test_launch_environment.py tests/test_server_shutdown.py tests/test_output_tail.py
+
   # The eval project under evals/: its type check and its tests.  They need
   # no model and no key: a scripted model drives the real server.  Ruff
   # covers evals/ in the job above.
