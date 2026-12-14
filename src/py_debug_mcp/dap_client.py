@@ -351,6 +351,10 @@ class DAPClient:
         except BlockingIOError:
             # Nothing more has arrived.
             pass
+        except OSError:
+            # A reset can follow the final output and termination in this
+            # same poll. Deliver complete messages before marking the loss.
+            closed = True
         finally:
             sock.settimeout(IO_TIMEOUT)
         while (msg := self._next_buffered_message()) is not None:

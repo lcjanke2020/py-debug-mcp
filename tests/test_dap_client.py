@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 from typing import Any, TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -543,6 +544,22 @@ class TestCurrentStop:
 
 class TestPoll:
     """`poll` makes `output` current for a caller that sends no request."""
+
+    @pytest.mark.parametrize("terminated", [False, True])
+    def test_reset_preserves_complete_frames_received_before_it(self, terminated: bool) -> None:
+        # Deterministic equivalent of a TCP reset immediately after a write.
+        data = _frame(_output_event("final log\n"))
+        if terminated:
+            data += _frame({"type": "event", "event": "terminated"})
+        sock = Mock(spec=socket.socket)
+        sock.recv.side_effect = [data, ConnectionResetError]
+        client = DAPClient()
+        client.sock = sock
+
+        client.poll()
+
+        assert client.output() == "final log\n"
+        assert client.execution_state == ("exited" if terminated else "disconnected")
 
     def test_output_that_has_arrived_is_taken_in(self, wired) -> None:
         client, peer = wired
