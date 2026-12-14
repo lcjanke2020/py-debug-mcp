@@ -196,15 +196,19 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         )
 
     @mcp.tool()
-    async def list_sessions() -> dict[str, Any]:
+    async def list_sessions(include_exited: bool = False) -> dict[str, Any]:
         """Find live programs on this server, including after reconnecting.
 
         Each entry in `data.sessions` gives the session_id, status, cwd,
         script or module, primary_file and pid (null until debugpy reports
-        it). Use get_status with the chosen session_id to inspect a stop.
-        This does not launch or resume anything.
+        it). The status values are the same as for get_status. Retry on
+        "busy". Use get_status with the chosen session_id to inspect a stop.
+
+        Pass include_exited=True to also find programs that ended before
+        you reconnected. Read their output with get_status and remove them
+        with terminate_session. Listing never launches or resumes a program.
         """
-        return await service.list_sessions(mgr)
+        return await service.list_sessions(mgr, include_exited=include_exited)
 
     @mcp.tool()
     async def get_status(session_id: str) -> dict[str, Any]:

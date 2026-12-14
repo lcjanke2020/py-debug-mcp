@@ -117,9 +117,9 @@ async def terminate_session(
     return {"ok": True}
 
 
-async def list_sessions(manager: SessionManager) -> dict[str, Any]:
-    """Find live programs on this server across client connections."""
-    sessions = await asyncio.to_thread(manager.list_sessions)
+async def list_sessions(manager: SessionManager, *, include_exited: bool = False) -> dict[str, Any]:
+    """Find sessions on this server across client connections."""
+    sessions = await asyncio.to_thread(manager.list_sessions, include_exited=include_exited)
     return {"ok": True, "data": {"sessions": sessions}}
 
 

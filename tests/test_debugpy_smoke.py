@@ -364,6 +364,19 @@ def test_a_second_wait_does_not_hide_a_collected_stop(manager, tmp_path, monkeyp
     assert not waiter.is_alive()
 
 
+def test_discover_a_program_that_exited_before_the_first_read(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("import os\nprint(os.getpid())\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[], python_executable=sys.executable)
+    assert session.proc is not None
+    assert session.proc.wait(timeout=15) == 0
+
+    [summary] = manager.list_sessions(include_exited=True)
+    assert summary["status"] == "exited"
+    assert summary["session_id"] == session.session_id
+    assert summary["pid"] == int(_status_after_exit(session)["stdout"])
+    assert manager.list_sessions() == []
+
+
 def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("x = 1\nx += 10\nprint(x)\n", encoding="utf-8")
     session = manager.create_session(

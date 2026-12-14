@@ -715,12 +715,16 @@ class DebugSession:
         finally:
             self._dap_lock.release()
 
-    def summary(self) -> dict[str, Any] | None:
-        """Identify a live program without exposing launch options or output."""
-        if self._ended or self.proc is None or self.proc.poll() is not None:
+    def summary(self, *, include_exited: bool = False) -> dict[str, Any] | None:
+        """Identify a program without exposing launch options or output."""
+        if self._ended and not include_exited:
             return None
+        # An unattended process can finish before anyone reads the DAP
+        # process event carrying its PID. Poll even for those results.
         state = self._execution_status(frames=False)["status"]
-        if state == "exited":
+        if self._ended or self.proc is None or self.proc.poll() is not None:
+            state = "exited"
+        if state == "exited" and not include_exited:
             return None
         return {
             "session_id": self.session_id,
@@ -1108,11 +1112,11 @@ class SessionManager:
         with self._lock:
             return self._sessions.get(session_id)
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self, *, include_exited: bool = False) -> list[dict[str, Any]]:
         """Snapshot the registry before polling individual programs."""
         with self._lock:
             sessions = list(self._sessions.values())
-        return [summary for session in sessions if (summary := session.summary()) is not None]
+        return [summary for session in sessions if (summary := session.summary(include_exited=include_exited)) is not None]
 
     def terminate_session(self, session_id: str) -> None:
         with self._lock:

@@ -258,6 +258,8 @@ After a client disconnect, reconnect to the same running service. Use
 `get_status` with its `session_id` before launching anything. If
 `data.status` is `"stopped"`, use the returned thread and frame IDs
 directly, even if a previous client read the stop. Retry on `"busy"`.
+To recover the ID of a program that ended while you were away, call
+`list_sessions(include_exited=True)` before checking its output.
 A service restart ends the sessions and requires a fresh launch.
 
 A normal debugging session looks like this:

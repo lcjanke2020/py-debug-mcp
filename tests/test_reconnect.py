@@ -43,6 +43,8 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
     _, port = server
     script = tmp_path / "answer.py"
     script.write_text("import os\ndef main():\n    answer = 6 * 7\n    print(answer)\nmain()\n", encoding="utf-8")
+    # In one case the launcher has a different PID from the program.
+    wrapper = [sys.executable, "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"]
     async with asyncio.timeout(60), _connect(port) as first:
         created = await _call(
             first,
@@ -50,6 +52,7 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
             cwd=str(tmp_path),
             script=script.name,
             python_executable=sys.executable,
+            runner=wrapper if collected else [],
             breakpoint_lines=[4],
             args=["private argument"],
             env={"EXAMPLE": "private value"},
@@ -99,4 +102,7 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
         assert ended["status"] == "exited"
         assert "frame_id" not in ended
         assert (await _call(second, "list_sessions"))["data"]["sessions"] == []
+        [finished] = (await _call(second, "list_sessions", include_exited=True))["data"]["sessions"]
+        assert finished == {**summary, "status": "exited"}
         await _call(second, "terminate_session", session_id=session_id)
+        assert (await _call(second, "list_sessions", include_exited=True))["data"]["sessions"] == []

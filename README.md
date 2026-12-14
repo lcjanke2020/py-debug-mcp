@@ -219,7 +219,9 @@ Use `continue_execution` with `state["thread_id"]` when ready. Discard old frame
 | `"busy"` | Retry `get_status` after the current debugger operation finishes. |
 | `"partial"` | The stopped thread resumed. Check `get_threads` for other threads. |
 | `"disconnected"` | The server lost its connection to debugpy. Use `terminate_session` to clean up the process. |
-| `"exited"` | Read the output by ID and call `terminate_session` to remove the session. Ended programs disappear from `list_sessions`. |
+| `"exited"` | Read the output by ID and call `terminate_session` to remove the session. |
+
+If the program finished while you were away, call `list_sessions(include_exited=True)` to recover its ID. By default, the list shows only live programs. Once you call `terminate_session`, the entry and its output are gone.
 
 All clients connected to the server can discover and control the same programs. Keep the endpoint private. Reconnecting never starts a second program or resumes one. Stopping the service ends its sessions. After a restart you need a new launch.
 

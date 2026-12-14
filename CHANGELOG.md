@@ -8,7 +8,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ### Recovering a live session
 
-- **Additive.** `list_sessions` returns live session IDs, target paths, module names, process IDs and execution states on this server.
+- **Additive.** `list_sessions` returns live session IDs, target paths, module names, process IDs and execution states on this server. Pass `include_exited=True` to include ended sessions until you remove them with `terminate_session`.
 - **Additive.** `get_status` now includes `data.status` and, while stopped, the reason, thread, location and frame IDs. A client can read the current pause before or after `wait_for_stopped` reports it. The wait tool still reports each stop only once.
 
 ### Launching Python
