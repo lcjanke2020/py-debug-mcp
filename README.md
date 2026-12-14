@@ -95,6 +95,8 @@ You should stop before `print` and see `42`. This works in a uv project or a pla
 
 `check_environment` is optional. It runs the selected Python and debugger with the same launch options as `create_session`, including any custom runner. It can download Python or build dependencies. It reports `python_executable`, `python_version`, `debugpy_version` and `temporary` in `data`. When `temporary` is true, repeat the same options for the launch. The reported interpreter path expires with the check.
 
+On POSIX, a timeout or shutdown gives the check's process group up to one second to exit after SIGTERM. If a child ignores SIGTERM and the group has to be killed, uv can leave a temporary environment in its cache.
+
 ### Agent Skill, persistent services, and troubleshooting
 
 The repository has an [Agent Skill](https://agentskills.io/) in [`skills/py-debug-mcp/`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/SKILL.md). It gives an agent the operational knowledge that the MCP tool schemas do not carry:
