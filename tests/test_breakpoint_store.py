@@ -1,5 +1,6 @@
 """Exercise the real store with a debugger that records the order of requests."""
 
+import ctypes
 import json
 import os
 import sqlite3
@@ -304,15 +305,32 @@ def test_old_device_and_inode_pair_requires_confirmation(session, project, tmp_p
     assert breakpoint_store.BreakpointConfig(str(project), "example").inspect()["confirmation_required"]
 
 
-def test_creation_time_distinguishes_reused_file_id(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(sys, "platform", "darwin")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux file handles")
+@pytest.mark.parametrize("fallback", [0, -1])
+def test_linux_directory_identity_without_handle_fid(tmp_path, monkeypatch, fallback) -> None:
+    identify = MagicMock(side_effect=[-1, fallback])
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: SimpleNamespace(name_to_handle_at=identify))
+    monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_fsid=123))
+    result = project_identity.directory_id(tmp_path)
+    # Both attempts follow symlinks. The second omits AT_HANDLE_FID.
+    assert [request.args[-1] for request in identify.call_args_list] == [0x600, 0x400]
+    assert (result.persistent is not None) == (fallback == 0)
+
+
+@pytest.mark.parametrize(
+    ("platform", "field", "first", "second"),
+    [("darwin", "st_birthtime", 100.25, 100.5), ("win32", "st_birthtime_ns", 100000000001, 100000000002)],
+)
+def test_creation_time_distinguishes_reused_file_id(tmp_path, monkeypatch, platform, field, first, second) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
 
     def identity(birth):
-        info = SimpleNamespace(st_ino=123, st_dev=42, st_birthtime_ns=birth)
+        info = SimpleNamespace(st_ino=123, st_dev=42, **{field: birth})
         with patch.object(os, "stat", return_value=info):
             return project_identity.directory_id(tmp_path).persistent
 
-    assert identity(100) != identity(101)
+    assert identity(first) is not None
+    assert identity(first) != identity(second)
     assert identity(None) is None
 
 

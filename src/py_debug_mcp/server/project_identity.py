@@ -8,7 +8,8 @@ from typing import NamedTuple
 
 
 class DirectoryIdentity(NamedTuple):
-    # Device numbers can change on remount. Only compare them within a run.
+    # Compare st_dev directly only within a run. A filesystem ID may
+    # itself change on remount, in which case restore needs confirmation.
     device: int
     inode: int
     persistent: str | None
@@ -26,26 +27,33 @@ def _linux_identity(path: str | os.PathLike[str]) -> str | None:
         filesystem = os.statvfs(path).f_fsid
     except AttributeError, OSError:
         return None
-    # AT_HANDLE_FID asks only for identity. Follow a symlinked cwd, just
-    # like stat(). Older kernels and some mounts cannot supply a handle.
-    at_fdcwd, at_handle_fid, at_symlink_follow = -100, 0x200, 0x400
-    handle = _FileHandle()
-    handle.size = len(handle.data)
-    mount_id = ctypes.c_int()
-    result = identify(at_fdcwd, os.fsencode(path), ctypes.byref(handle), ctypes.byref(mount_id), at_handle_fid | at_symlink_follow)
-    if result != 0 or not handle.size or not filesystem:
+    if not filesystem:
         return None
-    # Neither a raw handle nor the transient mount ID belongs in the store.
-    return sha256(f"{filesystem}:{handle.kind}:".encode() + bytes(handle.data[: handle.size])).hexdigest()
+    # Follow a symlinked cwd just like stat(). Try the identity-only
+    # request first, then the original API on kernels without AT_HANDLE_FID.
+    at_fdcwd, at_handle_fid, at_symlink_follow = -100, 0x200, 0x400
+    mount_id = ctypes.c_int()
+    for flags in (at_handle_fid | at_symlink_follow, at_symlink_follow):
+        handle = _FileHandle()
+        handle.size = len(handle.data)
+        if identify(at_fdcwd, os.fsencode(path), ctypes.byref(handle), ctypes.byref(mount_id), flags) == 0 and handle.size:
+            # Neither a raw handle nor the transient mount ID belongs in the store.
+            return sha256(f"{filesystem}:{handle.kind}:".encode() + bytes(handle.data[: handle.size])).hexdigest()
+    return None
 
 
 def _persistent_id(path: str | os.PathLike[str], info: os.stat_result) -> str | None:
     if sys.platform == "linux":
         return _linux_identity(path)
-    # macOS and Windows expose creation time. st_ctime on Unix can
-    # change every time a file is added or removed.
-    birth = getattr(info, "st_birthtime_ns", None)
-    return f"birth:{info.st_ino}:{birth}" if birth and info.st_ino else None
+    if not info.st_ino:
+        return None
+    # Windows supplies integer nanoseconds. On macOS retain the fractional
+    # seconds and include the file generation when the filesystem provides it.
+    birth_ns = getattr(info, "st_birthtime_ns", None)
+    if birth_ns:
+        return f"birth:{info.st_ino}:{birth_ns}"
+    birth = getattr(info, "st_birthtime", None)
+    return f"birth-seconds:{info.st_ino}:{birth}:{getattr(info, 'st_gen', 0)}" if birth else None
 
 
 def directory_id(path: str | os.PathLike[str]) -> DirectoryIdentity:

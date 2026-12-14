@@ -260,7 +260,7 @@ delete_breakpoint_config(cwd=project, name="hello")
 
 #### Confirm a restore after a directory change
 
-If you replace the project directory or the filesystem cannot identify it reliably, the server stops before launching Python. Inspect the saved requests without running them.
+If you replace the project directory or the server cannot identify it reliably, the server stops before launching Python. Some filesystems report a different ID after a remount, which also requires confirmation. Inspect the saved requests without running them.
 
 ```python
 saved = get_breakpoint_config(cwd=project, name="hello")["data"]
