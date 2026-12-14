@@ -75,7 +75,7 @@ EOF
 
 > **Recommended for most users.** This unit file runs the `py-debug-mcp`
 > binary installed by `uv tool install`. `PATH` is set so that debug
-> sessions using the default `["uv", "run", "--"]` runner work from any
+> sessions that need `uv run --isolated` can start from any
 > working directory. Point `create_session` at any Python project by
 > providing `cwd` and, if needed, `runner` / `python_executable`.
 >
@@ -249,7 +249,7 @@ old server and picked up stale tool schemas.
 | Service not starting after reboot | Lingering is not enabled. Run `sudo loginctl enable-linger $USER` (see [step 1](#1-enable-lingering)) |
 | `Failed to connect to bus` over SSH | `XDG_RUNTIME_DIR` is not set. Run `export XDG_RUNTIME_DIR=/run/user/$(id -u)` before using `systemctl --user` |
 | Signal `TERM` or exit code 143 after stop | Normal: the stop signal ended the process |
-| `No module named debugpy` during `create_session` | The debuggee interpreter selected by `runner` / `python_executable` cannot import `debugpy`. Install `debugpy` in the target venv/project, or pass `runner=[]` with a `python_executable` that already has it |
+| `No module named debugpy` during `create_session` | Call `check_environment` with the same options. Omit the custom runner to use the server's debugpy or install debugpy in the wrapper's Python environment |
 | Permission denied on unit file | Ensure the file is owned by your user: `chown $(whoami) ~/.config/systemd/user/py-debug-mcp.service` |
 
 For general `py-debug-mcp` troubleshooting (not systemd-specific), see

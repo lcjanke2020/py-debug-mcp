@@ -78,12 +78,13 @@ def is_for_the_runner_only(name: str) -> bool:
 def server_environment(python: str, marker: str) -> dict[str, str]:
     """Return the environment for the server: no credentials, no Python settings of the shell, the marker, and its own Python first on the path.
 
-    `create_session` launches a program with `python` when it is given no
-    interpreter.  With the server's own Python first on the path, that is
-    the interpreter that has debugpy, and no prompt has to name its path.
+    Scenarios use runner=[] and need the dependencies installed alongside
+    the chosen server Python. Keep its directory first without putting the
+    checkout path in the prompt.
     """
     environment = {name: value for name, value in os.environ.items() if not is_credential(name) and not is_for_the_runner_only(name)}
     environment[MARKER_VARIABLE] = marker
+    environment["PY_DEBUG_MCP_KEEP_SERVER_PATH"] = "1"
     # An interpreter that is given without a directory is on the path
     # already.  An empty entry would stand for the working directory.
     directory = os.path.dirname(python)

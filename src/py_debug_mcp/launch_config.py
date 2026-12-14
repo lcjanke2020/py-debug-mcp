@@ -7,28 +7,15 @@ the command-building logic here has no pytest-specific coupling.
 
 The `(test_file, pytest_args)` shorthand is supported via the
 `LaunchConfig.for_pytest()` factory, which produces a config that yields
-a standard `python -m debugpy ... -m pytest` argv.
+a `-m pytest` target.
 """
 
 import os
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
-
-def _default_runner() -> list[str]:
-    """Default subprocess runner.
-
-    The trailing ``"--"`` is `uv`'s "end of `uv` options" separator; it
-    is part of the *runner* contract (not part of the python invocation)
-    so that callers using a different runner (e.g. a wrapper script)
-    don't get a stray ``--`` injected into their command line.
-
-    To bypass uv entirely, pass ``runner=[]`` (and optionally point
-    *python_executable* at the interpreter you want — e.g.
-    ``"/path/to/.venv/bin/python"`` or ``"python3.12"``).
-    """
-    return ["uv", "run", "--"]
+from py_debug_mcp.launch_environment import LaunchEnvironment
 
 
 def _resolve_path(path: str, *, anchor: str) -> str:
@@ -60,7 +47,7 @@ def resolve_launch_path(path: str, cwd: str | None) -> str:
     return _resolve_path(path, anchor=anchor)
 
 
-class LaunchConfig(BaseModel):
+class LaunchConfig(LaunchEnvironment):
     """Describes how to launch a Python program under debugpy.
 
     Exactly one of *module* or *script* must be set.
@@ -72,49 +59,22 @@ class LaunchConfig(BaseModel):
     provided explicitly (since `python -m foo` may have no obvious
     primary source file).
 
-    *runner* is the prefix command used to wrap the python invocation
-    (default: ``["uv", "run", "--"]``).  Pass ``runner=[]`` to skip the
-    prefix entirely and invoke *python_executable* directly.
-
-    *python_executable* is the interpreter token used to invoke debugpy
-    (default: ``"python"`` — looked up on PATH inside the runner's
-    environment).  Set this to a venv-anchored path (e.g.
-    ``"/path/to/.venv/bin/python"``) or a versioned name (e.g.
-    ``"python3.12"``) when bypassing uv.
-
-    The full argv is built by `build_argv(dap_host, dap_port)`:
-
-    - module mode::
-
-        [*runner, python_executable, "-m", "debugpy", "--listen",
-         host:port, "--wait-for-client", "--configure-subProcess", "False",
-         "-m", module, *args]
-
-    - script mode::
-
-        [*runner, python_executable, "-m", "debugpy", "--listen",
-         host:port, "--wait-for-client", "--configure-subProcess", "False",
-         script, *args]
+    The inherited launch environment chooses the interpreter and debugger.
+    A custom runner supplies its own options, including any separator.
 
     Note: in module mode the primary file is **not** auto-appended to
     *args* — callers append it themselves where the runner expects it.
     The `for_pytest()` factory does this for the pytest shorthand.
     """
 
-    model_config = ConfigDict(extra="forbid")
-
     module: str | None = None
     script: str | None = None
     primary_file: str | None = None
     args: list[str] = Field(default_factory=list)
-    cwd: str | None = None
-    runner: list[str] = Field(default_factory=_default_runner)
-    env: dict[str, str] = Field(default_factory=dict)
-    python_executable: str = "python"
 
     @model_validator(mode="after")
     def _normalize_and_validate(self) -> Self:
-        # Compare against None, as `build_target_argv` does, so that a
+        # Compare against None, as `build_argv` does, so that a
         # blank string counts as a selector here too and is rejected below
         # instead of being launched as `-m ""`.
         if self.module is not None and self.script is not None:
@@ -125,7 +85,7 @@ class LaunchConfig(BaseModel):
             raise ValueError(
                 "LaunchConfig: exactly one of `module` or `script` must be set, neither was provided",
             )
-        for name in ("module", "script", "primary_file", "python_executable", "cwd"):
+        for name in ("module", "script", "primary_file"):
             _reject_blank("LaunchConfig", name, getattr(self, name))
         # Resolve the launch-anchored base directory.  When the caller
         # specifies *cwd*, relative *script* and *primary_file* paths
@@ -171,32 +131,23 @@ class LaunchConfig(BaseModel):
             primary_file=primary_file,
             args=merged_args,
             cwd=cwd,
-            runner=list(runner) if runner is not None else _default_runner(),
+            runner=runner,
             env=dict(env) if env is not None else {},
-            python_executable=python_executable if python_executable is not None else "python",
+            python_executable=python_executable,
         )
 
     def build_argv(self, *, dap_host: str, dap_port: int) -> list[str]:
-        """Construct the full subprocess argv (runner + python + debugpy + target)."""
-        return [*self.runner, *self.build_target_argv(dap_host=dap_host, dap_port=dap_port)]
+        """Construct the full command for a debug session."""
+        return [*self.python_argv(), *self._debugger_args(dap_host=dap_host, dap_port=dap_port)]
 
     def build_target_argv(self, *, dap_host: str, dap_port: int) -> list[str]:
-        """Construct the post-runner argv (``python -m debugpy ... target``).
+        """Return only the Python invocation, without the runner and its options."""
+        return [self.python_argv()[-1], *self._debugger_args(dap_host=dap_host, dap_port=dap_port)]
 
-        Returned separately from `build_argv()` so the caller can resolve
-        the runner binary to an absolute path independently and then
-        prepend it.
-
-        Note: this method does **not** include any runner-end separator
-        (e.g. uv's ``--``).  Such separators belong in `runner` itself
-        (the default `runner` is ``["uv", "run", "--"]`` for that
-        reason); callers using a different runner won't get a stray
-        ``--`` injected into their command.
-        """
-        prefix: list[str] = [
-            self.python_executable,
-            "-m",
-            "debugpy",
+    def _debugger_args(self, *, dap_host: str, dap_port: int) -> list[str]:
+        """Options and target to pass to either debugpy entry point."""
+        prefix = [
+            *self.debugger_argv(),
             "--listen",
             f"{dap_host}:{dap_port}",
             "--wait-for-client",

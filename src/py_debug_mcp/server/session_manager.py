@@ -8,7 +8,6 @@ and handles dynamic port allocation so multiple sessions can coexist.
 
 import logging
 import os
-import shutil
 import socket
 import subprocess
 import threading
@@ -20,7 +19,9 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
+from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
+from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 
 
 if TYPE_CHECKING:
@@ -58,73 +59,12 @@ NOT_PAUSED = (
     "It is running or has ended: call wait_for_stopped to find out, or pause to interrupt a running thread."
 )
 
-# How much of each debuggee output stream a session keeps for status and
-# error reports.
-OUTPUT_TAIL_BYTES = 64 * 1024
-
 
 def _find_free_port() -> int:
     """Ask the OS for a free TCP port on localhost."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-class OutputTail:
-    """Thread-safe buffer that keeps only the most recent bytes of a stream.
-
-    A debuggee can run for a long time and print without limit, while
-    status and error reports only show the end of its output.
-    """
-
-    def __init__(self, max_bytes: int = OUTPUT_TAIL_BYTES) -> None:
-        self._max_bytes = max_bytes
-        self._data = bytearray()
-        self._lock = threading.Lock()
-
-    def append(self, chunk: bytes) -> None:
-        """Add *chunk*, discarding the oldest bytes beyond the limit."""
-        with self._lock:
-            self._data += chunk
-            excess = len(self._data) - self._max_bytes
-            if excess > 0:
-                del self._data[:excess]
-
-    def text(self) -> str:
-        """Return the retained output decoded as UTF-8; undecodable bytes are replaced."""
-        with self._lock:
-            data = bytes(self._data)
-        return data.decode("utf-8", errors="replace")
-
-
-def _start_pipe_drain(pipe: Any) -> OutputTail:
-    """Drain a subprocess pipe in a background thread to prevent buffer deadlock.
-
-    On macOS the OS pipe buffer is typically 64 KB.  When the child process
-    writes more than that without a reader, it blocks on the write and can
-    no longer service DAP requests, which deadlocks the debug session.
-    Continuously reading keeps the pipe empty; only the tail of what was
-    read is retained.
-    """
-    buffer = OutputTail()
-
-    def _drain() -> None:
-        try:
-            while True:
-                # read1() returns as soon as any data is available.  read()
-                # would wait for a full 4096 bytes or end-of-file, and
-                # end-of-file does not come when the debuggee exits: the
-                # debugpy adapter process it started still holds the pipe
-                # open, so a short final output would never be delivered.
-                chunk = pipe.read1(4096)
-                if not chunk:
-                    break
-                buffer.append(chunk)
-        except (ValueError, OSError) as e:
-            logger.debug("Pipe drain ended: %s", e)
-
-    threading.Thread(target=_drain, daemon=True).start()
-    return buffer
 
 
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
@@ -245,41 +185,13 @@ class DebugSession:
 
     def _launch(self) -> None:
         """Launch the program under debugpy, waiting for DAP client connection."""
-        # Resolve the runner's first executable (e.g. "uv") on PATH so
-        # subprocess.Popen gets an absolute path and clear errors when
-        # the binary is missing.  Subsequent runner args (e.g. "run") are
-        # passed through unchanged.  An empty runner is legal and means
-        # "no prefix" — the python_executable is invoked directly.
-        if self._config.runner:
-            runner_head = self._config.runner[0]
-            resolved = shutil.which(runner_head) if not os.path.isabs(runner_head) else runner_head
-            if resolved is None:
-                raise RuntimeError(f"{runner_head!r} not found on PATH")
-            resolved_runner = [resolved, *self._config.runner[1:]]
-        else:
-            resolved_runner = []
-
         self._dap_port = _find_free_port()
-        launch_command = [
-            *resolved_runner,
-            *self._config.build_target_argv(dap_host="127.0.0.1", dap_port=self._dap_port),
-        ]
-
-        popen_env: dict[str, str] | None = None
-        if self._config.env:
-            popen_env = {**os.environ, **self._config.env}
-
-        self.proc = subprocess.Popen(
-            launch_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=self._config.cwd,
-            env=popen_env,
-        )
+        command = self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port)
+        self.proc = self._config.start(command)
         if self.proc.stdout:
-            self.stdout_buf = _start_pipe_drain(self.proc.stdout)
+            self.stdout_buf = start_pipe_drain(self.proc.stdout)
         if self.proc.stderr:
-            self.stderr_buf = _start_pipe_drain(self.proc.stderr)
+            self.stderr_buf = start_pipe_drain(self.proc.stderr)
 
     def _connect_dap(self) -> None:
         """Connect to debugpy, retrying until it listens or the connect timeout passes."""
@@ -289,9 +201,17 @@ class DebugSession:
         deadline = time.monotonic() + self._connect_timeout
         while True:
             if self.proc and self.proc.poll() is not None:
-                stderr = self.stderr_buf.text()
+                # A fast import failure can exit before the drain thread runs.
+                # A grandchild can hold the pipe open, so bound the wait.
+                if self.proc.stderr:
+                    self.stderr_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
+                diagnostics = self.stderr_buf.text().strip()
+                if not diagnostics and self.proc.stdout:
+                    self.stdout_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
+                    diagnostics = self.stdout_buf.text().strip()
+                detail = self._config.startup_error(diagnostics)
                 raise RuntimeError(
-                    f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{stderr[-2000:]}",
+                    f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{detail}",
                 )
             try:
                 self.dap.connect()
@@ -819,7 +739,31 @@ def _resolve_env(env: dict[str, str] | None, env_file: str | None, cwd: str | No
     return merged
 
 
-def _reject_blank_arguments(arguments: dict[str, str | None]) -> None:
+def check_environment(
+    *,
+    cwd: str | None = None,
+    runner: list[str] | None = None,
+    python_executable: str | None = None,
+    env: dict[str, str] | None = None,
+    env_file: str | None = None,
+    connect_timeout: float | None = None,
+    cancel: threading.Event | None = None,
+) -> dict[str, str | bool]:
+    """Use the same working directory, overrides and timeout as a launch."""
+    timeout = DEFAULT_CONNECT_TIMEOUT if connect_timeout is None else connect_timeout
+    if timeout <= 0:
+        raise ValueError("check_environment: `connect_timeout` must be greater than 0")
+    _reject_blank_arguments({"cwd": cwd, "python_executable": python_executable, "env_file": env_file}, tool="check_environment")
+    launch = LaunchEnvironment(
+        cwd=cwd,
+        runner=runner,
+        python_executable=python_executable,
+        env=_resolve_env(env, env_file, cwd) or {},
+    )
+    return launch.check(timeout, cancel)
+
+
+def _reject_blank_arguments(arguments: dict[str, str | None], *, tool: str = "create_session") -> None:
     """Raise for the first argument that was given but is empty or only whitespace.
 
     A client that fills an optional parameter with ``""`` means "not
@@ -829,7 +773,7 @@ def _reject_blank_arguments(arguments: dict[str, str | None]) -> None:
     """
     for name, value in arguments.items():
         if value is not None and not value.strip():
-            raise ValueError(f"create_session: `{name}` must not be empty or blank; omit it instead")
+            raise ValueError(f"{tool}: `{name}` must not be empty or blank; omit it instead")
 
 
 def resolve_launch_config(
@@ -969,14 +913,31 @@ class SessionManager:
     def __init__(self) -> None:
         self._sessions: dict[str, DebugSession] = {}
         self._lock = threading.Lock()
-        # Sessions that are being created or terminated by another thread.
+        # Environment checks and sessions being created or terminated.
         # Their program may be running, but they are not in `_sessions`:
         # a new session is registered only when its constructor returns,
         # and `terminate_session` removes a session before it ends it.
         self._in_flight = 0
         self._none_in_flight = threading.Condition(self._lock)
-        # Set when `terminate_all` begins.  No session is created after that.
         self._shutting_down = False
+        self._probes: set[threading.Event] = set()
+
+    def _begin(self, tool: str, probe: threading.Event | None = None) -> None:
+        with self._lock:
+            if self._shutting_down:
+                raise RuntimeError(f"{tool}: the server is shutting down")
+            if probe is not None:
+                self._probes.add(probe)
+            self._in_flight += 1
+
+    def check_environment(self, *, cancel: threading.Event | None = None, **options: Any) -> dict[str, str | bool]:
+        """Register the worker before launch so shutdown can stop it at any stage."""
+        cancel = cancel or threading.Event()
+        self._begin("check_environment", cancel)
+        try:
+            return check_environment(cancel=cancel, **options)
+        finally:
+            self._done(cancel)
 
     def create_session(
         self,
@@ -1041,11 +1002,7 @@ class SessionManager:
         if breakpoint_lines is None:
             raise ValueError("create_session: `breakpoint_lines` is required")
 
-        with self._lock:
-            if self._shutting_down:
-                msg = "create_session: the server is shutting down"
-                raise RuntimeError(msg)
-            self._in_flight += 1
+        self._begin("create_session")
         try:
             return self._launch_and_register(
                 breakpoint_lines,
@@ -1088,9 +1045,11 @@ class SessionManager:
         )
         return session
 
-    def _done(self) -> None:
-        """Record that a creation or termination in flight has finished."""
+    def _done(self, probe: threading.Event | None = None) -> None:
+        """Record that an environment check, creation or termination has finished."""
         with self._none_in_flight:
+            if probe is not None:
+                self._probes.discard(probe)
             self._in_flight -= 1
             self._none_in_flight.notify_all()
 
@@ -1113,7 +1072,8 @@ class SessionManager:
     def terminate_all(self) -> None:
         """Terminate all active sessions (used on server shutdown).
 
-        No session is created after this call has begun.
+        Refuse new launches and checks, and ask probe workers to stop their
+        process groups before the server exits.
 
         A session that another thread is still creating has launched its
         program but is not registered yet, and a session that another
@@ -1126,15 +1086,17 @@ class SessionManager:
         """
         with self._none_in_flight:
             self._shutting_down = True
+            for probe in self._probes:
+                probe.set()
             if self._sessions or self._in_flight:
                 logger.info(
-                    "Shutting down: %d open session(s), %d being created or terminated",
+                    "Shutting down: %d open session(s), %d launch, termination or check operation(s) in progress",
                     len(self._sessions),
                     self._in_flight,
                 )
             if not self._none_in_flight.wait_for(lambda: self._in_flight == 0, timeout=SHUTDOWN_WAIT):
                 logger.warning(
-                    "%d session(s) still being created or terminated after %.0f seconds; their programs may be left running",
+                    "%d operation(s) still in progress after %.0f seconds; their programs may be left running",
                     self._in_flight,
                     SHUTDOWN_WAIT,
                 )

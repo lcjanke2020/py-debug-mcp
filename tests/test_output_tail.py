@@ -3,7 +3,7 @@
 import os
 import time
 
-from py_debug_mcp.server.session_manager import _start_pipe_drain, OUTPUT_TAIL_BYTES, OutputTail
+from py_debug_mcp.process_output import start_pipe_drain, OUTPUT_TAIL_BYTES, OutputTail
 
 
 def _text_within(tail: OutputTail, expected: str, timeout: float = 5.0) -> str:
@@ -22,14 +22,14 @@ class TestPipeDrain:
         """
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
-            tail = _start_pipe_drain(reader)
+            tail = start_pipe_drain(reader)
             writer.write(b"total=120\n")
             assert _text_within(tail, "total=120\n") == "total=120\n"
 
     def test_drain_stops_at_end_of_file(self) -> None:
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb") as reader:
-            tail = _start_pipe_drain(reader)
+            tail = start_pipe_drain(reader)
             with os.fdopen(write_fd, "wb", buffering=0) as writer:
                 writer.write(b"first ")
                 writer.write(b"second")

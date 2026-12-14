@@ -26,9 +26,8 @@ inspection.
 > **Install note:** Prefer `uv tool install py-debug-mcp` for normal use.
 > A local repository checkout is only needed for running the checked-in
 > demos or developing `py-debug-mcp` from source. For arbitrary Python
-> targets, pass an explicit `cwd` and choose a `runner` /
-> `python_executable` combination whose environment can import `debugpy`
-> (see [Launch Modes](#launch-modes)).
+> targets, pass an explicit `cwd`. Call `check_environment` to verify the
+> interpreter and debugger (see [Launch Modes](#launch-modes)).
 
 Use this skill for the parts of `py-debug-mcp` that are **not** obvious
 from raw MCP tool schemas:
@@ -42,7 +41,7 @@ from raw MCP tool schemas:
 
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
-> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (27 registered
+> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (28 registered
 > tools). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
@@ -74,10 +73,8 @@ Use this skill when you need to:
 uv tool install py-debug-mcp
 ```
 
-> **Important:** Installing via `uv tool install` installs the server
-> command, not your debug target's dependencies. Point `create_session`
-> at your target project with `cwd` and ensure the selected target
-> interpreter can import `debugpy`.
+> The server supplies debugpy for local launches. Set `cwd` to the target
+> directory. The target needs its own dependencies, including pytest for tests.
 
 ### 2. Start the MCP server
 
@@ -146,7 +143,7 @@ flowchart LR
     Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
 ```
 
-- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 27 debugging tools.
+- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 28 debugging tools.
 - **SessionManager** (`py_debug_mcp.server.session_manager`) owns active debug sessions and their subprocesses.
 - **DebugSession** wraps a single `debugpy` subprocess plus its DAP TCP connection.
 - **Service layer** (`py_debug_mcp.server.service`) bridges MCP tool calls to the session manager.
@@ -219,21 +216,20 @@ Three launch modes are supported:
 Common optional launch fields:
 
 - `cwd`: working directory for the debuggee (defaults to the MCP server's cwd). Relative `script`, `primary_file`, `test_file`, and `env_file` paths, as well as relative `file` paths passed later to `add_breakpoints`, `remove_breakpoints`, and `goto_targets`, resolve against `cwd`.
-- `runner`: argv prefix wrapping the Python invocation. Defaults to `["uv", "run", "--"]`. To bypass `uv` entirely, pass `runner=[]` and set `python_executable` to the interpreter you want. When using a non-`uv` wrapper runner, omit `--`; `py-debug-mcp` does not inject one.
-- `python_executable`: interpreter token used after `runner` and before `-m debugpy` (default `"python"`). With `runner=[]`, use an explicit venv path or versioned executable such as `"/path/to/.venv/bin/python"` or `"python3.14"`.
+- Omit `runner` and `python_executable` to use the existing project `.venv` as installed or let `uv run --isolated` prepare a temporary environment.
+- `python_executable`: choose an interpreter directly, e.g. `"/path/to/.venv/bin/python"`. With a nonempty runner, this is the Python command inside the wrapper.
+- `runner=[]`: bypass uv. Without an explicit interpreter, search each PATH directory for `python` then `python3`. A nonempty runner includes its own options and separators.
 - `args`: extra arguments appended after the target (preferred over `pytest_args` when using `module="pytest"`).
 - `env`: extra environment variables for the subprocess (merged on top of the server's environment).
 - `env_file`: path to a dotenv-format (`KEY=VALUE` per line) file whose entries are loaded into the subprocess environment. **Precedence:** the file is loaded first, then `env=` overrides matching keys so callers can layer per-call overrides on top of a shared base. A missing path raises `FileNotFoundError`; blank entries (`KEY=` or bare `KEY`) are skipped so they do not shadow inherited variables with empty strings. Prefer `env_file` over `env=` for secret-bearing values so secrets do not land in MCP tool-call logs.
 - `connect_timeout`: seconds to wait for `debugpy` to start listening (default `30`). Raise this when a runner needs time before Python starts (for example, a first `uv run` building a virtualenv).
 - `pytest_args`: deprecated pytest-mode shorthand (e.g. `["-s", "--headed"]`); prefer `module="pytest"` with `args=`.
 
-> **`debugpy` requirement:** `py-debug-mcp` launches the debuggee as
-> `<runner...> <python_executable> -m debugpy --listen ... <target>`.
-> The interpreter selected by `runner` / `python_executable` must be able
-> to import `debugpy`. If the target environment does not include
-> `debugpy`, install it there (for example
-> `uv pip install --python /path/to/.venv/bin/python debugpy` or
-> `pip install debugpy`).
+> Use `check_environment` with the same environment options to see which
+> Python and debugpy will run. It runs the wrapper and may build dependencies.
+> If `data.temporary` is true, the reported Python path expires after the check.
+> Only a nonempty custom runner uses `-m debugpy` and requires debugpy in
+> the target environment.
 
 Validation and scoping rules worth knowing:
 
@@ -372,5 +368,5 @@ for detailed troubleshooting including:
 Use these sources, in this order:
 
 1. **Live MCP tool docs** in the agent runtime: best source for exact parameters and return shapes.
-2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 27 registered tools and their docstrings.
+2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 28 registered tools and their docstrings.
 3. **`CHANGELOG.md`**: breaking and additive changes to tool behavior.

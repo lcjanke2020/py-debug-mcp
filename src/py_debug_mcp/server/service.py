@@ -10,8 +10,8 @@ to a threadpool via ``asyncio.to_thread()``.
 
 import asyncio
 import logging
+import threading
 from typing import Any, TYPE_CHECKING
-
 
 if TYPE_CHECKING:
     from py_debug_mcp.server.session_manager import DebugSession, SessionManager
@@ -38,6 +38,18 @@ def _require_session(manager: SessionManager, session_id: str) -> DebugSession:
 async def health_check() -> dict[str, Any]:
     """Return server health status."""
     return {"ok": True, "status": "running"}
+
+
+async def check_environment(manager: SessionManager, **options: Any) -> dict[str, Any]:
+    """Report the chosen Python and debugger without opening a session."""
+    # Cancelling an asyncio task does not stop its thread. On Ctrl+C the
+    # event loop waits for that thread before the atexit handler can run.
+    cancel = threading.Event()
+    try:
+        data = await asyncio.to_thread(manager.check_environment, cancel=cancel, **options)
+    finally:
+        cancel.set()
+    return {"ok": True, "data": data}
 
 
 async def create_session(

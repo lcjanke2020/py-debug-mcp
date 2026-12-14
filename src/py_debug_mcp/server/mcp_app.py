@@ -69,6 +69,32 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         return await service.health_check()
 
     @mcp.tool()
+    async def check_environment(
+        cwd: str | None = None,
+        runner: list[str] | None = None,
+        python_executable: str | None = None,
+        env: dict[str, str] | None = None,
+        env_file: str | None = None,
+        connect_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Check Python and debugpy using the same options as create_session.
+
+        Runs the interpreter and any wrapper, and may build project dependencies.
+        No target program or debug session is started. Returns python_executable,
+        python_version, debugpy_version and temporary. A temporary interpreter
+        path belongs only to this check. Omit it when creating the session.
+        """
+        return await service.check_environment(
+            mgr,
+            cwd=cwd,
+            runner=runner,
+            python_executable=python_executable,
+            env=env,
+            env_file=env_file,
+            connect_timeout=connect_timeout,
+        )
+
+    @mcp.tool()
     async def create_session(
         breakpoint_lines: list[int],
         test_file: str | None = None,
@@ -111,14 +137,14 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             `script`, `primary_file`, `test_file` and `env_file` paths,
             and relative `file` paths given to the breakpoint tools
             later, are taken from it.
-          - `runner`: command prefix (default `["uv", "run", "--"]`).
-            Pass `runner=[]` to skip uv entirely and invoke
-            `python_executable` directly.
-          - `python_executable`: interpreter token used to invoke
-            debugpy (default `"python"`).  Combine with `runner=[]` to
-            target a non-uv venv, e.g.
-            `python_executable="/path/to/.venv/bin/python"` or
-            `python_executable="python3.12"`.
+          - `runner`: omit to use the project's existing .venv or let
+            uv run --isolated prepare the target in cwd. Pass [] to use
+            PATH (python or python3). Both use the server's debugpy.
+            A custom prefix runs Python with -m debugpy and requires
+            debugpy in that environment.
+          - `python_executable`: select an interpreter directly, e.g.
+            "/path/to/.venv/bin/python". With a custom runner this is
+            the interpreter inside the runner (default "python").
           - `env`: extra environment variables (merged on top of os.environ)
           - `env_file`: path to a dotenv-format (`KEY=VALUE` per line)
             file whose entries are loaded into the debuggee's

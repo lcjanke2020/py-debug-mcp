@@ -206,6 +206,11 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
 
         assert await debugger.answer("health_check") == {"ok": True, "status": "running"}
 
+        environment = await debugger.call("check_environment", cwd=str(tmp_path), runner=[], python_executable=sys.executable)
+        assert environment["python_executable"] == sys.executable
+        assert environment["debugpy_version"]
+        assert environment["temporary"] is False
+
         # The demo is a pytest file.  pytest rewrites its `assert` statements
         # when it imports the file; the breakpoints are verified all the same.
         # This run is inside the test run of the repository.  It must not
