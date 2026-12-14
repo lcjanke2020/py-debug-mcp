@@ -57,24 +57,33 @@ def _check_name(name: str) -> None:
 
 
 @contextmanager
-def _database(project: Path) -> Iterator[sqlite3.Connection]:
+def _database(project: Path, *, mode: Literal["ro", "rw", "rwc"]) -> Iterator[sqlite3.Connection | None]:
     """One short transaction per operation, never across a DAP request."""
     directory = _state_directory()
     path = directory / "breakpoints.sqlite3"
     try:
         if directory.resolve().is_relative_to(project) or directory.is_symlink() or path.is_symlink():
             raise ValueError("Breakpoint storage needs a private directory outside the project")
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if mode == "rwc":
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        else:
+            # Discovery, updates and deletion must never initialize the store.
+            try:
+                path.stat()
+            except FileNotFoundError:
+                yield None
+                return
         if os.name == "posix" and (directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077):
             raise ValueError(f"Breakpoint storage directory must be private to the current user (0700): {directory}")
-        if not path.exists():
+        if mode == "rwc" and not path.exists():
             path.touch(mode=0o600)
-        with closing(sqlite3.connect(path, timeout=2)) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS configurations (
-                project TEXT NOT NULL, name TEXT NOT NULL,
-                revision TEXT NOT NULL, settings TEXT NOT NULL,
-                PRIMARY KEY (project, name)
-            )""")
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=2)) as db, db:
+            if mode == "rwc":
+                db.execute("""CREATE TABLE IF NOT EXISTS configurations (
+                    project TEXT NOT NULL, name TEXT NOT NULL,
+                    revision TEXT NOT NULL, settings TEXT NOT NULL,
+                    PRIMARY KEY (project, name)
+                )""")
             yield db
     except (OSError, sqlite3.Error) as exc:
         raise RuntimeError(f"Cannot access breakpoint storage at {path}: {exc}") from exc
@@ -82,15 +91,17 @@ def _database(project: Path) -> Iterator[sqlite3.Connection]:
 
 def list_configs(cwd: str) -> list[str]:
     project = _project(cwd)
-    with _database(project) as db:
+    with _database(project, mode="ro") as db:
+        if db is None:
+            return []
         return [row[0] for row in db.execute("SELECT name FROM configurations WHERE project = ? ORDER BY name", (str(project),))]
 
 
 def delete_config(cwd: str, name: str) -> None:
     project = _project(cwd)
     _check_name(name)
-    with _database(project) as db:
-        if not db.execute("DELETE FROM configurations WHERE project = ? AND name = ?", (str(project), name)).rowcount:
+    with _database(project, mode="rw") as db:
+        if db is None or not db.execute("DELETE FROM configurations WHERE project = ? AND name = ?", (str(project), name)).rowcount:
             raise ValueError(f"No breakpoint configuration {name!r} in {project}")
 
 
@@ -134,11 +145,13 @@ class BreakpointConfig:
             self.source(file)
 
     def load(self, *, primary_file: str | None = None, script: str | None = None) -> tuple[RequestedLines, BreakpointOptions, list[str] | None]:
-        with _database(self.project) as db:
-            row = db.execute(
-                "SELECT revision, settings FROM configurations WHERE project = ? AND name = ?",
-                (str(self.project), self.name),
-            ).fetchone()
+        with _database(self.project, mode="ro") as db:
+            row = None
+            if db is not None:
+                row = db.execute(
+                    "SELECT revision, settings FROM configurations WHERE project = ? AND name = ?",
+                    (str(self.project), self.name),
+                ).fetchone()
         if row is None:
             raise ValueError(f"No breakpoint configuration {self.name!r} in {self.project}")
         try:
@@ -179,7 +192,9 @@ class BreakpointConfig:
         settings = _Settings.model_validate({"directory_id": self.directory_id, "files": files, "exception_filters": exception_filters}).model_dump_json()
         revision = uuid4().hex
         key = (str(self.project), self.name)
-        with _database(self.project) as db:
+        with _database(self.project, mode="rwc" if self._revision is None else "rw") as db:
+            if db is None:
+                raise ValueError("Breakpoint storage was removed. Save under a new name.")
             if self._revision is None:
                 result = db.execute("INSERT OR IGNORE INTO configurations VALUES (?, ?, ?, ?)", (*key, revision, settings))
                 if not result.rowcount:

@@ -223,6 +223,15 @@ def test_recheck_launch_sources_without_line_breakpoints(session, project, tmp_p
     dap.disconnect.assert_called_once()
 
 
+def test_missing_config_does_not_create_storage(project, tmp_path) -> None:
+    assert breakpoint_store.list_configs(str(project)) == []
+    with pytest.raises(ValueError, match="No breakpoint configuration"):
+        breakpoint_store.delete_config(str(project), "missing")
+    with pytest.raises(ValueError, match="No breakpoint configuration"):
+        _restore(project)
+    assert not (tmp_path / "state").exists()
+
+
 def test_invalid_saved_data_stops_before_launch(session: DebugSession, project: Path, tmp_path: Path) -> None:
     session.save_breakpoint_config("example")
     with closing(sqlite3.connect(tmp_path / "state/breakpoints.sqlite3")) as db, db:
