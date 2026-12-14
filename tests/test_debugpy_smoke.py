@@ -16,6 +16,7 @@ from typing import Any, TYPE_CHECKING
 import pytest
 
 from py_debug_mcp.demo import demo_plain_script
+from py_debug_mcp.server.breakpoint_store import BreakpointConfig
 from py_debug_mcp.server.session_manager import DebugSession, SessionManager
 from tests.bp_markers import resolve_markers
 
@@ -153,7 +154,9 @@ def test_saving_and_restoring_preserve_live_breakpoint_paths(manager, tmp_path, 
     original.continue_execution(stop["thread_id"])
     assert original.wait_for_stopped(timeout=15)["status"] == "exited"
 
-    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="both")
+    saved = BreakpointConfig(str(cwd), "both").inspect()
+    confirmation = saved["confirmation"] if saved["confirmation_required"] else None
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="both", breakpoint_confirmation=confirmation)
     stop = restored.wait_for_stopped(timeout=15)
     assert stop["line"] == 1
     assert restored.startup_breakpoints()["breakpoints"] == {stop["file"]: [1, 2]}

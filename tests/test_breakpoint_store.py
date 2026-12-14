@@ -5,12 +5,13 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import call, MagicMock, patch
 
 import pytest
 
-from py_debug_mcp.server import breakpoint_store
+from py_debug_mcp.server import breakpoint_store, project_identity
 from py_debug_mcp.server.session_manager import DebugSession, SessionManager
 
 if TYPE_CHECKING:
@@ -22,6 +23,10 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "project"
     root.mkdir()
     monkeypatch.setattr(breakpoint_store, "_state_directory", lambda: tmp_path / "state")
+    # Exercise the known-directory case even on filesystems without IDs.
+    # The unknown case is covered separately below.
+    if project_identity.directory_id(root).persistent is None:
+        monkeypatch.setattr(project_identity, "_persistent_id", lambda path, info: f"fixture:{info.st_ino}")
     return root
 
 
@@ -91,7 +96,7 @@ def test_only_breakpoint_requests_reach_storage(session: DebugSession, project: 
     assert (root, name) == (str(project), "example")
     assert revision != session.session_id
     assert json.loads(settings) == {
-        "directory_id": [project.stat().st_dev, project.stat().st_ino],
+        "directory_id": project_identity.directory_id(project).persistent,
         "files": {"app.py": {"3": {}, "4": {"condition": "flag"}}},
         "exception_filters": None,
     }
@@ -132,6 +137,8 @@ def test_require_explicit_project_and_selection(session: DebugSession, project: 
         manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[4], breakpoint_config="")
     with pytest.raises(ValueError, match="breakpoint_lines"):
         manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[4], breakpoint_config="example")
+    with pytest.raises(ValueError, match="requires a breakpoint_config"):
+        manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[], breakpoint_confirmation="unused")
     temporary = manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[])
     temporary.add_breakpoints([5])
     assert temporary.list_breakpoints() == {str(project / "app.py"): [5]}
@@ -179,12 +186,116 @@ def test_replaced_project_cannot_replay_saved_conditions(session: DebugSession, 
     project.rename(project.with_name("old"))
     project.mkdir()
     dap.reset_mock()
-    with pytest.raises(ValueError, match="directory has been replaced"):
+    with pytest.raises(ValueError, match="get_breakpoint_config"):
         _restore(project)
     with pytest.raises(ValueError, match="cwd has changed"):
         session.save_breakpoint_config("copy")
     assert dap.method_calls == []
     breakpoint_store.delete_config(str(project), "example")
+
+
+def test_reused_inode_requires_review_for_this_directory_and_revision(session, project, dap, monkeypatch) -> None:
+    session.add_breakpoints([7], {7: {"condition": "flag"}})
+    session.save_breakpoint_config("example")
+    # Keep device and inode constant, as on immediate ext4 inode reuse.
+    monkeypatch.setattr(project_identity, "_persistent_id", lambda path, info: "replacement")
+    dap.reset_mock()
+    with patch.object(DebugSession, "_launch") as launch, pytest.raises(ValueError, match="breakpoint_confirmation"):
+        _restore(project)
+    launch.assert_not_called()
+    review = breakpoint_store.BreakpointConfig(str(project), "example").inspect()
+    assert review["confirmation_required"]
+    assert review["files"] == {"app.py": {"3": {}, "7": {"condition": "flag"}}}
+    assert dap.method_calls == []
+
+    def confirmed():
+        return SessionManager().create_session(
+            cwd=str(project),
+            script="app.py",
+            breakpoint_lines=[],
+            breakpoint_config="example",
+            breakpoint_confirmation=review["confirmation"],
+        )
+
+    with patch.object(project_identity, "_persistent_id", return_value="another replacement"), pytest.raises(ValueError, match="stale"):
+        confirmed()
+    restored = confirmed()
+    dap.set_breakpoints.assert_called_once_with(str(project / "app.py"), [3, 7], breakpoint_options={7: {"condition": "flag"}})
+    restored.remove_breakpoints([7])
+    with pytest.raises(ValueError, match="stale"):
+        confirmed()
+    assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3]}
+
+
+def test_uncertain_directory_requires_confirmation_even_when_both_ids_are_missing(project, dap, monkeypatch) -> None:
+    monkeypatch.setattr(project_identity, "_persistent_id", lambda path, info: None)
+    config = breakpoint_store.BreakpointConfig(str(project), "example")
+    config.save({}, {}, ["uncaught"])
+    with pytest.raises(ValueError, match="uncertain"):
+        _restore(project)
+    review = config.inspect()
+    assert review["confirmation_required"]
+    assert review["exception_filters"] == ["uncaught"]
+    assert dap.method_calls == []
+    assert config.load(confirmation=review["confirmation"]) == ({}, {}, ["uncaught"])
+    config.save({}, {}, [])
+    assert config.inspect()["confirmation_required"]
+
+
+def test_new_device_number_alone_does_not_require_confirmation(session, project, monkeypatch) -> None:
+    session.save_breakpoint_config("example")
+    stat = os.stat
+    original = project_identity.directory_id(project)
+    monkeypatch.setattr(project_identity, "_persistent_id", lambda path, info: original.persistent)
+
+    def remounted(path, *args, **kwargs):
+        info = stat(path, *args, **kwargs)
+        if os.fspath(path) == str(project):
+            return os.stat_result((*info[:2], info.st_dev + 1, *info[3:]))
+        return info
+
+    monkeypatch.setattr(os, "stat", remounted)
+    assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3]}
+
+
+def test_delete_and_recreate_directory_cannot_silently_replay(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(breakpoint_store, "_state_directory", lambda: tmp_path / "state")
+    root = tmp_path / "checkout"
+    root.mkdir()
+    script = root / "app.py"
+    script.write_text("print(1)", encoding="utf-8")
+    original = breakpoint_store.BreakpointConfig(str(root), "saved")
+    original.save({str(script): [1]}, {str(script): {1: {"logMessage": "old"}}}, None)
+    script.unlink()
+    root.rmdir()
+    root.mkdir()
+    script.write_text("print(2)", encoding="utf-8")
+    replacement = breakpoint_store.BreakpointConfig(str(root), "saved")
+    with pytest.raises(ValueError, match="get_breakpoint_config"):
+        replacement.load()
+
+
+def test_old_device_and_inode_pair_requires_confirmation(session, project, tmp_path) -> None:
+    session.save_breakpoint_config("example")
+    with closing(sqlite3.connect(tmp_path / "state/breakpoints.sqlite3")) as db, db:
+        settings = json.loads(db.execute("SELECT settings FROM configurations").fetchone()[0])
+        settings["directory_id"] = [project.stat().st_dev, project.stat().st_ino]
+        db.execute("UPDATE configurations SET settings = ?", (json.dumps(settings),))
+    with pytest.raises(ValueError, match="get_breakpoint_config"):
+        _restore(project)
+    assert breakpoint_store.BreakpointConfig(str(project), "example").inspect()["confirmation_required"]
+
+
+def test_creation_time_distinguishes_reused_file_id(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    def identity(birth):
+        info = SimpleNamespace(st_ino=123, st_dev=42, st_birthtime_ns=birth)
+        with patch.object(os, "stat", return_value=info):
+            return project_identity.directory_id(tmp_path).persistent
+
+    assert identity(100) != identity(101)
+    assert identity(None) is None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires symlinks")

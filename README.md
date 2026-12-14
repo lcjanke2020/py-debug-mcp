@@ -18,7 +18,7 @@ The server handles three responsibilities that every client would otherwise have
 
 1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
 2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
-3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 32 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 33 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
 
 ## Installation and Running
 
@@ -191,7 +191,7 @@ Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on t
 
 ## MCP Tools
 
-The server exposes 32 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 33 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
@@ -252,10 +252,21 @@ delete_breakpoint_config(cwd=project, name="hello")
 
 - **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages and exception filters. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
 - **Changed files.** Check `created["data"]["results"]` for each requested line. A missing source file may be unverified and a line may move to nearby code. The saved request stays at the original line until you edit it.
-- **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths and the directory's filesystem identity. It refuses to launch with an unknown name or a replaced project directory. Use a separate name for each setup. Only use wrappers that see the same project at the same paths.
+- **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths before launch and again during debugger setup. Only use wrappers that see the same project at the same paths. The server checks the directory's filesystem identifier on Linux or its creation time and file ID where available on macOS and Windows. These checks cannot distinguish changes made within the same directory, such as switching branches.
 - **Editing and clearing.** `list_sessions` shows the selected `breakpoint_config`. Use `remove_breakpoints` to clear lines and `set_exception_breakpoints(filters=[])` with the session ID to clear filters. Deleting a configuration leaves live breakpoints alone. If another session changed or deleted the name, or a write fails, the tool reports that the edit took effect in the debugger but was not saved. Use `save_breakpoint_config` with a new name to keep your version.
 
 **Only restore configurations you trust.** Conditions and log expressions can execute Python. All clients of the service share its saved configurations. Avoid secrets in expressions and messages. The server keeps them in plain text in `py-debug-mcp/breakpoints.sqlite3` under `$XDG_STATE_HOME` (default `~/.local/state`) on Linux, `~/Library/Application Support` on macOS, or `%LOCALAPPDATA%` on Windows. The state directory must be outside the project.
+
+#### Confirm a restore after a directory change
+
+If you replace the project directory or the filesystem cannot identify it reliably, the server stops before launching Python. Inspect the saved requests without running them.
+
+```python
+saved = get_breakpoint_config(cwd=project, name="hello")["data"]
+print(saved["files"], saved["exception_filters"], saved["confirmation_required"])
+```
+
+Review the relative paths, lines and expressions against the current project. Only if you approve them for this run, retry the launch with `breakpoint_confirmation=saved["confirmation"]` in addition to `breakpoint_config="hello"` and `breakpoint_lines=[]`. A changed save invalidates the confirmation. Never retry automatically. Confirmation leaves all source path checks in place. The first saved edit records the current directory identity. If the filesystem supplies no stable identity, each restore needs confirmation.
 
 ### What `wait_for_stopped` returns
 
@@ -303,10 +314,11 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   ├── server/                 Server package
 │   │   ├── breakpoint_store.py Project-scoped saved breakpoints
 │   │   ├── mcp_app.py          MCP server and tool definitions (FastMCP)
+│   │   ├── project_identity.py Directory checks for saved breakpoints
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo covering all 32 tools
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 33 tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target

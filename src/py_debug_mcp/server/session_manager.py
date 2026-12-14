@@ -22,11 +22,14 @@ from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
-from py_debug_mcp.server.breakpoint_store import BreakpointConfig, directory_id
+from py_debug_mcp.server.breakpoint_store import BreakpointConfig
+from py_debug_mcp.server.project_identity import directory_id
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from py_debug_mcp.server.project_identity import DirectoryIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +111,7 @@ class DebugSession:
         breakpoint_lines: list[int],
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         breakpoint_config: str | None = None,
+        breakpoint_confirmation: str | None = None,
     ) -> None:
         if connect_timeout <= 0:
             raise ValueError("create_session: `connect_timeout` must be greater than 0")
@@ -116,7 +120,7 @@ class DebugSession:
         self._cwd = os.path.abspath(config.cwd or os.curdir)
         # Remember the original directory even if a link is repointed before
         # the first save. Let the launcher diagnose an invalid cwd as usual.
-        self._launch_directory: tuple[int, int] | None = None
+        self._launch_directory: DirectoryIdentity | None = None
         if config.cwd:
             with suppress(OSError):
                 self._launch_directory = directory_id(config.cwd)
@@ -145,6 +149,8 @@ class DebugSession:
         self._options_by_file: dict[str, dict[int, dict[str, str]]] = {}
         self._exception_filters: list[str] | None = None
         self._selection: BreakpointConfig | None = None
+        if breakpoint_confirmation is not None and breakpoint_config is None:
+            raise ValueError("breakpoint_confirmation requires a breakpoint_config")
         if breakpoint_config is not None:
             _reject_blank_arguments({"breakpoint_config": breakpoint_config})
             if breakpoint_lines:
@@ -153,6 +159,7 @@ class DebugSession:
             self._breakpoints_by_file, self._options_by_file, self._exception_filters = self._selection.load(
                 primary_file=self.test_file,
                 script=config.script,
+                confirmation=breakpoint_confirmation,
             )
         # The startup answer must stay stable if a second client edits the session.
         self._startup_lines = self._breakpoints_by_file.copy()
@@ -1100,6 +1107,7 @@ class SessionManager:
         config: LaunchConfig | None = None,
         connect_timeout: float | None = None,
         breakpoint_config: str | None = None,
+        breakpoint_confirmation: str | None = None,
     ) -> DebugSession:
         """Create a new debug session.
 
@@ -1144,6 +1152,8 @@ class SessionManager:
 
         To restore saved breakpoints, pass *breakpoint_config* with the
         same explicit project cwd and an empty *breakpoint_lines* list.
+        Pass *breakpoint_confirmation* only after reviewing the saved
+        requests for this project with get_breakpoint_config.
         """
         if breakpoint_lines is None:
             raise ValueError("create_session: `breakpoint_lines` is required")
@@ -1168,6 +1178,7 @@ class SessionManager:
                     config=config,
                 ),
                 breakpoint_config,
+                breakpoint_confirmation,
             )
         finally:
             self._done()
@@ -1178,12 +1189,14 @@ class SessionManager:
         connect_timeout: float,
         resolved_config: LaunchConfig,
         breakpoint_config: str | None,
+        breakpoint_confirmation: str | None,
     ) -> DebugSession:
         session = DebugSession(
             config=resolved_config,
             breakpoint_lines=breakpoint_lines,
             connect_timeout=connect_timeout,
             breakpoint_config=breakpoint_config,
+            breakpoint_confirmation=breakpoint_confirmation,
         )
         with self._lock:
             self._sessions[session.session_id] = session

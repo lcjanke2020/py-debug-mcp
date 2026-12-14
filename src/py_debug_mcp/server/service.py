@@ -71,6 +71,7 @@ async def create_session(
     python_executable: str | None = None,
     connect_timeout: float | None = None,
     breakpoint_config: str | None = None,
+    breakpoint_confirmation: str | None = None,
 ) -> dict[str, Any]:
     """Create a new debug session (launches debugpy, connects DAP, sets breakpoints).
 
@@ -107,6 +108,7 @@ async def create_session(
         python_executable=python_executable,
         connect_timeout=connect_timeout,
         breakpoint_config=breakpoint_config,
+        breakpoint_confirmation=breakpoint_confirmation,
     )
     return {"ok": True, "session_id": session.session_id, "data": session.startup_breakpoints()}
 
@@ -278,6 +280,15 @@ async def list_breakpoint_configs(cwd: str) -> dict[str, Any]:
     """List configuration names without reading their expressions."""
     names = await asyncio.to_thread(breakpoint_store.list_configs, cwd)
     return {"ok": True, "data": {"names": names}}
+
+
+async def get_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:
+    """Read a named configuration and check its project identity."""
+
+    def inspect() -> dict[str, Any]:
+        return breakpoint_store.BreakpointConfig(cwd, name).inspect()
+
+    return {"ok": True, "data": await asyncio.to_thread(inspect)}
 
 
 async def delete_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:

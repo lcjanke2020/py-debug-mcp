@@ -1,7 +1,7 @@
 """
 Test file designed for py-debug-mcp debugger demonstration and testing.
 
-This test exercises the full py-debug-mcp debugger API across all 32 tools,
+This test exercises the full py-debug-mcp debugger API across all 33 tools,
 covering: variable inspection, modification, expression evaluation,
 conditional breakpoints, exception handling, watch expressions,
 class attribute drilling, step-in/out with helper functions,
@@ -200,7 +200,8 @@ STATION 10 — Cross-File Breakpoint Inventory (BP:STATION_10):
     ✓ list_breakpoints() again → helpers entry is gone or empty;
       primary file entry is unchanged
     ✓ After terminating the session, list_breakpoint_configs(cwd) still
-      includes your name. Use delete_breakpoint_config(cwd, name="demo")
+      includes your name. Check get_breakpoint_config(cwd, name="demo")
+      for the remaining lines. Use delete_breakpoint_config(cwd, name="demo")
       to clean up the configuration you created.
 
 ADVANCED TESTING:

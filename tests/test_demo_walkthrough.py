@@ -484,6 +484,9 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert "not found" in await debugger.error("get_status")
         debugger.session_id = None
         assert await debugger.call("list_breakpoint_configs", cwd=PROJECT) == {"names": ["demo"]}
+        saved = await debugger.call("get_breakpoint_config", cwd=PROJECT, name="demo")
+        assert set(saved["files"]) == {TEST_FILE.name}
+        assert sorted(map(int, saved["files"][TEST_FILE.name])) == sorted(test_lines)
         assert await debugger.answer("delete_breakpoint_config", cwd=PROJECT, name="demo") == {"ok": True}
         assert await debugger.call("list_breakpoint_configs", cwd=PROJECT) == {"names": []}
 

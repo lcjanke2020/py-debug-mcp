@@ -115,6 +115,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         # FastMCP pre-parses JSON for unions, turning the name "null" into
         # None. Only omission supplies the empty default, which cannot be a name.
         breakpoint_config: str = Field(default_factory=str, min_length=1),
+        breakpoint_confirmation: str = Field(default_factory=str, min_length=1),
     ) -> dict[str, Any]:
         """Create a new debug session.
 
@@ -144,6 +145,10 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             `breakpoint_lines=[]`. This can run saved conditions and log
             expressions. Only select a trusted configuration. Edits are
             saved to that name. Omit it for a session-only launch.
+          - `breakpoint_confirmation`: if the project changed or its identity
+            cannot be verified, inspect get_breakpoint_config first. Only
+            pass its data.confirmation after the user approves these saved
+            expressions for this project. Never retry automatically.
           - `cwd`: working directory for the launched process.  Relative
             `script`, `primary_file`, `test_file` and `env_file` paths,
             and relative `file` paths given to the breakpoint tools
@@ -196,6 +201,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             python_executable=python_executable,
             connect_timeout=connect_timeout,
             breakpoint_config=breakpoint_config or None,
+            breakpoint_confirmation=breakpoint_confirmation or None,
         )
 
     @mcp.tool()
@@ -447,6 +453,18 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     async def list_breakpoint_configs(cwd: str) -> dict[str, Any]:
         """List saved breakpoint configuration names for this project cwd in data.names."""
         return await service.list_breakpoint_configs(cwd)
+
+    @mcp.tool()
+    async def get_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:
+        """Inspect saved requests without running the program.
+
+        data.files maps relative paths to requested lines and options.
+        data.exception_filters holds the saved filters. If confirmation_required
+        is true, review the project and expressions with the user before
+        passing data.confirmation as breakpoint_confirmation to create_session.
+        A changed save or directory can invalidate the confirmation.
+        """
+        return await service.get_breakpoint_config(cwd, name)
 
     @mcp.tool()
     async def delete_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:

@@ -1,14 +1,18 @@
 """Project-scoped breakpoint requests. Nothing here needs a running debugger."""
 
+import json
 import os
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
-from typing import Literal, TYPE_CHECKING
+from typing import Any, Literal, TYPE_CHECKING
 from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
+
+from py_debug_mcp.server.project_identity import directory_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -18,17 +22,12 @@ type BreakpointOptions = dict[str, dict[int, dict[str, str]]]
 
 
 class _Settings(BaseModel, extra="forbid"):
-    # A different checkout may have taken over the same absolute path.
-    directory_id: tuple[int, int]
+    # A legacy device/inode pair is readable but cannot authorize a launch.
+    directory_id: str | tuple[int, int] | None
     # Keep only requested lines and the options supported by add_breakpoints.
     # A plain breakpoint has an empty options dict. Never persist DAP answers.
     files: dict[str, dict[int, dict[Literal["condition", "hitCondition", "logMessage"], str]]]
     exception_filters: list[str] | None
-
-
-def directory_id(path: str | Path) -> tuple[int, int]:
-    info = os.stat(path)
-    return info.st_dev, info.st_ino
 
 
 def _state_directory() -> Path:
@@ -144,7 +143,7 @@ class BreakpointConfig:
         for file in files:
             self.source(file)
 
-    def load(self, *, primary_file: str | None = None, script: str | None = None) -> tuple[RequestedLines, BreakpointOptions, list[str] | None]:
+    def _read(self) -> tuple[str, _Settings]:
         with _database(self.project, mode="ro") as db:
             row = None
             if db is not None:
@@ -155,11 +154,42 @@ class BreakpointConfig:
         if row is None:
             raise ValueError(f"No breakpoint configuration {self.name!r} in {self.project}")
         try:
-            settings = _Settings.model_validate_json(row[1])
+            return row[0], _Settings.model_validate_json(row[1])
         except ValidationError:
             raise ValueError(f"Invalid saved breakpoint configuration {self.name!r}") from None
-        if settings.directory_id != self.directory_id:
-            raise ValueError(f"The project directory has been replaced. Delete {self.name!r} or save a new configuration.")
+
+    def _confirmation(self, revision: str, settings: _Settings) -> str:
+        # Bind a review to the destination and the exact requests seen by
+        # the client, including a delete and re-create under the same name.
+        reviewed = [str(self.project), self.directory_id, self.name, revision, settings.model_dump(mode="json")]
+        return sha256(json.dumps(reviewed).encode()).hexdigest()
+
+    def _requires_confirmation(self, settings: _Settings) -> bool:
+        return self.directory_id.persistent is None or settings.directory_id != self.directory_id.persistent
+
+    def inspect(self) -> dict[str, Any]:
+        """Show the requests without launching Python or evaluating expressions."""
+        revision, settings = self._read()
+        return {
+            **settings.model_dump(mode="json", exclude={"directory_id"}),
+            "confirmation_required": self._requires_confirmation(settings),
+            "confirmation": self._confirmation(revision, settings),
+        }
+
+    def load(
+        self,
+        *,
+        primary_file: str | None = None,
+        script: str | None = None,
+        confirmation: str | None = None,
+    ) -> tuple[RequestedLines, BreakpointOptions, list[str] | None]:
+        revision, settings = self._read()
+        if (confirmation is not None or self._requires_confirmation(settings)) and confirmation != self._confirmation(revision, settings):
+            raise ValueError(
+                "The project directory has changed, its identity is uncertain, or the confirmation is stale. "
+                "Review get_breakpoint_config(cwd, name) and only if approved for this project, "
+                "retry with breakpoint_confirmation=data.confirmation.",
+            )
         lines: RequestedLines = {}
         options: BreakpointOptions = {}
         launch_paths = {self.source(path): path for path in (primary_file, script) if path}
@@ -172,7 +202,7 @@ class BreakpointConfig:
                 raise ValueError(f"Saved breakpoint path has changed: {relative}")
             lines[file] = list(requests)
             options[file] = {line: dict[str, str](opts.items()) for line, opts in requests.items() if opts}
-        self._revision = row[0]
+        self._revision = revision
         return lines, options, settings.exception_filters
 
     def save(
@@ -189,7 +219,9 @@ class BreakpointConfig:
                 if relative in files:
                     raise ValueError("Multiple breakpoint paths refer to the same source file")
                 files[relative] = {line: options.get(file, {}).get(line, {}) for line in requested}
-        settings = _Settings.model_validate({"directory_id": self.directory_id, "files": files, "exception_filters": exception_filters}).model_dump_json()
+        settings = _Settings.model_validate(
+            {"directory_id": self.directory_id.persistent, "files": files, "exception_filters": exception_filters},
+        ).model_dump_json()
         revision = uuid4().hex
         key = (str(self.project), self.name)
         with _database(self.project, mode="rwc" if self._revision is None else "rw") as db:
