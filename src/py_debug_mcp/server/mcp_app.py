@@ -217,7 +217,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         `data.status` is "running", "stopped" or "exited". When stopped,
         use reason, file, line, function, thread_id, frame_id and
         primary_frame_id as in wait_for_stopped. Reading status leaves
-        any pending stop available and does not evaluate watches.
+        any pending stop available. It does not evaluate watches or
+        disable Playwright timeouts.
 
         "busy" means another operation is in progress. Retry get_status.
         "partial" means only some threads resumed. "disconnected" means
@@ -268,8 +269,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         A stop that was not collected before the next `continue_execution`
         or step is dropped and is not reported by a later call.
 
-        If watch expressions are configured, their values in the stopped
-        frame are included under `watches` when the status is `"stopped"`.
+        Collecting a stop evaluates configured watches in the stopped
+        frame and includes their values under `watches`. It also disables
+        Playwright timeouts for a page in the primary frame.
         """
         result = await service.wait_for_stopped(
             manager=mgr,
@@ -291,8 +293,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         `{"available": False, "message": "..."}` — the rest of the
         debugger still works normally.
 
-        Pass the `primary_frame_id` from a previous `wait_for_stopped`
-        call: that is the test's own frame, where `page` is in scope.
+        Pass the `primary_frame_id` from `get_status` or `wait_for_stopped`
+        at the current pause. That is the test's frame, where `page` is in scope.
         """
         return await service.get_page_state(
             manager=mgr,
@@ -327,10 +329,10 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Continue execution of a paused program.
 
-        The program has to be paused: call this after `wait_for_stopped`
-        has reported a stop.  While the program is running, or after it
-        has ended, the call fails with an error that says so.  After a
-        `"timeout"` from `wait_for_stopped`, wait again; do not call this.
+        Use the thread_id from a `"stopped"` result of `get_status` or
+        `wait_for_stopped`. After a wait times out, check `get_status`.
+        You can continue a stop that another client already collected.
+        This call fails while the program is running or after it ends.
 
         Call `wait_for_stopped` afterwards for the next stop or the end of
         the program.

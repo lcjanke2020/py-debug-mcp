@@ -185,7 +185,9 @@ Only the launched program is debugged. A Python process that the program starts 
 
 ### Optional Playwright inspection
 
-When debugging a Playwright test with a `page` object in scope, `get_page_state` returns the live page URL, title, and visible body text (`{"available": True, ...}`). Pass it the `primary_frame_id` from `wait_for_stopped`: that is the test's own frame, where `page` is in scope even when execution has stopped in a helper below it. For non-Playwright sessions, `get_page_state` returns `{"available": False, "message": "..."}` and all other debugger tools work normally.
+When debugging a Playwright test with a `page` object in scope, `get_page_state` returns the live page URL, title, and visible body text (`{"available": True, ...}`). Pass it the `primary_frame_id` from `get_status` or `wait_for_stopped`. This is the test's own frame, where `page` is in scope even when execution has stopped in a helper below it. For non-Playwright sessions, `get_page_state` returns `{"available": False, "message": "..."}` and all other debugger tools work normally.
+
+Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on that page. If you reconnect to an uncollected pause, call `wait_for_stopped(timeout=0)` with the session ID to apply that behavior. Reading `get_status` alone leaves the page settings unchanged.
 
 ## MCP Tools
 
