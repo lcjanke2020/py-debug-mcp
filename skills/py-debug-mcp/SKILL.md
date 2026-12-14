@@ -392,7 +392,7 @@ for detailed troubleshooting including:
 - MCP config errors (`invalid_union`)
 - Breakpoints not firing or binding to a different line
 - Stale sessions
-- MCP handshake failures after server restart (`-34602`)
+- MCP handshake failures after server restart (`-32602`)
 - Headed and headless Playwright display / `XAUTHORITY` issues
 - Full cleanup commands
 
