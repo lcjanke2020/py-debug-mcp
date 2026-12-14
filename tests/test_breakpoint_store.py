@@ -197,6 +197,29 @@ def test_link_changed_during_launch_aborts_setup(session: DebugSession, project:
     dap.disconnect.assert_called_once()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires symlinks")
+@pytest.mark.parametrize("file", ["script.py", "primary.py"])
+@pytest.mark.parametrize("during", ["initialize", "set_exception_breakpoints"])
+def test_recheck_launch_sources_without_line_breakpoints(session, project, tmp_path, dap, file, during) -> None:
+    session.remove_breakpoints([3])
+    session.set_exception_breakpoints(["uncaught"])
+    session.save_breakpoint_config("exceptions")
+    dap.reset_mock()
+    getattr(dap, during).side_effect = lambda *_: (project / file).symlink_to(tmp_path / "other.py")
+    with pytest.raises(ValueError, match="inside the project"):
+        SessionManager().create_session(
+            cwd=str(project),
+            script="script.py",
+            primary_file="primary.py",
+            breakpoint_lines=[],
+            breakpoint_config="exceptions",
+        )
+    if during == "initialize":
+        dap.set_exception_breakpoints.assert_not_called()
+    dap.configuration_done.assert_not_called()
+    dap.disconnect.assert_called_once()
+
+
 def test_invalid_saved_data_stops_before_launch(session: DebugSession, project: Path, tmp_path: Path) -> None:
     session.save_breakpoint_config("example")
     with closing(sqlite3.connect(tmp_path / "state/breakpoints.sqlite3")) as db, db:

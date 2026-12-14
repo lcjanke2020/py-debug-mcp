@@ -255,15 +255,15 @@ class DebugSession:
         dap = self._require_dap()
         dap.initialize()
         dap.begin_attach()
-        if self._selection is not None:
-            # A runner can spend seconds preparing the environment between
-            # loading the request and sending expressions to the debugger.
-            self._selection.check_paths(self._breakpoints_by_file)
+        # Both the runner and DAP requests can take time. Check the launch
+        # sources even when only helpers or exception filters were saved.
+        self._check_restore_paths()
         for file_path, lines in self._breakpoints_by_file.items():
             response = dap.set_breakpoints(file_path, lines, breakpoint_options=self._options_by_file.get(file_path) or None)
             self._startup_breakpoint_results += _breakpoint_results(file_path, lines, response)
         if self._exception_filters is not None:
             dap.set_exception_breakpoints(self._exception_filters)
+        self._check_restore_paths()
         dap.configuration_done()
         self._inspector = PageInspector(dap)
 
@@ -523,10 +523,18 @@ class DebugSession:
         selection = BreakpointConfig(self._config.cwd, name)
         if selection.directory_id != self._launch_directory:
             raise ValueError("The project cwd has changed since launch")
-        selection.source(self.test_file)
-        if self._config.script:
-            selection.source(self._config.script)
+        self._check_launch_sources(selection)
         return selection
+
+    def _check_launch_sources(self, selection: BreakpointConfig) -> None:
+        selection.source(self.test_file)
+        if self._config.script and self._config.script != self.test_file:
+            selection.source(self._config.script)
+
+    def _check_restore_paths(self) -> None:
+        if self._selection is not None:
+            self._check_launch_sources(self._selection)
+            self._selection.check_paths(self._breakpoints_by_file)
 
     def save_breakpoint_config(self, name: str) -> None:
         """Save a snapshot under a new name and keep it up to date."""
