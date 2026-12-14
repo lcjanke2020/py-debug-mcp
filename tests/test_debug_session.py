@@ -428,6 +428,15 @@ class TestStatus:
 
 
 class TestWaitForStopped:
+    def test_wait_retries_a_busy_connection_while_time_remains(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        dap.wait_for_any_event.return_value = _stopped_event()
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(3, "main", 3, project / "app.py")]}}
+        with patch.object(session, "_dap_lock") as lock:
+            lock.acquire.side_effect = [False, True]
+            assert session.wait_for_stopped(timeout=2)["status"] == "stopped"
+            lock.release.assert_called_once()
+        dap.wait_for_any_event.assert_called_once()
+
     def test_disconnected_adapter_is_not_a_timeout(self, session: DebugSession, dap: MagicMock) -> None:
         dap.execution_state = "disconnected"
         dap.wait_for_any_event.return_value = None
@@ -477,6 +486,9 @@ class TestWaitForStopped:
             result.update(session.wait_for_stopped(timeout=timeout, cancel=cancel))
 
         def during_stack_request(_thread_id: int) -> None:
+            # If a broken wait proceeds to its own stack request, it must
+            # not start another waiter.
+            dap.stack_trace.side_effect = None
             waiter = threading.Thread(target=wait)
             waiter.start()
             if timeout == 60:
