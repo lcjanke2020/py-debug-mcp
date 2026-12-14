@@ -16,10 +16,10 @@ import logging
 import os
 import signal
 import threading
-from typing import Any, TYPE_CHECKING
+from typing import Annotated, Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field
+from pydantic import Field, WrapValidator
 
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
@@ -30,6 +30,16 @@ if TYPE_CHECKING:
     from types import FrameType
 
 logger = logging.getLogger(__name__)
+
+# FastMCP pre-parses JSON strings for unions. Keep the underlying type
+# str so "null" remains a name. Only omission and actual JSON null map
+# to the internal empty default. An explicit empty string is invalid.
+_NonemptyString = Annotated[str, Field(min_length=1)]
+_ConfigArgument = Annotated[
+    _NonemptyString,
+    WrapValidator(lambda value, validate: "" if value is None else validate(value), json_schema_input_type=_NonemptyString | None),
+]
+_CONFIG_DEFAULT = Field(default_factory=str)
 
 
 def create_mcp_server(  # noqa: C901 — complexity from tool registrations in one closure
@@ -112,10 +122,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         env_file: str | None = None,
         python_executable: str | None = None,
         connect_timeout: float | None = None,
-        # FastMCP pre-parses JSON for unions, turning the name "null" into
-        # None. Only omission supplies the empty default, which cannot be a name.
-        breakpoint_config: str = Field(default_factory=str, min_length=1),
-        breakpoint_confirmation: str = Field(default_factory=str, min_length=1),
+        breakpoint_config: _ConfigArgument = _CONFIG_DEFAULT,
+        breakpoint_confirmation: _ConfigArgument = _CONFIG_DEFAULT,
     ) -> dict[str, Any]:
         """Create a new debug session.
 
