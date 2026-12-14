@@ -22,12 +22,11 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ### Launching Python
 
-- **Fixed on macOS.** An environment check whose wrapper exits while a detached child keeps its output pipes open now reports the requested timeout instead of a process-group permission error.
 - **Breaking for callers relying on automatic sync.** `create_session` reuses an existing project `.venv` as installed. Otherwise uv builds an isolated environment. Prepare the project's environment separately to update it, or pass the old `runner=["uv", "run", "--"]` explicitly.
 - **Changed interpreter selection.** An explicit `python_executable` runs directly when no runner is supplied. With `runner=[]` and no interpreter, each PATH directory is checked for `python` and then `python3`. Local launches now exclude the server's virtual environment from the inherited PATH. If you relied on it, set `python_executable` explicitly.
 - **Local launches use the server's debugpy.** Nonempty custom runners keep their previous `-m debugpy` invocation. A missing debugger now comes with a suggested fix.
 - **Breaking for scripts that import from a separate working directory.** Local script launches now follow `python path/to/script.py` and put the script's directory on the import path. If your script also imports packages from `cwd`, use `module=` with `primary_file=` or include the working directory in `env={"PYTHONPATH": "/path/to/project"}`.
-- **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment.
+- **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment. On macOS, a wrapper that exits while a detached child keeps its output pipes open reports the requested timeout.
 
 ### Tool descriptions
 
@@ -46,9 +45,9 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 - Stopping with an SSE client connected can log an ASGI traceback even though cleanup succeeds ([#8](https://github.com/lcjanke2020/py-debug-mcp/issues/8)).
 - Shutdown waits at most 45 seconds for a session that is starting. A longer launch can leave its program running ([#9](https://github.com/lcjanke2020/py-debug-mcp/issues/9)).
 - `set_variable` can report success when debugpy rejected the value expression. Read the returned value and verify the variable before continuing ([#10](https://github.com/lcjanke2020/py-debug-mcp/issues/10)).
-- `goto` can end a program that treats warnings as errors when the jump crosses unassigned local variables ([#12](https://github.com/lcjanke2020/py-debug-mcp/issues/12)).
+- `goto` can end a program that treats warnings as errors when the paused function has local variables that are not assigned yet ([#12](https://github.com/lcjanke2020/py-debug-mcp/issues/12)).
 
-These issues remain open for separate fixes; this release adds interpreter selection, session recovery, saved breakpoints and the macOS timeout correction above.
+These issues remain open for separate fixes; this release adds interpreter selection, session recovery and saved breakpoints.
 
 ## 0.1.1
 
