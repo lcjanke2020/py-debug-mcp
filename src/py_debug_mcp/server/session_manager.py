@@ -568,8 +568,13 @@ class DebugSession:
             raise RuntimeError(f"The debugger applied the change, but it was not saved. {exc}") from exc
 
     def _breakpoint_file(self, file: str | None) -> str:
+        # debugpy replaces requests by their original path spelling. Match
+        # aliases from the first edit through deselection, even if startup
+        # registered an empty list. Only a selected save limits project scope.
         path = self._resolve_file(file)
-        return self._selection.live_file(path, self._breakpoints_by_file) if self._selection else path
+        source = self._selection.source if self._selection else os.path.realpath
+        target = source(path)
+        return next((tracked for tracked in self._breakpoints_by_file if source(tracked) == target), path)
 
     def add_breakpoints(
         self,

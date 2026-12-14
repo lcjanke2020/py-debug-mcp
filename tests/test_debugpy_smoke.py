@@ -134,7 +134,8 @@ def test_plain_script_session_from_breakpoint_to_exit(manager) -> None:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires symlinks")
 @pytest.mark.parametrize("link", ["cwd", "script"])
-def test_saving_and_restoring_preserve_live_breakpoint_paths(manager, tmp_path, isolated_state, link) -> None:
+@pytest.mark.parametrize("deselect", [False, True])
+def test_saving_and_restoring_preserve_live_breakpoint_paths(manager, tmp_path, isolated_state, link, deselect) -> None:
     project = tmp_path / "project"
     project.mkdir()
     script = project / "app.py"
@@ -160,9 +161,61 @@ def test_saving_and_restoring_preserve_live_breakpoint_paths(manager, tmp_path, 
     stop = restored.wait_for_stopped(timeout=15)
     assert stop["line"] == 1
     assert restored.startup_breakpoints()["breakpoints"] == {stop["file"]: [1, 2]}
+    if deselect:
+        restored.deselect_breakpoint_config()
     assert restored.remove_breakpoints([2], file=str(script))["breakpoints"] == {stop["file"]: [1]}
     restored.continue_execution(stop["thread_id"])
     assert restored.wait_for_stopped(timeout=15)["status"] == "exited"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlinks")
+def test_empty_startup_entry_never_splits_edits_between_aliases(manager, tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project)
+    script = project / "app.py"
+    # Wait until the first edit has reached debugpy, even on a slow runner.
+    script.write_text("import os, time\nwhile not os.path.exists('go'): time.sleep(0.01)\nprint(1)\nprint(2)\n", encoding="utf-8")
+    session = manager.create_session(cwd=str(alias), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
+    session.add_breakpoints([3], file=str(script))
+    (project / "go").touch()
+    stop = session.wait_for_stopped(timeout=15)
+    assert stop["line"] == 3
+    session.save_breakpoint_config("example")
+    edited = session.add_breakpoints([4], file=str(script))
+    assert edited["breakpoints"] == {stop["file"]: [3, 4]}
+    assert BreakpointConfig(str(project), "example").inspect()["files"] == {"app.py": {"3": {}, "4": {}}}
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15)["line"] == 4
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlinks")
+def test_remove_through_helper_stop_path_after_deselect(manager, tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("import helper\n", encoding="utf-8")
+    (project / "real.py").write_text("x = 1\nprint(x)\n", encoding="utf-8")
+    (project / "helper.py").symlink_to(project / "real.py")
+    launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
+    original = manager.create_session(**launch, breakpoint_lines=[1])
+    assert original.wait_for_stopped(timeout=15)["line"] == 1
+    original.add_breakpoints([1, 2], file="helper.py")
+    original.remove_breakpoints([1])
+    original.save_breakpoint_config("helper")
+    manager.terminate_session(original.session_id)
+
+    saved = BreakpointConfig(str(project), "helper").inspect()
+    confirmation = saved["confirmation"] if saved["confirmation_required"] else None
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="helper", breakpoint_confirmation=confirmation)
+    stop = restored.wait_for_stopped(timeout=15)
+    assert stop["line"] == 1
+    restored.deselect_breakpoint_config()
+    edited = restored.remove_breakpoints([2], file=stop["file"])
+    assert list(edited["breakpoints"].values()) == [[1]]
+    restored.continue_execution(stop["thread_id"])
+    assert restored.wait_for_stopped(timeout=15)["status"] == "exited"
+    assert BreakpointConfig(str(project), "helper").inspect()["files"] == saved["files"]
 
 
 def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:

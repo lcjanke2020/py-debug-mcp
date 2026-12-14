@@ -131,11 +131,6 @@ class BreakpointConfig:
             raise ValueError(f"Breakpoint path has changed: {path}")
         return target
 
-    def live_file(self, path: str, tracked: Iterable[str]) -> str:
-        """An edit through another alias must replace the original DAP request."""
-        target = self.source(path)
-        return next((file for file in tracked if self.source(file) == target), path)
-
     def check_paths(self, files: Iterable[str]) -> None:
         """A launch or a pause may have given the project time to change."""
         if _project(self._cwd) != self.project or directory_id(self.project) != self.directory_id:

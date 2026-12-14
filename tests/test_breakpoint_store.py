@@ -160,6 +160,24 @@ def test_outside_source_rejected_before_sending_or_saving(session: DebugSession,
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires symlinks")
+def test_default_primary_edits_still_reach_the_linked_script_after_deselect(session, project, dap) -> None:
+    link = project / "link.py"
+    link.symlink_to(project / "app.py")
+    session.add_breakpoints([2])
+    session.save_breakpoint_config("example")
+    restored = SessionManager().create_session(
+        cwd=str(project),
+        script="link.py",
+        primary_file="app.py",
+        breakpoint_lines=[],
+        breakpoint_config="example",
+    )
+    restored.deselect_breakpoint_config()
+    restored.remove_breakpoints([2])
+    dap.set_breakpoints.assert_called_with(str(link), [3], breakpoint_options=None)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires symlinks")
 def test_changed_link_cannot_forward_expressions(session: DebugSession, project: Path, tmp_path: Path, dap: MagicMock) -> None:
     alias = tmp_path / "alias"
     alias.symlink_to(project)
