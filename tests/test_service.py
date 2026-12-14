@@ -143,6 +143,8 @@ class TestCreateSession:
             env_file=None,
             python_executable=None,
             connect_timeout=None,
+            breakpoint_config=None,
+            breakpoint_confirmation=None,
         )
 
     @pytest.mark.asyncio

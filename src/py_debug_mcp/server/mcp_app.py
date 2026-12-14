@@ -16,9 +16,10 @@ import logging
 import os
 import signal
 import threading
-from typing import Any, TYPE_CHECKING
+from typing import Annotated, Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field, WrapValidator
 
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
@@ -29,6 +30,16 @@ if TYPE_CHECKING:
     from types import FrameType
 
 logger = logging.getLogger(__name__)
+
+# FastMCP pre-parses JSON strings for unions. Keep the underlying type
+# str so "null" remains a name. Only omission and actual JSON null map
+# to the internal empty default. An explicit empty string is invalid.
+_NonemptyString = Annotated[str, Field(min_length=1)]
+_ConfigArgument = Annotated[
+    _NonemptyString,
+    WrapValidator(lambda value, validate: "" if value is None else validate(value), json_schema_input_type=_NonemptyString | None),
+]
+_CONFIG_DEFAULT = Field(default_factory=str)
 
 
 def create_mcp_server(  # noqa: C901 — complexity from tool registrations in one closure
@@ -52,6 +63,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             "or `python -m module` invocations) under debugpy, set breakpoints, "
             "step through code, evaluate expressions, and inspect runtime state. "
             "After a reconnect, use list_sessions and get_status to find an existing pause. "
+            "Use save_breakpoint_config to reuse breakpoints on a fresh launch. "
             "When debugging a Playwright test, `get_page_state` additionally "
             "exposes the live browser page; for non-Playwright sessions it "
             "reports `available: false` and the other tools work the same."
@@ -110,6 +122,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         env_file: str | None = None,
         python_executable: str | None = None,
         connect_timeout: float | None = None,
+        breakpoint_config: _ConfigArgument = _CONFIG_DEFAULT,
+        breakpoint_confirmation: _ConfigArgument = _CONFIG_DEFAULT,
     ) -> dict[str, Any]:
         """Create a new debug session.
 
@@ -134,6 +148,15 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
            neither `module` nor `script` is set, this is the default.
 
         Other parameters:
+          - `breakpoint_config`: restore a name from list_breakpoint_configs
+            before execution starts. Pass the same project `cwd` and
+            `breakpoint_lines=[]`. This can run saved conditions and log
+            expressions. Only select a trusted configuration. Edits are
+            saved to that name. Omit it for a session-only launch.
+          - `breakpoint_confirmation`: if the project changed or its identity
+            cannot be verified, inspect get_breakpoint_config first. Only
+            pass its data.confirmation after the user approves these saved
+            expressions for this project. Never retry automatically.
           - `cwd`: working directory for the launched process.  Relative
             `script`, `primary_file`, `test_file` and `env_file` paths,
             and relative `file` paths given to the breakpoint tools
@@ -185,6 +208,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             env_file=env_file,
             python_executable=python_executable,
             connect_timeout=connect_timeout,
+            breakpoint_config=breakpoint_config or None,
+            breakpoint_confirmation=breakpoint_confirmation or None,
         )
 
     @mcp.tool()
@@ -203,6 +228,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         script or module, primary_file and pid (null until debugpy reports
         it). The status values are the same as for get_status. Retry on
         "busy". Use get_status with the chosen session_id to inspect a stop.
+        If present, breakpoint_config names the selected configuration.
 
         Pass include_exited=True to also find programs that ended before
         you reconnected. Read their output with get_status and remove them
@@ -417,6 +443,55 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     # -----------------------------------------------------------------
     # Breakpoint management
     # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def save_breakpoint_config(session_id: str, name: str) -> dict[str, Any]:
+        """Save the current breakpoints under a new name and select it.
+
+        Requires an explicit project cwd at launch and source files inside it.
+        Saves requested lines, conditions, hit conditions, log messages and
+        exception filters. Further breakpoint edits update this name. An
+        existing name is never overwritten. To restore on a new run, use
+        create_session with the same cwd, breakpoint_config=name and
+        breakpoint_lines=[].
+        """
+        return await service.save_breakpoint_config(mgr, session_id, name)
+
+    @mcp.tool()
+    async def deselect_breakpoint_config(session_id: str) -> dict[str, Any]:
+        """Return to session-only edits. Keep live breakpoints, filters and any saved copy.
+
+        Use this before setting breakpoints outside the project or after
+        a saved name was deleted. Safe to call with no selection.
+        """
+        return await service.deselect_breakpoint_config(mgr, session_id)
+
+    @mcp.tool()
+    async def list_breakpoint_configs(cwd: str) -> dict[str, Any]:
+        """List saved breakpoint configuration names for this project cwd in data.names."""
+        return await service.list_breakpoint_configs(cwd)
+
+    @mcp.tool()
+    async def get_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:
+        """Inspect saved requests without running the program.
+
+        data.files maps relative paths to requested lines and options.
+        data.exception_filters holds the saved filters. If confirmation_required
+        is true, review the project and expressions with the user before
+        passing data.confirmation as breakpoint_confirmation to create_session.
+        A changed save or directory can invalidate the confirmation.
+        """
+        return await service.get_breakpoint_config(cwd, name)
+
+    @mcp.tool()
+    async def delete_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:
+        """Delete a saved name for this project cwd. Live breakpoints stay in place.
+
+        Sessions still using that name cannot save further edits to it.
+        Use deselect_breakpoint_config for session-only edits or
+        save_breakpoint_config to select a new name.
+        """
+        return await service.delete_breakpoint_config(cwd, name)
 
     @mcp.tool()
     async def add_breakpoints(

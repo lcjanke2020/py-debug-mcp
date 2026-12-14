@@ -103,6 +103,34 @@ class TestHealthCheckTool:
 
 class TestCreateSessionTool:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["null", "[]", "{}"])
+    async def test_breakpoint_config_is_a_literal_string(self, mock_manager, mock_session, name) -> None:
+        mock_manager.create_session.return_value = mock_session
+        async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+            result = await client.call_tool("create_session", {"cwd": "/project", "script": "app.py", "breakpoint_lines": [], "breakpoint_config": name})
+            assert not result.isError
+            assert mock_manager.create_session.call_args.kwargs["breakpoint_config"] == name
+
+    @pytest.mark.asyncio
+    async def test_null_config_arguments_are_omitted(self, mock_manager, mock_session) -> None:
+        mock_manager.create_session.return_value = mock_session
+        async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+            result = await client.call_tool(
+                "create_session",
+                {"script": "app.py", "breakpoint_lines": [1], "breakpoint_config": None, "breakpoint_confirmation": None},
+            )
+            assert not result.isError
+            assert mock_manager.create_session.call_args.kwargs["breakpoint_config"] is None
+            assert mock_manager.create_session.call_args.kwargs["breakpoint_confirmation"] is None
+
+    @pytest.mark.asyncio
+    async def test_empty_config_is_not_omission(self, mock_manager) -> None:
+        async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+            result = await client.call_tool("create_session", {"cwd": "/project", "script": "app.py", "breakpoint_lines": [1], "breakpoint_config": ""})
+            assert result.isError
+            mock_manager.create_session.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_create_session_success(
         self,
         mock_manager: MagicMock,
@@ -137,6 +165,8 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
+                breakpoint_confirmation=None,
             )
 
     @pytest.mark.asyncio
@@ -174,6 +204,8 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
+                breakpoint_confirmation=None,
             )
 
     @pytest.mark.asyncio
@@ -232,6 +264,8 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
+                breakpoint_confirmation=None,
             )
 
     @pytest.mark.asyncio
@@ -272,6 +306,8 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
+                breakpoint_confirmation=None,
             )
 
     @pytest.mark.asyncio
@@ -585,6 +621,11 @@ class TestToolListing:
                 "add_breakpoints",
                 "remove_breakpoints",
                 "list_breakpoints",
+                "save_breakpoint_config",
+                "deselect_breakpoint_config",
+                "list_breakpoint_configs",
+                "get_breakpoint_config",
+                "delete_breakpoint_config",
                 "set_exception_breakpoints",
                 "get_scopes",
                 "get_variables",

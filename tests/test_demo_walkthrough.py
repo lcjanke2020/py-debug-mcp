@@ -35,6 +35,7 @@ HELPERS_FILE = Path(demo_helpers.__file__).resolve()
 TEST_FILE = HELPERS_FILE.with_name("test_debugger_demo.py")
 HELPERS = str(HELPERS_FILE)
 TEST = str(TEST_FILE)
+PROJECT = str(TEST_FILE.parent)
 TEST_FUNCTION = "test_debugger_full_exercise"
 
 STATIONS = [f"STATION_{number}" for number in range(1, 11)]
@@ -168,7 +169,7 @@ class Debugger:
 
 
 @pytest.fixture
-def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_state: None) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
     """A real server, started with `OUTER_ENVIRONMENT`."""
     for name, value in OUTER_ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
@@ -206,7 +207,7 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
 
         assert await debugger.answer("health_check") == {"ok": True, "status": "running"}
 
-        environment = await debugger.call("check_environment", cwd=str(tmp_path), runner=[], python_executable=sys.executable)
+        environment = await debugger.call("check_environment", cwd=PROJECT, runner=[], python_executable=sys.executable)
         assert environment["python_executable"] == sys.executable
         assert environment["debugpy_version"]
         assert environment["temporary"] is False
@@ -218,17 +219,17 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         # settings: the demo file is in the repository, so pytest would read
         # `pyproject.toml` for it, whatever the working directory is.  Its own
         # settings ask for a report file, which shows at the end that pytest
-        # read them.  The name is relative to the working directory of the run.
+        # read them. Keep the report outside the demo source directory.
         own_settings = tmp_path / "pytest.ini"
         result_file = tmp_path / "result.xml"
-        own_settings.write_text(f"[pytest]\naddopts = --junit-xml={result_file.name}\n", encoding="utf-8")
+        own_settings.write_text(f'[pytest]\naddopts = --junit-xml="{result_file.as_posix()}"\n', encoding="utf-8")
         created = await debugger.answer(
             "create_session",
             module="pytest",
             primary_file=TEST,
             args=[TEST, "-p", "no:cacheprovider", "-c", str(own_settings)],
             env=dict.fromkeys(OUTER_ENVIRONMENT, ""),
-            cwd=str(tmp_path),
+            cwd=PROJECT,
             runner=[],
             python_executable=sys.executable,
             breakpoint_lines=station_lines,
@@ -464,8 +465,10 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert await debugger.evaluate("cross_file_check['score']") == "7.0"
         targets = (await debugger.call("goto_targets", file=HELPERS, line=step_target))["body"]["targets"]
         assert [target["line"] for target in targets] == [step_target]
+        assert await debugger.call("save_breakpoint_config", name="demo") == {"breakpoint_config": "demo"}
         removed = await debugger.call("remove_breakpoints", file=HELPERS, lines=[step_target, stack_depth])
         assert removed == {"breakpoints": {TEST: test_lines}, "results": []}
+        assert await debugger.answer("deselect_breakpoint_config") == {"ok": True}
         assert await debugger.call("list_breakpoints") == {"breakpoints": {TEST: test_lines}}
 
         # The end: the demo's own assertions pass, and the session can be closed.
@@ -480,6 +483,13 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert all(count in written for count in ('tests="1"', 'failures="0"', 'errors="0"', 'skipped="0"')), written
         assert await debugger.answer("terminate_session") == {"ok": True}
         assert "not found" in await debugger.error("get_status")
+        debugger.session_id = None
+        assert await debugger.call("list_breakpoint_configs", cwd=PROJECT) == {"names": ["demo"]}
+        saved = await debugger.call("get_breakpoint_config", cwd=PROJECT, name="demo")
+        assert set(saved["files"]) == {TEST_FILE.name}
+        assert sorted(map(int, saved["files"][TEST_FILE.name])) == sorted(test_lines)
+        assert await debugger.answer("delete_breakpoint_config", cwd=PROJECT, name="demo") == {"ok": True}
+        assert await debugger.call("list_breakpoint_configs", cwd=PROJECT) == {"names": []}
 
         # A tool that the walk does not use is a tool that the demo does not show.
         assert debugger.used == tools

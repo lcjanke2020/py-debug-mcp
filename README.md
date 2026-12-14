@@ -18,7 +18,7 @@ The server handles three responsibilities that every client would otherwise have
 
 1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
 2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
-3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 29 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 34 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
 
 ## Installation and Running
 
@@ -191,7 +191,7 @@ Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on t
 
 ## MCP Tools
 
-The server exposes 29 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 34 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
@@ -226,6 +226,48 @@ Use `continue_execution` with `state["thread_id"]` when ready. Discard old frame
 If the program finished while you were away, call `list_sessions(include_exited=True)` to recover its ID. By default, the list shows only live programs. Once you call `terminate_session`, the entry and its output are gone.
 
 All clients connected to the server can discover and control the same programs. Keep the endpoint private. Reconnecting never starts a second program or resumes one. Stopping the service ends its sessions. After a restart you need a new launch.
+
+### Reuse breakpoints after a restart
+
+By default, breakpoints last for one session. To save the [first session](#first-session) example, call `save_breakpoint_config` while paused, before terminating it. Choose a new name. The server saves the current breakpoints and updates that name whenever the debugger accepts a change.
+
+```python
+save_breakpoint_config(session_id=session, name="hello")
+add_breakpoints(session_id=session, lines=[1])
+remove_breakpoints(session_id=session, lines=[2])
+terminate_session(session_id=session)
+```
+
+On the next run, even after restarting the service, use the same project working directory. Select the name explicitly and pass an empty list for the initial lines. The server restores all files and exception filters before allowing the program to run.
+
+```python
+project = "/path/to/example"
+list_breakpoint_configs(cwd=project)["data"]["names"]  # includes "hello"
+created = create_session(cwd=project, script="hello.py", breakpoint_config="hello", breakpoint_lines=[])
+session = created["session_id"]
+wait_for_stopped(session_id=session)["data"]["line"]  # 1
+terminate_session(session_id=session)
+delete_breakpoint_config(cwd=project, name="hello")
+```
+
+- **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages and exception filters. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
+- **Changed files.** Check `created["data"]["results"]` for each requested line. A missing source file may be unverified and a line may move to nearby code. The saved request stays at the original line until you edit it.
+- **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths before launch and again during debugger setup. Only use wrappers that see the same project at the same paths. The server checks the directory's filesystem identifier on Linux or its creation time and file ID where available on macOS and Windows. These checks cannot distinguish changes made within the same directory, such as switching branches.
+- **Stop saving edits.** `list_sessions` shows the selected `breakpoint_config`. Call `deselect_breakpoint_config(session_id=session)` to return to session-only edits with all live breakpoints and filters intact. This leaves the saved copy unchanged. Deselect before adding breakpoints in libraries outside the project.
+- **Editing and clearing.** Use `remove_breakpoints` to clear lines and `set_exception_breakpoints(filters=[])` with the session ID to clear filters. Deleting a configuration leaves live breakpoints and selections alone. If another session changed or deleted the name, or a write fails, the tool reports that the edit took effect in the debugger but was not saved. Deselect to continue locally or use `save_breakpoint_config` with a new name to keep your version.
+
+**Only restore configurations you trust.** Conditions and log expressions can execute Python. All clients of the service share its saved configurations. Avoid secrets in expressions and messages. The server keeps them in plain text in `py-debug-mcp/breakpoints.sqlite3` under `$XDG_STATE_HOME` (default `~/.local/state`) on Linux, `~/Library/Application Support` on macOS, or `%LOCALAPPDATA%` on Windows. The state directory must be outside the project.
+
+#### Confirm a restore after a directory change
+
+If you replace the project directory or the server cannot identify it reliably, the server stops before launching Python. Some filesystems report a different ID after a remount, which also requires confirmation. Inspect the saved requests without running them.
+
+```python
+saved = get_breakpoint_config(cwd=project, name="hello")["data"]
+print(saved["files"], saved["exception_filters"], saved["confirmation_required"])
+```
+
+Review the relative paths, lines and expressions against the current project. Only if you approve them for this run, retry the launch with `breakpoint_confirmation=saved["confirmation"]` in addition to `breakpoint_config="hello"` and `breakpoint_lines=[]`. A changed save invalidates the confirmation. Never retry automatically. Confirmation leaves all source path checks in place. The first saved edit records the current directory identity. If the filesystem supplies no stable identity, each restore needs confirmation.
 
 ### What `wait_for_stopped` returns
 
@@ -271,11 +313,13 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 ├── CHANGELOG.md                Changes to the tool contract
 ├── src/py_debug_mcp/
 │   ├── server/                 Server package
+│   │   ├── breakpoint_store.py Project-scoped saved breakpoints
 │   │   ├── mcp_app.py          MCP server and tool definitions (FastMCP)
+│   │   ├── project_identity.py Directory checks for saved breakpoints
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo covering all 29 tools
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 34 tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target
@@ -289,6 +333,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
     ├── conftest.py             Shared fixtures
     ├── server_process.py       Starts the real server as a subprocess
     ├── test_bp_markers.py      Marker lookup tests
+    ├── test_breakpoint_store.py  Saved requests, project isolation and storage failures
     ├── test_check_dist.py      Release-artifact check tests
     ├── test_dap_client.py      DAP framing and read-deadline tests
     ├── test_debug_session.py   Session paths, breakpoint answers and stop results
@@ -299,6 +344,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
     ├── test_mcp_server.py      MCP tool tests (in-memory transport)
     ├── test_output_tail.py     Bounded debuggee-output buffer tests
     ├── test_page_inspector.py  Playwright graceful-degradation tests
+    ├── test_reconnect.py       Recover live pauses and restore breakpoints after a restart
     ├── test_server_shutdown.py Signal handling of a real server process
     ├── test_service.py         Service layer tests
     └── test_session_startup.py Connect-timeout and startup-cleanup tests
@@ -409,7 +455,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 ## Tested Platforms
 
 - **Ubuntu Linux** (aarch64): confirmed working (on x86_64, GitHub Actions CI runs the test suite, including a smoke test against a real `debugpy` session)
-- macOS and other POSIX platforms: expected to work (pipe draining accounts for smaller macOS pipe buffers), not regularly tested in CI
+- macOS and Windows run the saved breakpoint storage and project identity tests in CI. The full debugger suite runs on Linux.
 
 ## License
 

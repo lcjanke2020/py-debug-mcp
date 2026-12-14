@@ -1,4 +1,4 @@
-"""A fresh MCP connection can recover a live pause on the same server."""
+"""Recover a live pause on the same server or breakpoints on a fresh one."""
 
 import asyncio
 import sys
@@ -8,6 +8,8 @@ from typing import Any, TYPE_CHECKING
 import pytest
 from mcp import ClientSession
 from mcp.client.sse import sse_client
+
+from tests.server_process import running_server
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -26,6 +28,120 @@ async def _call(client: ClientSession, tool: str, **options: Any) -> dict[str, A
     assert result.structuredContent is not None
     assert result.structuredContent["ok"]
     return result.structuredContent
+
+
+@pytest.mark.asyncio
+async def test_restore_before_the_first_line_after_server_restart(tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    script = project / "app.py"
+    helper = project / "helper.py"
+    removed = project / "removed.py"
+    changed = project / "changed.py"
+    script.write_text("import helper\nprint(helper.n)\nraise ValueError('end')\n", encoding="utf-8")
+    helper.write_text("n = 42\nprint(n)\n", encoding="utf-8")
+    removed.write_text("x = 1\n", encoding="utf-8")
+    changed.write_text("x = 1\nx += 1\n", encoding="utf-8")
+    launch = {"cwd": str(project), "script": script.name, "python_executable": sys.executable}
+
+    with running_server(tmp_path) as (_, port):
+        async with asyncio.timeout(60), _connect(port) as client:
+            first = (await _call(client, "create_session", **launch, breakpoint_lines=[1, 2]))["session_id"]
+            assert (await _call(client, "wait_for_stopped", session_id=first, timeout=15))["data"]["line"] == 1
+            await _call(client, "save_breakpoint_config", session_id=first, name="imports")
+            assert (await _call(client, "list_sessions"))["data"]["sessions"][0]["breakpoint_config"] == "imports"
+            await _call(client, "remove_breakpoints", session_id=first, lines=[2])
+            await _call(
+                client,
+                "add_breakpoints",
+                session_id=first,
+                file=helper.name,
+                lines=[1, 2],
+                conditions={"1": "__name__ == 'helper'"},
+                hit_conditions={"1": "1"},
+                log_messages={"2": "value={n}"},
+            )
+            await _call(client, "add_breakpoints", session_id=first, file=removed.name, lines=[1])
+            await _call(client, "add_breakpoints", session_id=first, file=changed.name, lines=[2])
+            await _call(client, "set_exception_breakpoints", session_id=first, filters=["uncaught"])
+            await _call(client, "add_watch", session_id=first, expression="1 + 1")
+            if sys.platform == "win32":
+                await _call(client, "terminate_session", session_id=first)
+
+    removed.unlink()
+    changed.write_text("x = 1\n# moved\nx += 1\n", encoding="utf-8")
+    with running_server(tmp_path) as (_, port):
+        async with asyncio.timeout(60), _connect(port) as client:
+            assert (await _call(client, "list_sessions", include_exited=True))["data"]["sessions"] == []
+            assert (await _call(client, "list_breakpoint_configs", cwd=str(project)))["data"]["names"] == ["imports"]
+            saved = (await _call(client, "get_breakpoint_config", cwd=str(project), name="imports"))["data"]
+            assert saved["files"]["helper.py"]["1"] == {"condition": "__name__ == 'helper'", "hitCondition": "1"}
+            assert saved["exception_filters"] == ["uncaught"]
+            approval = {"breakpoint_confirmation": saved["confirmation"]} if saved["confirmation_required"] else {}
+            created = await _call(client, "create_session", **launch, breakpoint_lines=[], breakpoint_config="imports", **approval)
+            second = created["session_id"]
+            assert second != first
+            data = created["data"]
+            assert data["breakpoint_config"] == "imports"
+            assert (await _call(client, "list_sessions"))["data"]["sessions"][0]["breakpoint_config"] == "imports"
+            assert data["breakpoints"] == {str(script): [1], str(helper): [1, 2], str(removed): [1], str(changed): [2]}
+            answers = {(r["file"], r["line"]): r for r in data["results"]}
+            assert answers[str(removed), 1]["verified"] is False
+            assert answers[str(changed), 2]["bound_line"] == 1
+            assert (await _call(client, "list_watches", session_id=second))["data"]["watches"] == []
+            for file, line, reason in [(script, 1, "breakpoint"), (helper, 1, "breakpoint"), (script, 3, "exception")]:
+                stop = (await _call(client, "wait_for_stopped", session_id=second, timeout=15))["data"]
+                assert (stop["file"], stop["line"], stop["reason"]) == (str(file), line, reason)
+                await _call(client, "continue_execution", session_id=second, thread_id=stop["thread_id"])
+            assert (await _call(client, "wait_for_stopped", session_id=second, timeout=15))["data"]["status"] == "exited"
+            assert "value=42" in (await _call(client, "get_status", session_id=second))["data"]["debugger_output"]
+            await _call(client, "terminate_session", session_id=second)
+            await _call(client, "delete_breakpoint_config", cwd=str(project), name="imports")
+            assert (await _call(client, "list_breakpoint_configs", cwd=str(project)))["data"]["names"] == []
+
+
+@pytest.mark.asyncio
+async def test_confirm_restore_for_a_replacement_project(tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    script = project / "app.py"
+    script.write_text("x = 1\nprint(x)\n", encoding="utf-8")
+    launch = {"cwd": str(project), "script": script.name, "python_executable": sys.executable}
+    with running_server(tmp_path) as (_, port):
+        async with asyncio.timeout(60), _connect(port) as client:
+            session = (await _call(client, "create_session", **launch, breakpoint_lines=[1]))["session_id"]
+            await _call(client, "wait_for_stopped", session_id=session, timeout=15)
+            await _call(client, "add_breakpoints", session_id=session, lines=[2], conditions={"2": "x == 42"})
+            await _call(client, "remove_breakpoints", session_id=session, lines=[1])
+            await _call(client, "save_breakpoint_config", session_id=session, name="conditional")
+            previous = (await _call(client, "get_breakpoint_config", cwd=str(project), name="conditional"))["data"]
+            await _call(client, "terminate_session", session_id=session)
+
+            project.rename(tmp_path / "original")
+            project.mkdir()
+            script.write_text("x = 42\nprint(x)\n", encoding="utf-8")
+            restore = {**launch, "breakpoint_lines": [], "breakpoint_config": "conditional"}
+            for options in (restore, {**restore, "breakpoint_confirmation": previous["confirmation"]}):
+                denied = await client.call_tool("create_session", options)
+                assert denied.isError
+                assert "get_breakpoint_config" in getattr(denied.content[0], "text", "")
+            assert (await _call(client, "list_sessions", include_exited=True))["data"]["sessions"] == []
+            saved = (await _call(client, "get_breakpoint_config", cwd=str(project), name="conditional"))["data"]
+            assert saved["confirmation_required"]
+            assert saved["files"] == {"app.py": {"2": {"condition": "x == 42"}}}
+            created = await _call(client, "create_session", **restore, breakpoint_confirmation=saved["confirmation"])
+            restored = created["session_id"]
+            assert (await _call(client, "wait_for_stopped", session_id=restored, timeout=15))["data"]["line"] == 2
+            await _call(client, "delete_breakpoint_config", cwd=str(project), name="conditional")
+            await _call(client, "deselect_breakpoint_config", session_id=restored)
+            assert "breakpoint_config" not in (await _call(client, "list_sessions"))["data"]["sessions"][0]
+            library = tmp_path / "library.py"
+            library.write_text("n = 1\n", encoding="utf-8")
+            edited = await _call(client, "add_breakpoints", session_id=restored, file=str(library), lines=[1])
+            assert edited["data"]["breakpoints"] == {str(script): [2], str(library): [1]}
+            assert edited["data"]["results"][0]["verified"]
+            assert (await _call(client, "list_breakpoint_configs", cwd=str(project)))["data"]["names"] == []
+            await _call(client, "terminate_session", session_id=restored)
 
 
 async def _read_pause(client: ClientSession, session_id: str, frame_id: int) -> tuple[int, str, dict[str, Any]]:

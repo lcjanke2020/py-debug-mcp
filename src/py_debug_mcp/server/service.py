@@ -13,6 +13,8 @@ import logging
 import threading
 from typing import Any, TYPE_CHECKING
 
+from py_debug_mcp.server import breakpoint_store
+
 if TYPE_CHECKING:
     from py_debug_mcp.server.session_manager import DebugSession, SessionManager
 
@@ -68,6 +70,8 @@ async def create_session(
     env_file: str | None = None,
     python_executable: str | None = None,
     connect_timeout: float | None = None,
+    breakpoint_config: str | None = None,
+    breakpoint_confirmation: str | None = None,
 ) -> dict[str, Any]:
     """Create a new debug session (launches debugpy, connects DAP, sets breakpoints).
 
@@ -103,6 +107,8 @@ async def create_session(
         env_file=env_file,
         python_executable=python_executable,
         connect_timeout=connect_timeout,
+        breakpoint_config=breakpoint_config,
+        breakpoint_confirmation=breakpoint_confirmation,
     )
     return {"ok": True, "session_id": session.session_id, "data": session.startup_breakpoints()}
 
@@ -261,6 +267,41 @@ async def evaluate(
 # ---------------------------------------------------------------------------
 # Breakpoint management
 # ---------------------------------------------------------------------------
+
+
+async def save_breakpoint_config(manager: SessionManager, session_id: str, name: str) -> dict[str, Any]:
+    """Create a named configuration from this session and select it."""
+    session = _require_session(manager, session_id)
+    await asyncio.to_thread(session.save_breakpoint_config, name)
+    return {"ok": True, "data": {"breakpoint_config": name}}
+
+
+async def deselect_breakpoint_config(manager: SessionManager, session_id: str) -> dict[str, Any]:
+    """Stop saving edits in this session without changing the saved configuration."""
+    session = _require_session(manager, session_id)
+    await asyncio.to_thread(session.deselect_breakpoint_config)
+    return {"ok": True}
+
+
+async def list_breakpoint_configs(cwd: str) -> dict[str, Any]:
+    """List configuration names without reading their expressions."""
+    names = await asyncio.to_thread(breakpoint_store.list_configs, cwd)
+    return {"ok": True, "data": {"names": names}}
+
+
+async def get_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:
+    """Read a named configuration and check its project identity."""
+
+    def inspect() -> dict[str, Any]:
+        return breakpoint_store.BreakpointConfig(cwd, name).inspect()
+
+    return {"ok": True, "data": await asyncio.to_thread(inspect)}
+
+
+async def delete_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:
+    """Delete a saved configuration without changing any running program."""
+    await asyncio.to_thread(breakpoint_store.delete_config, cwd, name)
+    return {"ok": True}
 
 
 async def add_breakpoints(
