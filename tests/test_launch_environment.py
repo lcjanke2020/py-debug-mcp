@@ -276,6 +276,23 @@ def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: py
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_probe_permission_error_does_not_wait_for_live_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = launch_environment.LaunchEnvironment().start([sys.executable, "-c", "import time; time.sleep(8)"], probe=True)
+    try:
+        monkeypatch.setattr(launch_environment.LaunchEnvironment, "start", Mock(return_value=process))
+        monkeypatch.setattr(os, "killpg", Mock(side_effect=PermissionError("signal denied")))
+        with pytest.raises(PermissionError, match="signal denied"):
+            check_environment(runner=[], python_executable=sys.executable, connect_timeout=0.1)
+        assert process.poll() is None, "check_environment waited until the runner exited"
+        for pipe in (process.stdout, process.stderr):
+            assert pipe is not None
+            assert pipe.closed
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 def test_exited_wrapper_with_detached_pipe_holder_preserves_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     killpg = os.killpg
     rejected = []
