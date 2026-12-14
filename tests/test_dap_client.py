@@ -428,6 +428,23 @@ class TestWaitUntilPaused:
 
 
 class TestCurrentStop:
+    def test_a_reset_during_a_request_invalidates_the_stop(self) -> None:
+        sock = Mock(spec=socket.socket)
+        sock.recv.side_effect = [_stopped(), BlockingIOError, ConnectionResetError]
+        client = DAPClient()
+        client.sock = sock
+        assert client.wait_until_paused(0)
+        with pytest.raises(ConnectionResetError):
+            client.wait_for_response(1, timeout=2)
+        assert client.current_stop is None
+        assert client.execution_state == "disconnected"
+
+    def test_a_late_continued_event_cannot_revive_an_exited_program(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame({"type": "event", "event": "terminated"}) + _continued())
+        assert client.wait_for_event("continued", timeout=2)
+        assert client.execution_state == "exited"
+
     def test_disconnect_invalidates_the_stop(self, wired) -> None:
         client, peer = wired
         peer.sendall(_stopped())

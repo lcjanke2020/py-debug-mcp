@@ -371,6 +371,17 @@ class TestStatus:
         assert session.get_status()["status"] == "exited"
         dap.stack_trace.assert_not_called()
 
+    def test_termination_takes_precedence_over_a_busy_connection(self, session: DebugSession, dap: MagicMock) -> None:
+        def during_stack_request(_thread_id: int) -> None:
+            session.terminate()
+            assert session.get_status()["status"] == "exited"
+            summary = session.summary(include_exited=True)
+            assert summary is not None
+            assert summary["status"] == "exited"
+
+        dap.stack_trace.side_effect = during_stack_request
+        session.get_stack_trace(1)
+
     def test_debugger_output_is_reported_while_the_program_runs(self, session: DebugSession, dap: MagicMock) -> None:
         dap.output.return_value = "x" * 2500 + "n=3\n"
 
@@ -417,6 +428,25 @@ class TestStatus:
 
 
 class TestWaitForStopped:
+    def test_disconnected_adapter_is_not_a_timeout(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.execution_state = "disconnected"
+        dap.wait_for_any_event.return_value = None
+        with pytest.raises(ConnectionError, match="DAP connection closed"):
+            session.wait_for_stopped(timeout=0)
+
+    def test_cancel_during_lock_acquisition_leaves_the_event_queued(self, session: DebugSession, dap: MagicMock) -> None:
+        cancel = threading.Event()
+
+        def acquire(**_kwargs: Any) -> bool:
+            cancel.set()
+            return True
+
+        with patch.object(session, "_dap_lock") as lock:
+            lock.acquire.side_effect = acquire
+            assert session.wait_for_stopped(timeout=10, cancel=cancel) == {"status": "timeout"}
+            lock.release.assert_called_once()
+        dap.wait_for_any_event.assert_not_called()
+
     @pytest.mark.parametrize("late", [True, False])
     def test_short_wait_checks_the_deadline_before_collecting_a_stop(self, session: DebugSession, dap: MagicMock, project: Path, late: bool) -> None:
         dap.wait_for_any_event.return_value = None
