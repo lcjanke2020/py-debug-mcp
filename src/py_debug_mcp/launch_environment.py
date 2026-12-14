@@ -82,7 +82,15 @@ def _stop_probe(process: subprocess.Popen[bytes]) -> None:
         # unreaped so its group ID cannot be reused before the final signal.
         # Descendants may have their own pipes, so EOF cannot prove exit.
         with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except PermissionError:
+                # Darwin can reject even the first signal to a group whose
+                # only member is an exited leader. Once reaped, do not signal
+                # its group again: the ID could be reused.
+                if process.poll() is None:
+                    raise
+                return
             if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
                 deadline = time.monotonic() + 1
                 while time.monotonic() < deadline:

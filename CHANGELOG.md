@@ -4,7 +4,7 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
-## Unreleased
+## 0.1.2
 
 ### Saved breakpoints
 
@@ -22,6 +22,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ### Launching Python
 
+- **Fixed on macOS.** An environment check whose wrapper exits while a detached child keeps its output pipes open now reports the requested timeout instead of a process-group permission error.
 - **Breaking for callers relying on automatic sync.** `create_session` reuses an existing project `.venv` as installed. Otherwise uv builds an isolated environment. Prepare the project's environment separately to update it, or pass the old `runner=["uv", "run", "--"]` explicitly.
 - **Changed interpreter selection.** An explicit `python_executable` runs directly when no runner is supplied. With `runner=[]` and no interpreter, each PATH directory is checked for `python` and then `python3`. Local launches now exclude the server's virtual environment from the inherited PATH. If you relied on it, set `python_executable` explicitly.
 - **Local launches use the server's debugpy.** Nonempty custom runners keep their previous `-m debugpy` invocation. A missing debugger now comes with a suggested fix.
@@ -39,6 +40,15 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 - The examples of station 6 key the options of a line by its number, as the tool expects. They had the placeholder name in quotes, which the tool rejects.
 - Station 3 steps into the helper before it sets the breakpoint there. A step that lands on a line with a breakpoint is reported as a breakpoint stop, so the old order did not show the step.
 - The instructions now also list the `BP:STATION_3_CALL` marker, and say how to try `pause` and how to read the exception at an exception stop.
+
+### Known limitations
+
+- Stopping with an SSE client connected can log an ASGI traceback even though cleanup succeeds ([#8](https://github.com/lcjanke2020/py-debug-mcp/issues/8)).
+- Shutdown waits at most 45 seconds for a session that is starting. A longer launch can leave its program running ([#9](https://github.com/lcjanke2020/py-debug-mcp/issues/9)).
+- `set_variable` can report success when debugpy rejected the value expression. Read the returned value and verify the variable before continuing ([#10](https://github.com/lcjanke2020/py-debug-mcp/issues/10)).
+- `goto` can end a program that treats warnings as errors when the jump crosses unassigned local variables ([#12](https://github.com/lcjanke2020/py-debug-mcp/issues/12)).
+
+These issues remain open for separate fixes; this release adds interpreter selection, session recovery, saved breakpoints and the macOS timeout correction above.
 
 ## 0.1.1
 

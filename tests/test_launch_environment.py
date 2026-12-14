@@ -7,8 +7,10 @@ import subprocess
 import sys
 import time
 import venv
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import debugpy  # noqa: T100 - compare the launched debugger with the installed package
 import pytest
@@ -248,6 +250,41 @@ def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
     (tmp_path / "python").symlink_to(sys.executable)
     with pytest.raises(RuntimeError, match="No python or python3 on PATH"):
         check_environment(cwd=str(tmp_path), runner=[], env={"PATH": path})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("returncode", [None, 0])
+def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: pytest.MonkeyPatch, returncode: int | None) -> None:
+    process = Mock(spec=subprocess.Popen, pid=123, poll=Mock(return_value=returncode))
+    killpg = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(os, "killpg", killpg)
+    if returncode is None:
+        with pytest.raises(PermissionError):
+            launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
+    else:
+        launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
+    killpg.assert_called_once_with(process.pid, signal.SIGTERM)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_exited_wrapper_with_detached_pipe_holder_preserves_timeout(tmp_path: Path) -> None:
+    child_pid = tmp_path / "child.pid"
+    wrapper = (
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+        f"Path({str(child_pid)!r}).write_text(str(child.pid))\n"
+        "sys.exit(subprocess.run(sys.argv[1:]).returncode)\n"
+    )
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="connect_timeout"):
+            check_environment(runner=[sys.executable, "-c", wrapper], python_executable=sys.executable, connect_timeout=2)
+        assert time.monotonic() - start < 5, "timeout waited for the detached pipe holder"
+    finally:
+        if child_pid.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(child_pid.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
