@@ -450,6 +450,15 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         return await service.save_breakpoint_config(mgr, session_id, name)
 
     @mcp.tool()
+    async def deselect_breakpoint_config(session_id: str) -> dict[str, Any]:
+        """Return to session-only edits. Keep live breakpoints, filters and any saved copy.
+
+        Use this before setting breakpoints outside the project or after
+        a saved name was deleted. Safe to call with no selection.
+        """
+        return await service.deselect_breakpoint_config(mgr, session_id)
+
+    @mcp.tool()
     async def list_breakpoint_configs(cwd: str) -> dict[str, Any]:
         """List saved breakpoint configuration names for this project cwd in data.names."""
         return await service.list_breakpoint_configs(cwd)
@@ -471,7 +480,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         """Delete a saved name for this project cwd. Live breakpoints stay in place.
 
         Sessions still using that name cannot save further edits to it.
-        Use save_breakpoint_config to select a new name.
+        Use deselect_breakpoint_config for session-only edits or
+        save_breakpoint_config to select a new name.
         """
         return await service.delete_breakpoint_config(cwd, name)
 

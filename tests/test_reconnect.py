@@ -130,8 +130,18 @@ async def test_confirm_restore_for_a_replacement_project(tmp_path, isolated_stat
             assert saved["confirmation_required"]
             assert saved["files"] == {"app.py": {"2": {"condition": "x == 42"}}}
             created = await _call(client, "create_session", **restore, breakpoint_confirmation=saved["confirmation"])
-            assert (await _call(client, "wait_for_stopped", session_id=created["session_id"], timeout=15))["data"]["line"] == 2
-            await _call(client, "terminate_session", session_id=created["session_id"])
+            restored = created["session_id"]
+            assert (await _call(client, "wait_for_stopped", session_id=restored, timeout=15))["data"]["line"] == 2
+            await _call(client, "delete_breakpoint_config", cwd=str(project), name="conditional")
+            await _call(client, "deselect_breakpoint_config", session_id=restored)
+            assert "breakpoint_config" not in (await _call(client, "list_sessions"))["data"]["sessions"][0]
+            library = tmp_path / "library.py"
+            library.write_text("n = 1\n", encoding="utf-8")
+            edited = await _call(client, "add_breakpoints", session_id=restored, file=str(library), lines=[1])
+            assert edited["data"]["breakpoints"] == {str(script): [2], str(library): [1]}
+            assert edited["data"]["results"][0]["verified"]
+            assert (await _call(client, "list_breakpoint_configs", cwd=str(project)))["data"]["names"] == []
+            await _call(client, "terminate_session", session_id=restored)
 
 
 async def _read_pause(client: ClientSession, session_id: str, frame_id: int) -> tuple[int, str, dict[str, Any]]:

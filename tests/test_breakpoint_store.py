@@ -384,6 +384,27 @@ def test_conflicting_edit_and_deletion_never_overwrite_newer_saves(session: Debu
     assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3, 8]}
 
 
+def test_deselect_keeps_live_state_and_stops_saving_edits(session, project, dap) -> None:
+    session.add_breakpoints([7], {7: {"condition": "flag"}})
+    session.set_exception_breakpoints(["uncaught"])
+    session.save_breakpoint_config("example")
+    dap.reset_mock()
+    session.deselect_breakpoint_config()
+    session.deselect_breakpoint_config()
+    assert dap.method_calls == []
+    assert session.list_breakpoints() == {str(project / "app.py"): [3, 7]}
+    session.remove_breakpoints([3])
+    dap.set_breakpoints.assert_called_once_with(str(project / "app.py"), [7], breakpoint_options={7: {"condition": "flag"}})
+    session.save_breakpoint_config("copy")
+    assert breakpoint_store.BreakpointConfig(str(project), "copy").inspect()["exception_filters"] == ["uncaught"]
+    session.deselect_breakpoint_config()
+    session.add_breakpoints([1], file="../library.py")
+    session.set_exception_breakpoints([])
+    assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3, 7]}
+    assert _restore(project, "copy").list_breakpoints() == {str(project / "app.py"): [7]}
+    dap.set_exception_breakpoints.assert_called_with(["uncaught"])
+
+
 def test_storage_failure_distinguishes_live_and_saved_state(session: DebugSession, project: Path) -> None:
     session.save_breakpoint_config("example")
     with patch.object(sqlite3, "connect", side_effect=sqlite3.OperationalError("read-only")):

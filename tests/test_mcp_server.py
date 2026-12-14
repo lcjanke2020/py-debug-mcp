@@ -610,6 +610,7 @@ class TestToolListing:
                 "remove_breakpoints",
                 "list_breakpoints",
                 "save_breakpoint_config",
+                "deselect_breakpoint_config",
                 "list_breakpoint_configs",
                 "get_breakpoint_config",
                 "delete_breakpoint_config",

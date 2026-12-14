@@ -554,6 +554,11 @@ class DebugSession:
             selection.save(self._breakpoints_by_file, self._options_by_file, self._exception_filters)
             self._selection = selection
 
+    def deselect_breakpoint_config(self) -> None:
+        """Keep the live debugger state and make further edits session-only."""
+        with self._dap_lock:
+            self._selection = None
+
     def _save_changes(self) -> None:
         if self._selection is None:
             return
@@ -819,6 +824,7 @@ class DebugSession:
             state = "exited"
         if state == "exited" and not include_exited:
             return None
+        selection = self._selection
         return {
             "session_id": self.session_id,
             "status": state,
@@ -827,7 +833,7 @@ class DebugSession:
             "primary_file": self.test_file,
             "script": self._config.script,
             "module": self._config.module,
-            **({"breakpoint_config": self._selection.name} if self._selection else {}),
+            **({"breakpoint_config": selection.name} if selection else {}),
         }
 
     def get_status(self) -> dict[str, Any]:

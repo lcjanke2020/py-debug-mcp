@@ -468,6 +468,7 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert await debugger.call("save_breakpoint_config", name="demo") == {"breakpoint_config": "demo"}
         removed = await debugger.call("remove_breakpoints", file=HELPERS, lines=[step_target, stack_depth])
         assert removed == {"breakpoints": {TEST: test_lines}, "results": []}
+        assert await debugger.answer("deselect_breakpoint_config") == {"ok": True}
         assert await debugger.call("list_breakpoints") == {"breakpoints": {TEST: test_lines}}
 
         # The end: the demo's own assertions pass, and the session can be closed.

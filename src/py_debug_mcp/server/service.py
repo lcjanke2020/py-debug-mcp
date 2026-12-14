@@ -276,6 +276,13 @@ async def save_breakpoint_config(manager: SessionManager, session_id: str, name:
     return {"ok": True, "data": {"breakpoint_config": name}}
 
 
+async def deselect_breakpoint_config(manager: SessionManager, session_id: str) -> dict[str, Any]:
+    """Stop saving edits in this session without changing the saved configuration."""
+    session = _require_session(manager, session_id)
+    await asyncio.to_thread(session.deselect_breakpoint_config)
+    return {"ok": True}
+
+
 async def list_breakpoint_configs(cwd: str) -> dict[str, Any]:
     """List configuration names without reading their expressions."""
     names = await asyncio.to_thread(breakpoint_store.list_configs, cwd)

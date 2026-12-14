@@ -41,7 +41,7 @@ from raw MCP tool schemas:
 
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
-> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (33 registered
+> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (34 registered
 > tools). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
@@ -143,7 +143,7 @@ flowchart LR
     Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
 ```
 
-- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 33 debugging tools.
+- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 34 debugging tools.
 - **SessionManager** (`py_debug_mcp.server.session_manager`) owns active debug sessions and their subprocesses.
 - **DebugSession** wraps a single `debugpy` subprocess plus its DAP TCP connection.
 - **Service layer** (`py_debug_mcp.server.service`) bridges MCP tool calls to the session manager.
@@ -275,6 +275,10 @@ same `cwd`, `breakpoint_config=name` and `breakpoint_lines=[]` to
 across files for moved or unverified lines. Watches and process state
 end with the session. Use `delete_breakpoint_config(cwd, name)` to
 remove a save. Omit `breakpoint_config` to keep a new run session-only.
+To stop saving edits in a live session, call
+`deselect_breakpoint_config(session_id)`. This keeps the live breakpoints,
+filters and saved copy intact. Deselect before setting breakpoints outside
+the project or to continue locally after deleting the selected name.
 
 If the project directory changed or its identity is uncertain, call
 `get_breakpoint_config(cwd, name)`. Inspect `data.files` and
@@ -388,7 +392,7 @@ for detailed troubleshooting including:
 - MCP config errors (`invalid_union`)
 - Breakpoints not firing or binding to a different line
 - Stale sessions
-- MCP handshake failures after server restart (`-33602`)
+- MCP handshake failures after server restart (`-34602`)
 - Headed and headless Playwright display / `XAUTHORITY` issues
 - Full cleanup commands
 
@@ -399,5 +403,5 @@ for detailed troubleshooting including:
 Use these sources, in this order:
 
 1. **Live MCP tool docs** in the agent runtime: best source for exact parameters and return shapes.
-2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 33 registered tools and their docstrings.
+2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 34 registered tools and their docstrings.
 3. **`CHANGELOG.md`**: breaking and additive changes to tool behavior.
