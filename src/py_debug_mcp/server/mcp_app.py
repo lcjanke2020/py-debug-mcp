@@ -51,6 +51,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             "Use these tools to launch any Python program (test files, scripts, "
             "or `python -m module` invocations) under debugpy, set breakpoints, "
             "step through code, evaluate expressions, and inspect runtime state. "
+            "After a reconnect, use list_sessions and get_status to find an existing pause. "
             "When debugging a Playwright test, `get_page_state` additionally "
             "exposes the live browser page; for non-Playwright sessions it "
             "reports `available: false` and the other tools work the same."
@@ -195,11 +196,38 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         )
 
     @mcp.tool()
-    async def get_status(session_id: str) -> dict[str, Any]:
-        """Get the status of a debug session including subprocess health.
+    async def list_sessions(include_exited: bool = False) -> dict[str, Any]:
+        """Find live programs on this server, including after reconnecting.
 
-        Returns whether the process is alive, and on exit includes
-        return code, stdout, and stderr.
+        Each entry in `data.sessions` gives the session_id, status, cwd,
+        script or module, primary_file and pid (null until debugpy reports
+        it). The status values are the same as for get_status. Retry on
+        "busy". Use get_status with the chosen session_id to inspect a stop.
+
+        Pass include_exited=True to also find programs that ended before
+        you reconnected. Read their output with get_status and remove them
+        with terminate_session. Listing never launches or resumes a program.
+        """
+        return await service.list_sessions(mgr, include_exited=include_exited)
+
+    @mcp.tool()
+    async def get_status(session_id: str) -> dict[str, Any]:
+        """Inspect the current state, including a stop already reported by wait_for_stopped.
+
+        `data.status` is one of "running", "stopped", "exited", "busy",
+        "partial" or "disconnected".
+
+        Only "stopped" includes reason, file, line, function, thread_id,
+        frame_id and primary_frame_id as in wait_for_stopped. Reading
+        status leaves any pending stop available. It does not evaluate
+        watches or disable Playwright timeouts.
+
+        "busy" means another operation is in progress. Retry get_status.
+        "partial" means only some threads resumed. "disconnected" means
+        the server lost its debugger connection.
+
+        `alive` reports subprocess health. Once the subprocess exits,
+        the result includes return_code and any captured stdout and stderr.
 
         `debugger_output` holds the end of what the debugger itself
         reported, when there is any.  Logpoint messages arrive there and
@@ -231,20 +259,24 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         - `"exited"`: the program has ended.  `return_code` is its exit
           code, or null if the process had not finished yet; `get_status`
           has the output.  Every later call returns this at once.
-        - `"timeout"`: neither happened within `timeout` seconds; the
-          program is still running.  Call this again to keep waiting, or
-          `pause` to interrupt the program.  `continue_execution` and the
-          step tools fail while the program is running.
+        - `"timeout"`: the wait did not collect a stop or observe an exit
+          before its deadline.
+          Each stop is reported once. Use `get_status` to check for a
+          pause that was already reported, including after reconnecting.
+          If running, wait again or use `pause` to interrupt the program.
 
-        A `timeout` of 0 does not wait: it reports a stop or an exit that
-        has already happened, and `"timeout"` otherwise.
+        A `timeout` of 0 checks for a pending stop or an exit without waiting.
+        If another call is using the debugger connection, the check returns
+        `"timeout"` and leaves any stop pending. Retry when that call finishes.
 
         Call this after every request that sets the program running again.
-        A stop that was not collected before the next `continue_execution`
-        or step is dropped and is not reported by a later call.
+        When a thread resumes, the debugger discards that thread's
+        uncollected stop. If another thread stays paused, you can still
+        collect its stop.
 
-        If watch expressions are configured, their values in the stopped
-        frame are included under `watches` when the status is `"stopped"`.
+        Collecting a stop evaluates configured watches in the stopped
+        frame and includes their values under `watches`. It also disables
+        Playwright timeouts for a page in the primary frame.
         """
         result = await service.wait_for_stopped(
             manager=mgr,
@@ -266,8 +298,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         `{"available": False, "message": "..."}` — the rest of the
         debugger still works normally.
 
-        Pass the `primary_frame_id` from a previous `wait_for_stopped`
-        call: that is the test's own frame, where `page` is in scope.
+        Pass the `primary_frame_id` from `get_status` or `wait_for_stopped`
+        at the current pause. That is the test's frame, where `page` is in scope.
         """
         return await service.get_page_state(
             manager=mgr,
@@ -302,10 +334,10 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Continue execution of a paused program.
 
-        The program has to be paused: call this after `wait_for_stopped`
-        has reported a stop.  While the program is running, or after it
-        has ended, the call fails with an error that says so.  After a
-        `"timeout"` from `wait_for_stopped`, wait again; do not call this.
+        Use the thread_id from a `"stopped"` result of `get_status` or
+        `wait_for_stopped`. After a wait times out, check `get_status`.
+        You can continue a stop that another client already collected.
+        This call fails while the program is running or after it ends.
 
         Call `wait_for_stopped` afterwards for the next stop or the end of
         the program.

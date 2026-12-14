@@ -5,7 +5,9 @@ SessionManager, verifying all DAP sequencing, state management, and error
 handling without any MCP, HTTP, or transport dependency.
 """
 
-from unittest.mock import MagicMock
+import asyncio
+import threading
+from unittest.mock import ANY, MagicMock
 
 import pytest
 
@@ -211,6 +213,25 @@ class TestGetStatus:
 
 class TestWaitForStopped:
     @pytest.mark.asyncio
+    async def test_cancelling_a_wait_releases_the_worker(self, mock_manager: MagicMock, mock_session: MagicMock) -> None:
+        mock_manager.get_session.return_value = mock_session
+        entered, finished = threading.Event(), threading.Event()
+
+        def wait(*, timeout: float, cancel: threading.Event) -> dict[str, str]:
+            entered.set()
+            if cancel.wait(timeout=5):
+                finished.set()
+            return {"status": "timeout"}
+
+        mock_session.wait_for_stopped.side_effect = wait
+        task = asyncio.create_task(wait_for_stopped(mock_manager, "abc123"))
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(finished.wait, 2)
+
+    @pytest.mark.asyncio
     async def test_wait_stopped_returns_breakpoint(
         self,
         mock_manager: MagicMock,
@@ -236,7 +257,7 @@ class TestWaitForStopped:
             "line": 7,
             "function": "helper",
         }
-        mock_session.wait_for_stopped.assert_called_once_with(timeout=5.0)
+        mock_session.wait_for_stopped.assert_called_once_with(timeout=5.0, cancel=ANY)
 
     @pytest.mark.asyncio
     async def test_wait_stopped_default_timeout(
@@ -251,7 +272,7 @@ class TestWaitForStopped:
             session_id="abc123",
         )
 
-        mock_session.wait_for_stopped.assert_called_once_with(timeout=60.0)
+        mock_session.wait_for_stopped.assert_called_once_with(timeout=60.0, cancel=ANY)
 
     @pytest.mark.asyncio
     async def test_wait_stopped_reports_a_timeout(

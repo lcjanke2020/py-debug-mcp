@@ -117,11 +117,17 @@ async def terminate_session(
     return {"ok": True}
 
 
+async def list_sessions(manager: SessionManager, *, include_exited: bool = False) -> dict[str, Any]:
+    """Find sessions on this server across client connections."""
+    sessions = await asyncio.to_thread(manager.list_sessions, include_exited=include_exited)
+    return {"ok": True, "data": {"sessions": sessions}}
+
+
 async def get_status(
     manager: SessionManager,
     session_id: str,
 ) -> dict[str, Any]:
-    """Get session status including subprocess health."""
+    """Read the current state without collecting a pending stop."""
     session = _require_session(manager, session_id)
     status = await asyncio.to_thread(session.get_status)
     return {"ok": True, "data": status}
@@ -147,7 +153,12 @@ async def wait_for_stopped(
     ``data["watches"]``.
     """
     session = _require_session(manager, session_id)
-    result = await asyncio.to_thread(session.wait_for_stopped, timeout=timeout)
+    # A cancelled client must not leave a worker collecting future stops.
+    cancel = threading.Event()
+    try:
+        result = await asyncio.to_thread(session.wait_for_stopped, timeout=timeout, cancel=cancel)
+    finally:
+        cancel.set()
     if auto_evaluate_watches and result["status"] == "stopped" and session.list_watches():
         result["watches"] = await asyncio.to_thread(session.evaluate_watches, result["frame_id"])
     return {"ok": True, "data": result}

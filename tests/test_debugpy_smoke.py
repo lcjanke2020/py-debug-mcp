@@ -7,6 +7,7 @@ handling and the session manager are exercised together.
 """
 
 import sys
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -153,6 +154,7 @@ def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
 
     assert (inner["status"], inner["file"], inner["line"], inner["function"]) == ("stopped", str(tmp_path / "helper.py"), 2, "score")
     assert inner["primary_frame_id"] != inner["frame_id"]
+    assert session.get_status().items() >= inner.items()
     # `base` is a local of the helper: it exists in the stopped frame only.
     assert session.evaluate("base", inner["frame_id"]) == "21"
     assert session.evaluate("__name__", inner["frame_id"]) == "'helper'"
@@ -161,6 +163,7 @@ def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
     session.step_over(inner["thread_id"])
     stepped = session.wait_for_stopped(timeout=30)
     assert (stepped["status"], stepped["reason"], stepped["line"]) == ("stopped", "step", 3)
+    assert session.get_status().items() >= stepped.items()
 
     session.remove_breakpoints([2], file="helper.py")
     session.remove_breakpoints([3])
@@ -290,6 +293,9 @@ def test_a_resume_while_the_program_runs_is_refused_and_the_session_stays_usable
     session.continue_execution(thread_id)
 
     # The loop takes more than half a second, so the program is running.
+    status = session.get_status()
+    assert status["status"] == "running"
+    assert "frame_id" not in status
     for resume in (session.continue_execution, session.step_over):
         with pytest.raises(RuntimeError, match="The program is not paused"):
             resume(thread_id)
@@ -304,6 +310,71 @@ def test_a_resume_while_the_program_runs_is_refused_and_the_session_stays_usable
     # The program has ended, so there is nothing to resume.
     with pytest.raises(RuntimeError, match="The program is not paused"):
         session.continue_execution(thread_id)
+
+
+def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "import threading, time\ndef worker():\n    time.sleep(0.3)\n    n = 42\n    print(n)\nt = threading.Thread(target=worker)\nt.start()\nt.join()\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[5], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    main_thread = next(t["id"] for t in session.get_threads()["body"]["threads"] if t["name"] == "MainThread")
+    assert main_thread != stop["thread_id"]
+    # debugpy can acknowledge the request without resuming the worker.
+    session.step_over(main_thread)
+    status = session.get_status()
+    assert status.items() >= stop.items()
+    assert session.evaluate("n", status["frame_id"]) == "42"
+    session.continue_execution(status["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
+def test_a_second_wait_does_not_hide_a_collected_stop(manager, tmp_path, monkeypatch) -> None:
+    (tmp_path / "app.py").write_text("answer = 42\nprint(answer)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    entered = threading.Event()
+    assert session.dap is not None
+    original = session.dap.wait_for_any_event
+
+    def wait(*args, **kwargs):
+        entered.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session.dap, "wait_for_any_event", wait)
+    cancel = threading.Event()
+    waiter = threading.Thread(target=session.wait_for_stopped, kwargs={"timeout": 10, "cancel": cancel})
+    waiter.start()
+    try:
+        assert entered.wait(timeout=2)
+        deadline = time.monotonic() + 1
+        while True:
+            [summary] = manager.list_sessions()
+            status = session.get_status()
+            if "busy" not in (summary["status"], status["status"]) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        assert summary["status"] == "stopped"
+        assert status.items() >= stop.items()
+        assert waiter.is_alive()
+    finally:
+        cancel.set()
+        waiter.join(timeout=2)
+    assert not waiter.is_alive()
+
+
+def test_discover_a_program_that_exited_before_the_first_read(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("import os\nprint(os.getpid())\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[], python_executable=sys.executable)
+    assert session.proc is not None
+    assert session.proc.wait(timeout=15) == 0
+
+    [summary] = manager.list_sessions(include_exited=True)
+    assert summary["status"] == "exited"
+    assert summary["session_id"] == session.session_id
+    assert summary["pid"] == int(_status_after_exit(session)["stdout"])
+    assert manager.list_sessions() == []
 
 
 def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path) -> None:
@@ -328,6 +399,7 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
         session.step_over(thread_id + 999_999)
 
     # debugpy rejected the step, so the program is where it was.
+    assert session.get_status()["line"] == 2
     stop = session.wait_for_stopped(timeout=5)
     assert (stop["status"], stop["reason"], stop["line"]) == ("stopped", "breakpoint", 2)
 
@@ -349,6 +421,8 @@ def test_a_goto_is_reported_once_and_not_again_after_a_resume(manager, tmp_path)
 
     # The thread stays paused at the target, and the next wait says so.
     session.goto(thread_id, target)
+    status = session.get_status()
+    assert (status["status"], status["reason"], status["line"]) == ("stopped", "goto", 3)
     moved = session.wait_for_stopped(timeout=5)
     assert (moved["status"], moved["reason"], moved["line"]) == ("stopped", "goto", 3)
 

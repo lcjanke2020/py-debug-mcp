@@ -50,6 +50,9 @@ _END_EVENTS = ("terminated", "exited")
 _RESUMED_EVENT = "continued"
 # How long a resume request waits for that event after its response.
 RESUME_CONFIRM_WAIT = 2.0
+# Sleep outside the DAP lock between checks so a second client can inspect
+# the session or interrupt the program during a long wait.
+_STOP_POLL_INTERVAL = 0.05
 # How long a request that needs a paused program waits for a stop that is
 # still on its way before it concludes that the program is not paused.  The
 # stop of a step over an ordinary line arrives within milliseconds.
@@ -108,6 +111,7 @@ class DebugSession:
             raise ValueError("create_session: `connect_timeout` must be greater than 0")
         self.session_id: str = os.urandom(4).hex()
         self._config = config
+        self._cwd = os.path.abspath(config.cwd or os.curdir)
         self._connect_timeout = connect_timeout
         # *test_file* holds the session's *primary file*; the attribute
         # is named after the pytest shorthand.  In script mode this is
@@ -131,8 +135,8 @@ class DebugSession:
         self._dap_lock = threading.Lock()
         # Per-file, per-line breakpoint options (condition, hitCondition, logMessage)
         self._options_by_file: dict[str, dict[int, dict[str, str]]] = {}
-        # Guards the two breakpoint tables.  `list_breakpoints` reads them
-        # without the DAP lock, which a long `wait_for_stopped` can hold.
+        # Guards the two breakpoint tables. `list_breakpoints` reads them
+        # without waiting behind a DAP request.
         self._breakpoint_table_lock = threading.Lock()
         # Watch expressions list
         self._watch_expressions: list[str] = []
@@ -241,6 +245,7 @@ class DebugSession:
 
     def terminate(self) -> None:
         """Terminate the debug session and clean up resources."""
+        self._ended = True
         if self.dap:
             with suppress(Exception):
                 self.dap.disconnect()
@@ -257,7 +262,7 @@ class DebugSession:
     # DAP operations (exposed via MCP tools)
     # ------------------------------------------------------------------
 
-    def wait_for_stopped(self, timeout: float = 60) -> dict[str, Any]:
+    def wait_for_stopped(self, timeout: float = 60, *, cancel: threading.Event | None = None) -> dict[str, Any]:
         """Wait until the debuggee stops, its program ends, or *timeout* passes.
 
         The result always has a ``status``:
@@ -273,42 +278,74 @@ class DebugSession:
         - ``{"status": "exited", "return_code": ...}`` when the program
           has ended.  ``return_code`` is None if the process has not
           finished by the time this returns.
-        - ``{"status": "timeout"}`` when neither happened in time.
+        - ``{"status": "timeout"}`` when the wait could not collect a stop
+          or observe an exit in time, including when the connection was busy.
 
         On a stop this also disables Playwright timeouts, so that a
         paused session does not trip them.
         """
-        dap = self._require_dap()
-        if self._ended or (self.proc is not None and self.proc.poll() is not None):
-            # Nothing more can arrive; only look at what was already received.
-            timeout = 0
-        with self._dap_lock:
+        deadline = time.monotonic() + timeout
+        cancel = cancel or threading.Event()
+        while not cancel.is_set():
+            # A stack request can hold the connection until the next stop.
+            # Count that time against this wait and check cancellation often.
+            remaining = max(0.0, deadline - time.monotonic())
+            if not self._dap_lock.acquire(timeout=min(remaining, _STOP_POLL_INTERVAL)):
+                if time.monotonic() >= deadline:
+                    break
+                continue
             try:
-                event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=timeout)
+                # A zero timeout gets one immediate poll. An expired wait
+                # must leave later events for the next caller.
+                if cancel.is_set() or (timeout > 0 and time.monotonic() >= deadline):
+                    break
+                stop = self._poll_stop()
             except ConnectionError:
-                # debugpy closes the connection when the debuggee is gone.
+                # debugpy closes the connection when the program ends.
                 if self.proc is None or self.proc.poll() is None:
                     raise
-                event = {"event": _END_EVENTS[0]}
-            if event is not None and event["event"] == _STOP_EVENT:
-                return self._describe_stop(event)
-        if event is not None:
+                self._ended = True
+                stop = None
+            finally:
+                self._dap_lock.release()
+            if stop is not None:
+                return stop
+            if self._ended:
+                return {"status": "exited", "return_code": self._return_code_after_end()}
+            remaining = deadline - time.monotonic()
+            # Shorten the last few sleeps so even a short wait can poll
+            # again before its deadline. Always sleep outside the lock.
+            if remaining <= 0 or cancel.wait(min(remaining / 2, _STOP_POLL_INTERVAL)):
+                break
+        return {"status": "timeout"}
+
+    def _poll_stop(self) -> dict[str, Any] | None:
+        """Collect one pending stop under the DAP lock, without waiting for a new one."""
+        if self._ended or (self.proc is not None and self.proc.poll() is not None):
             self._ended = True
-        if not self._ended and (self.proc is None or self.proc.poll() is None):
-            return {"status": "timeout"}
-        return {"status": "exited", "return_code": self._return_code_after_end()}
+            return None
+        dap = self._require_dap()
+        event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=0)
+        if dap.execution_state == "disconnected":
+            raise ConnectionError("DAP connection closed")
+        if dap.execution_state == "exited" or (event is not None and event["event"] in _END_EVENTS):
+            self._ended = True
+            return None
+        if event is None:
+            return None
+        stop = self._describe_stop(event)
+        inspector = self._require_inspector()
+        if inspector.is_available(stop["primary_frame_id"]):
+            inspector.disable_timeouts(stop["primary_frame_id"])
+        return stop
 
     def _describe_stop(self, event: dict[str, Any]) -> dict[str, Any]:
-        """Build the `wait_for_stopped` result for a DAP ``stopped`` event."""
+        """Describe a pause without evaluating anything in the program."""
         dap = self._require_dap()
         thread_id: int = event["body"]["threadId"]
         frames = dap.stack_trace(thread_id)["body"]["stackFrames"]
         top = frames[0]
         primary_frame_id = self._primary_frame_id(frames)
-
-        inspector = self._require_inspector()
-        if inspector.is_available(primary_frame_id):
-            inspector.disable_timeouts(primary_frame_id)
 
         return {
             "status": "stopped",
@@ -379,11 +416,9 @@ class DebugSession:
 
         A stop that the client never collected with `wait_for_stopped`
         describes a position the program is about to leave, so the next
-        wait must not report it.  Such a stop reaches us before debugpy's
-        `continued` event for this request, and the DAP client drops it
-        when it reads that event, so the call waits for the event.  A
-        request that debugpy rejects sends no such event, and the stop,
-        which is still the current one, stays.
+        wait must not report it. The DAP client drops it on success,
+        but keeps it when debugpy rejects the request. Wait for the
+        confirmation so a subsequent request can see the next stop.
         """
         dap = self._require_dap()
         with self._dap_lock:
@@ -666,13 +701,63 @@ class DebugSession:
                     dap.wait_until_paused(RESUME_CONFIRM_WAIT)
             return response
 
-    def get_status(self) -> dict[str, Any]:
-        """Get session status including subprocess health."""
-        alive = self.proc.poll() is None if self.proc else False
-        status: dict[str, Any] = {
-            "alive": alive,
+    def _execution_status(self, *, frames: bool) -> dict[str, Any]:
+        """Poll without taking events or waiting behind a long DAP request."""
+        dap = self.dap
+        if dap is None:
+            return {"status": "disconnected"}
+        if not self._dap_lock.acquire(blocking=False):
+            return {"status": "busy"}
+        try:
+            dap.poll()
+            if self._ended or self.proc is None or self.proc.poll() is not None:
+                return {"status": "exited"}
+            event = dap.current_stop
+            if not frames or event is None:
+                return {"status": dap.execution_state}
+            try:
+                stop = self._describe_stop(event)
+            except OSError, RuntimeError:
+                dap.poll()
+                if dap.current_stop is event:
+                    raise
+            else:
+                # The stack request can itself read a resume or an exit.
+                dap.poll()
+                if dap.current_stop is event:
+                    return stop
+            return {"status": dap.execution_state if dap.current_stop is None else "busy"}
+        finally:
+            self._dap_lock.release()
+
+    def summary(self, *, include_exited: bool = False) -> dict[str, Any] | None:
+        """Identify a program without exposing launch options or output."""
+        if self._ended and not include_exited:
+            return None
+        # An unattended process can finish before anyone reads the DAP
+        # process event carrying its PID. Poll even for those results.
+        state = self._execution_status(frames=False)["status"]
+        if self._ended or self.proc is None or self.proc.poll() is not None:
+            state = "exited"
+        if state == "exited" and not include_exited:
+            return None
+        return {
             "session_id": self.session_id,
+            "status": state,
+            "pid": self.dap.process_id if self.dap is not None else None,
+            "cwd": self._cwd,
+            "primary_file": self.test_file,
+            "script": self._config.script,
+            "module": self._config.module,
         }
+
+    def get_status(self) -> dict[str, Any]:
+        """Get the current execution state, subprocess health and output."""
+        status: dict[str, Any] = self._execution_status(frames=True)
+        alive = self.proc is not None and self.proc.poll() is None
+        if not alive or self._ended:
+            status = {"status": "exited"}
+        status.update(alive=alive, session_id=self.session_id)
         if not alive and self.proc:
             status["return_code"] = self.proc.returncode
             stderr = self.stderr_buf.text()
@@ -681,25 +766,10 @@ class DebugSession:
                 status["stderr"] = stderr[-2000:]
             if stdout.strip():
                 status["stdout"] = stdout[-2000:]
-        debugger_output = self._debugger_output()
+        debugger_output = self.dap.output() if self.dap is not None else ""
         if debugger_output.strip():
             status["debugger_output"] = debugger_output[-2000:]
         return status
-
-    def _debugger_output(self) -> str:
-        """Return the end of what the debugger itself reported, up to this moment."""
-        dap = self.dap
-        if dap is None:
-            return ""
-        # Take in what debugpy has sent since the last request; a client
-        # that only polls the status sends none.  This does not wait for
-        # the lock: a call that holds it is reading the connection itself.
-        if self._dap_lock.acquire(blocking=False):
-            try:
-                dap.poll()
-            finally:
-                self._dap_lock.release()
-        return dap.output()
 
 
 def _load_env_file(path: str) -> dict[str, str]:
@@ -1056,6 +1126,12 @@ class SessionManager:
     def get_session(self, session_id: str) -> DebugSession | None:
         with self._lock:
             return self._sessions.get(session_id)
+
+    def list_sessions(self, *, include_exited: bool = False) -> list[dict[str, Any]]:
+        """Snapshot the registry before polling individual programs."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+        return [summary for session in sessions if (summary := session.summary(include_exited=include_exited)) is not None]
 
     def terminate_session(self, session_id: str) -> None:
         with self._lock:

@@ -6,6 +6,12 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
+### Recovering a live session
+
+- **Additive.** `list_sessions` returns live session IDs, target paths, module names, process IDs and execution states on this server. Pass `include_exited=True` to include ended sessions until you remove them with `terminate_session`.
+- **Additive.** `get_status` now includes `data.status` and, while stopped, the reason, thread, location and frame IDs. A client can read the current pause before or after `wait_for_stopped` reports it. The wait tool still reports each stop only once.
+- **Concurrent calls.** Other clients can inspect or interrupt a program while `wait_for_stopped` is pending. Cancelling the wait stops the server from polling for that caller. A wait that times out leaves later stops available to the next caller.
+
 ### Launching Python
 
 - **Breaking for callers relying on automatic sync.** `create_session` reuses an existing project `.venv` as installed. Otherwise uv builds an isolated environment. Prepare the project's environment separately to update it, or pass the old `runner=["uv", "run", "--"]` explicitly.

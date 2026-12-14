@@ -12,7 +12,7 @@ This validates that:
 """
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 
@@ -411,7 +411,7 @@ class TestWaitForStoppedTool:
             )
             data = _parse_tool_result(result)
             assert data["ok"] is True
-            mock_session.wait_for_stopped.assert_called_once_with(timeout=60.0)
+            mock_session.wait_for_stopped.assert_called_once_with(timeout=60.0, cancel=ANY)
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +571,7 @@ class TestToolListing:
                 "check_environment",
                 "create_session",
                 "terminate_session",
+                "list_sessions",
                 "get_status",
                 "wait_for_stopped",
                 "get_page_state",

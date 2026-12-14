@@ -18,7 +18,7 @@ The server handles three responsibilities that every client would otherwise have
 
 1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
 2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
-3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 28 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 29 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
 
 ## Installation and Running
 
@@ -185,13 +185,47 @@ Only the launched program is debugged. A Python process that the program starts 
 
 ### Optional Playwright inspection
 
-When debugging a Playwright test with a `page` object in scope, `get_page_state` returns the live page URL, title, and visible body text (`{"available": True, ...}`). Pass it the `primary_frame_id` from `wait_for_stopped`: that is the test's own frame, where `page` is in scope even when execution has stopped in a helper below it. For non-Playwright sessions, `get_page_state` returns `{"available": False, "message": "..."}` and all other debugger tools work normally.
+When debugging a Playwright test with a `page` object in scope, `get_page_state` returns the live page URL, title, and visible body text (`{"available": True, ...}`). Pass it the `primary_frame_id` from `get_status` or `wait_for_stopped`. This is the test's own frame, where `page` is in scope even when execution has stopped in a helper below it. For non-Playwright sessions, `get_page_state` returns `{"available": False, "message": "..."}` and all other debugger tools work normally.
+
+Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on that page. If you reconnect to an uncollected pause, call `wait_for_stopped(timeout=0)` with the session ID to apply that behavior. Reading `get_status` alone leaves the page settings unchanged.
 
 ## MCP Tools
 
-The server exposes 28 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 29 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
+
+### Reconnect to a live session
+
+To try recovery with the [first session](#first-session), disconnect at the breakpoint before calling `terminate_session`. Leave the server running and connect a new client to the same endpoint.
+
+1. Call `list_sessions()`. In `data.sessions`, find the target by its working directory (`cwd`), `script` or `module`, and `primary_file`. The `pid` is the Python process ID, or null until debugpy reports it. The list omits arguments, environment variables and output.
+2. Pass that entry's `session_id` to `get_status`. You can repeat this call even if an earlier client already collected the stop or lost the reply. A status read leaves a pending stop available to `wait_for_stopped` and does not evaluate watches.
+3. For a `"stopped"` program, use the same frame and thread fields as in `wait_for_stopped`. This example expects exactly one matching `hello.py` session.
+
+```python
+sessions = list_sessions()["data"]["sessions"]
+[target] = [s for s in sessions if s["script"] == "/path/to/example/hello.py"]
+session = target["session_id"]
+state = get_status(session_id=session)["data"]
+if state["status"] == "stopped":
+    evaluate_expression(session_id=session, frame_id=state["frame_id"], expression="answer")
+    list_breakpoints(session_id=session)
+```
+
+Use `continue_execution` with `state["thread_id"]` when ready. Discard old frame references after a continue, step or jump. The `alive` field tracks the launched process, which can stay alive briefly after debugpy reports an exit.
+
+| Other `data.status` values from `get_status` | Next action |
+|---|---|
+| `"running"` | Call `wait_for_stopped` or interrupt with `pause`. |
+| `"busy"` | Retry `get_status` after the current debugger operation finishes. |
+| `"partial"` | The stopped thread resumed. Check `get_threads` for other threads. |
+| `"disconnected"` | The server lost its connection to debugpy. Use `terminate_session` to clean up the process. |
+| `"exited"` | Read the output by ID and call `terminate_session` to remove the session. |
+
+If the program finished while you were away, call `list_sessions(include_exited=True)` to recover its ID. By default, the list shows only live programs. Once you call `terminate_session`, the entry and its output are gone.
+
+All clients connected to the server can discover and control the same programs. Keep the endpoint private. Reconnecting never starts a second program or resumes one. Stopping the service ends its sessions. After a restart you need a new launch.
 
 ### What `wait_for_stopped` returns
 
@@ -201,13 +235,13 @@ See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-deb
 |---|---|---|
 | `"stopped"` | Execution is paused | `reason` (`breakpoint`, `step`, `exception`, `pause`, ...), `thread_id`, `frame_id` (the frame where execution stopped), `primary_frame_id` (the frame in the session's primary file), `file`, `line`, `function`, and `watches` when watch expressions are set |
 | `"exited"` | The program has ended | `return_code` (null if the process had not finished yet); `get_status` has the output |
-| `"timeout"` | Neither happened within `timeout` seconds | none |
+| `"timeout"` | The wait did not collect a stop or observe an exit before its deadline | none |
 
-A `timeout` of `0` does not wait: it reports a stop or an exit that has already happened, and `"timeout"` otherwise.
+A `timeout` of `0` checks for a pending stop or an exit without waiting. If another call is using the debugger connection, the check returns `"timeout"` and leaves any pending stop available. Retry after that call finishes. Each stop is reported once. Use `get_status` to read a pause that another client already collected.
 
-Call `wait_for_stopped` after every request that sets the program running again. A stop that was not collected before the next `continue_execution` or step is dropped and is not reported by a later call. After a `goto` the thread stays paused, and `wait_for_stopped` reports the new position with `reason` `goto`.
+Call `wait_for_stopped` after every request that sets the program running again. When a thread resumes, the debugger discards that thread’s uncollected stop. If another thread stays paused, you can still collect its stop. After a `goto` the thread stays paused, and `wait_for_stopped` reports the new position with `reason` `goto`.
 
-`continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger. After a `"timeout"`, call `wait_for_stopped` again, or call `pause` to interrupt the program.
+`continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger.
 
 ### What the breakpoint tools return
 
@@ -241,7 +275,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo covering all 28 tools
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 29 tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target
