@@ -398,6 +398,8 @@ class TestWaitUntilPaused:
         time.sleep(0.05)
 
         assert client.wait_until_paused(0) is True
+        assert client.current_stop is None
+        assert client.execution_state == "partial"
 
     @pytest.mark.parametrize("event", ["terminated", "exited"])
     def test_a_program_that_has_ended_is_not_paused(self, wired, event) -> None:
@@ -405,6 +407,8 @@ class TestWaitUntilPaused:
         peer.sendall(_stopped() + _frame({"type": "event", "event": event, "body": {}}))
 
         assert client.wait_until_paused(0.1) is False
+        assert client.current_stop is None
+        assert client.execution_state == "exited"
 
     def test_a_response_that_arrives_during_the_wait_is_kept(self, wired) -> None:
         client, peer = wired
@@ -420,6 +424,62 @@ class TestWaitUntilPaused:
 
         with pytest.raises(ConnectionError):
             client.wait_until_paused(2)
+
+
+class TestCurrentStop:
+    @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out", "goto"])
+    def test_success_invalidates_an_uncollected_stop_even_before_continued(self, wired, method) -> None:
+        client, peer = wired
+        peer.sendall(_stopped())
+        assert client.wait_until_paused(2)
+        peer.sendall(_frame({"type": "response", "request_seq": 1, "success": True}))
+
+        if method == "goto":
+            client.goto(1, 2)
+        else:
+            getattr(client, method)(1)
+
+        assert client.current_stop is None
+        assert client.execution_state == "running"
+        assert client.wait_for_event("stopped", timeout=0) is None
+
+    def test_a_fast_step_can_stop_before_the_response(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_stopped("step"))
+        old = client.wait_for_event("stopped", timeout=2)
+        assert old is not None
+        assert client.current_stop == old
+        peer.sendall(_continued() + _stopped("step") + _frame({"type": "response", "request_seq": 1, "success": True}))
+
+        client.step_over(1)
+
+        assert client.current_stop is not old
+        assert client.current_stop == old
+        assert client.wait_for_event("stopped", timeout=0) == old
+
+    @pytest.mark.parametrize("collected", [True, False])
+    def test_poll_detects_eof_and_invalidates_frames(self, wired, collected) -> None:
+        client, peer = wired
+        peer.sendall(_stopped())
+        if collected:
+            assert client.wait_for_event("stopped", timeout=2)
+        peer.close()
+
+        client.poll()
+
+        assert client.execution_state == "disconnected"
+        assert client.current_stop is None
+        assert client.wait_for_event("stopped", timeout=0) is None
+
+    def test_eof_after_termination_preserves_the_exit(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_stopped() + _frame({"type": "event", "event": "terminated"}))
+        peer.close()
+        client.poll()
+
+        assert client.current_stop is None
+        assert client.execution_state == "exited"
+        assert client.wait_for_event("terminated", timeout=0)
 
 
 class TestPoll:
@@ -479,3 +539,4 @@ class TestPoll:
         client.sock.close()
 
         client.poll()
+        assert client.execution_state == "disconnected"

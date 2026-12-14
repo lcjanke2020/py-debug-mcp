@@ -51,6 +51,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             "Use these tools to launch any Python program (test files, scripts, "
             "or `python -m module` invocations) under debugpy, set breakpoints, "
             "step through code, evaluate expressions, and inspect runtime state. "
+            "After a reconnect, use list_sessions and get_status to find an existing pause. "
             "When debugging a Playwright test, `get_page_state` additionally "
             "exposes the live browser page; for non-Playwright sessions it "
             "reports `available: false` and the other tools work the same."
@@ -195,10 +196,31 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         )
 
     @mcp.tool()
-    async def get_status(session_id: str) -> dict[str, Any]:
-        """Get the status of a debug session including subprocess health.
+    async def list_sessions() -> dict[str, Any]:
+        """Find live programs on this server, including after reconnecting.
 
-        Returns whether the process is alive, and on exit includes
+        Each entry in `data.sessions` gives the session_id, status, cwd,
+        script or module, primary_file and pid (null until debugpy reports
+        it). Use get_status with the chosen session_id to inspect a stop.
+        This does not launch or resume anything.
+        """
+        return await service.list_sessions(mgr)
+
+    @mcp.tool()
+    async def get_status(session_id: str) -> dict[str, Any]:
+        """Inspect the current state, including a stop already reported by wait_for_stopped.
+
+        `data.status` is "running", "stopped" or "exited". When stopped,
+        use reason, file, line, function, thread_id, frame_id and
+        primary_frame_id as in wait_for_stopped. Reading status leaves
+        any pending stop available and does not evaluate watches.
+
+        "busy" means another operation is in progress. Retry get_status.
+        "partial" means only some threads resumed. "disconnected" means
+        the server lost its debugger connection. No frames are returned
+        in these cases.
+
+        `alive` reports subprocess health. On exit the result includes
         return code, stdout, and stderr.
 
         `debugger_output` holds the end of what the debugger itself
@@ -231,13 +253,12 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         - `"exited"`: the program has ended.  `return_code` is its exit
           code, or null if the process had not finished yet; `get_status`
           has the output.  Every later call returns this at once.
-        - `"timeout"`: neither happened within `timeout` seconds; the
-          program is still running.  Call this again to keep waiting, or
-          `pause` to interrupt the program.  `continue_execution` and the
-          step tools fail while the program is running.
+        - `"timeout"`: no new stop or exit within `timeout` seconds.
+          Each stop is reported once. Use `get_status` to check for a
+          pause that was already reported, including after reconnecting.
+          If running, wait again or use `pause` to interrupt the program.
 
-        A `timeout` of 0 does not wait: it reports a stop or an exit that
-        has already happened, and `"timeout"` otherwise.
+        A `timeout` of 0 checks for a pending stop or an exit without waiting.
 
         Call this after every request that sets the program running again.
         A stop that was not collected before the next `continue_execution`

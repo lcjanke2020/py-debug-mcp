@@ -53,6 +53,8 @@ def dap() -> MagicMock:
     client.set_breakpoints.side_effect = _bind_as_requested
     client.output.return_value = ""
     client.wait_until_paused.return_value = True
+    client.current_stop = None
+    client.execution_state = "running"
     return client
 
 
@@ -312,6 +314,43 @@ class TestGoto:
 
 
 class TestStatus:
+    def test_only_status_reads_the_stack_and_neither_call_evaluates_code(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        dap.execution_state = "stopped"
+        dap.current_stop = _stopped_event()
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(2, "score", 3, project / "app.py")]}}
+        dap.output.return_value = "private output"
+        session.add_watch("side_effect()")
+
+        summary = session.summary()
+        assert summary is not None
+        assert summary["status"] == "stopped"
+        assert "debugger_output" not in summary
+        dap.stack_trace.assert_not_called()
+        assert session.get_status()["frame_id"] == 2
+        dap.evaluate.assert_not_called()
+
+    def test_exit_during_stack_request_invalidates_the_stop(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.execution_state = "stopped"
+        dap.current_stop = _stopped_event()
+
+        def exit_during_request(_thread: int) -> None:
+            dap.execution_state = "exited"
+            dap.current_stop = None
+            raise ConnectionError("DAP connection closed")
+
+        dap.stack_trace.side_effect = exit_during_request
+        assert session.get_status() == {"session_id": session.session_id, "alive": True, "status": "exited"}
+        assert session.summary() is None
+
+    def test_process_exit_overrides_a_pause(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
+        dap.execution_state = "stopped"
+        dap.current_stop = _stopped_event()
+        child.poll.return_value = child.returncode = 2
+
+        assert session.get_status() == {"session_id": session.session_id, "alive": False, "status": "exited", "return_code": 2}
+        assert session.summary() is None
+        dap.stack_trace.assert_not_called()
+
     def test_debugger_output_is_reported_while_the_program_runs(self, session: DebugSession, dap: MagicMock) -> None:
         dap.output.return_value = "x" * 2500 + "n=3\n"
 
@@ -347,7 +386,10 @@ class TestStatus:
         waiter.start()
         try:
             assert entered.wait(timeout=10)
-            assert session.get_status()["debugger_output"] == "n=3\n"
+            status = session.get_status()
+            assert status["debugger_output"] == "n=3\n"
+            assert status["status"] == "busy"
+            assert "frame_id" not in status
             dap.poll.assert_not_called()
         finally:
             release.set()

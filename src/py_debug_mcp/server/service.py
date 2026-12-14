@@ -117,11 +117,17 @@ async def terminate_session(
     return {"ok": True}
 
 
+async def list_sessions(manager: SessionManager) -> dict[str, Any]:
+    """Find live programs on this server across client connections."""
+    sessions = await asyncio.to_thread(manager.list_sessions)
+    return {"ok": True, "data": {"sessions": sessions}}
+
+
 async def get_status(
     manager: SessionManager,
     session_id: str,
 ) -> dict[str, Any]:
-    """Get session status including subprocess health."""
+    """Read the current state without collecting a pending stop."""
     session = _require_session(manager, session_id)
     status = await asyncio.to_thread(session.get_status)
     return {"ok": True, "data": status}

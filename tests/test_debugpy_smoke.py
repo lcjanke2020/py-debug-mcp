@@ -153,6 +153,7 @@ def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
 
     assert (inner["status"], inner["file"], inner["line"], inner["function"]) == ("stopped", str(tmp_path / "helper.py"), 2, "score")
     assert inner["primary_frame_id"] != inner["frame_id"]
+    assert session.get_status().items() >= inner.items()
     # `base` is a local of the helper: it exists in the stopped frame only.
     assert session.evaluate("base", inner["frame_id"]) == "21"
     assert session.evaluate("__name__", inner["frame_id"]) == "'helper'"
@@ -161,6 +162,7 @@ def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
     session.step_over(inner["thread_id"])
     stepped = session.wait_for_stopped(timeout=30)
     assert (stepped["status"], stepped["reason"], stepped["line"]) == ("stopped", "step", 3)
+    assert session.get_status().items() >= stepped.items()
 
     session.remove_breakpoints([2], file="helper.py")
     session.remove_breakpoints([3])
@@ -290,6 +292,9 @@ def test_a_resume_while_the_program_runs_is_refused_and_the_session_stays_usable
     session.continue_execution(thread_id)
 
     # The loop takes more than half a second, so the program is running.
+    status = session.get_status()
+    assert status["status"] == "running"
+    assert "frame_id" not in status
     for resume in (session.continue_execution, session.step_over):
         with pytest.raises(RuntimeError, match="The program is not paused"):
             resume(thread_id)
@@ -328,6 +333,7 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
         session.step_over(thread_id + 999_999)
 
     # debugpy rejected the step, so the program is where it was.
+    assert session.get_status()["line"] == 2
     stop = session.wait_for_stopped(timeout=5)
     assert (stop["status"], stop["reason"], stop["line"]) == ("stopped", "breakpoint", 2)
 
@@ -349,6 +355,8 @@ def test_a_goto_is_reported_once_and_not_again_after_a_resume(manager, tmp_path)
 
     # The thread stays paused at the target, and the next wait says so.
     session.goto(thread_id, target)
+    status = session.get_status()
+    assert (status["status"], status["reason"], status["line"]) == ("stopped", "goto", 3)
     moved = session.wait_for_stopped(timeout=5)
     assert (moved["status"], moved["reason"], moved["line"]) == ("stopped", "goto", 3)
 

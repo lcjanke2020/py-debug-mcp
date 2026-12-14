@@ -7,7 +7,7 @@ Server (``py_debug_mcp.server``)
     connection alive, and relays debug-adapter commands.
 
     The server is exposed via the **Model Context Protocol** (MCP) and
-    provides 28 tools for session management, breakpoints, stepping,
+    provides 29 tools for session management, breakpoints, stepping,
     variable inspection, expression evaluation, stack traces, and more.
 
 Core modules

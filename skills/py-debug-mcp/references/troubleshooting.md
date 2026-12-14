@@ -90,12 +90,17 @@ resumed, stepped or moved to another line.`
 
 `continue_execution`, `step_over`, `step_in`, `step_out`, and `goto`
 require a paused program. If `wait_for_stopped` returned `"timeout"`,
-the program is still running; call `wait_for_stopped` again or call
-`pause` before stepping or continuing. Always call `wait_for_stopped`
+check `get_status` for a stop a client already collected. If the program
+is running, wait again or call `pause`. Call `wait_for_stopped`
 after each resume, step, or `goto` before issuing the next motion
 command.
 
 ## Stale sessions
+
+If only the MCP client disconnected, use `list_sessions` to find the
+program and `get_status` to inspect it. A `"disconnected"` status means
+the server lost its connection to debugpy. Reconnecting the MCP client
+cannot restore that connection.
 
 If a `debugpy` subprocess crashes or becomes unresponsive, call
 `terminate_session` to clean up, then create a fresh session. If that

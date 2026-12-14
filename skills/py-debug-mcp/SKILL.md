@@ -41,7 +41,7 @@ from raw MCP tool schemas:
 
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
-> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (28 registered
+> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (29 registered
 > tools). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
@@ -143,7 +143,7 @@ flowchart LR
     Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
 ```
 
-- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 28 debugging tools.
+- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 29 debugging tools.
 - **SessionManager** (`py_debug_mcp.server.session_manager`) owns active debug sessions and their subprocesses.
 - **DebugSession** wraps a single `debugpy` subprocess plus its DAP TCP connection.
 - **Service layer** (`py_debug_mcp.server.service`) bridges MCP tool calls to the session manager.
@@ -253,6 +253,13 @@ Read that reference only when the user wants to run or present a
 
 ## Recommended Workflow
 
+After a client disconnect, reconnect to the same running service. Use
+`list_sessions()` to find the original session by path and PID. Call
+`get_status` with its `session_id` before launching anything. If
+`data.status` is `"stopped"`, use the returned thread and frame IDs
+directly, even if a previous client read the stop. Retry on `"busy"`.
+A service restart ends the sessions and requires a fresh launch.
+
 A normal debugging session looks like this:
 
 1. **Check connectivity** with `health_check`.
@@ -262,7 +269,7 @@ A normal debugging session looks like this:
    - Pass `frame_id` to `get_scopes`, `evaluate_expression`, and `evaluate_watches` to inspect the stopped frame.
    - If the debuggee is a Playwright test with a `page` object in scope, pass `primary_frame_id` to `get_page_state` (for non-Playwright targets it returns `available: false`).
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
-   - On `"timeout"`, call `wait_for_stopped` again or call `pause` to interrupt the program.
+   - On `"timeout"`, check `get_status`. Each stop is reported once. If the program is running, wait again or interrupt it with `pause`.
 4. **Inspect state** with `get_stack_trace`, `get_threads`, `get_scopes`, `get_variables`, `evaluate_expression`, and watch tools. Logpoint messages appear in `get_status` under `debugger_output` (last 2000 characters), not in program `stdout`.
 5. **Drive execution** with `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `pause`, or `goto`:
    - Resume, step, and `goto` require a paused program (they return an error if the program is running or has exited).
@@ -368,5 +375,5 @@ for detailed troubleshooting including:
 Use these sources, in this order:
 
 1. **Live MCP tool docs** in the agent runtime: best source for exact parameters and return shapes.
-2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 28 registered tools and their docstrings.
+2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 29 registered tools and their docstrings.
 3. **`CHANGELOG.md`**: breaking and additive changes to tool behavior.

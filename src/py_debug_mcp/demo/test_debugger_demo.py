@@ -1,7 +1,7 @@
 """
 Test file designed for py-debug-mcp debugger demonstration and testing.
 
-This test exercises the full py-debug-mcp debugger API across all 28 tools,
+This test exercises the full py-debug-mcp debugger API across all 29 tools,
 covering: variable inspection, modification, expression evaluation,
 conditional breakpoints, exception handling, watch expressions,
 class attribute drilling, step-in/out with helper functions,
@@ -34,6 +34,7 @@ files before calling create_session / add_breakpoints:
 
 Use check_environment with your launch options to check Python and debugpy.
 Pass test-file line numbers to create_session(breakpoint_lines=[...]).
+After a reconnect, use list_sessions and get_status to find the same pause.
 For breakpoints in demo_helpers.py, call:
     add_breakpoints(file="<abs path to demo_helpers.py>", lines=[...])
 

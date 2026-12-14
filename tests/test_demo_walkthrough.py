@@ -233,7 +233,11 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
             python_executable=sys.executable,
             breakpoint_lines=station_lines,
         )
-        debugger.session_id = created["session_id"]
+        [summary] = (await debugger.call("list_sessions"))["sessions"]
+        assert summary["session_id"] == created["session_id"]
+        assert summary["module"] == "pytest"
+        assert summary["primary_file"] == TEST
+        debugger.session_id = summary["session_id"]
         assert created["data"] == {"breakpoints": {TEST: station_lines}, "results": verified(TEST, station_lines)}
 
         # Station 1: data types, expressions, and a variable changed from outside.

@@ -571,6 +571,7 @@ class TestToolListing:
                 "check_environment",
                 "create_session",
                 "terminate_session",
+                "list_sessions",
                 "get_status",
                 "wait_for_stopped",
                 "get_page_state",
