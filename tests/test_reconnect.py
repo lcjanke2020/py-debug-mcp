@@ -106,3 +106,24 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
         assert finished == {**summary, "status": "exited"}
         await _call(second, "terminate_session", session_id=session_id)
         assert (await _call(second, "list_sessions", include_exited=True))["data"]["sessions"] == []
+
+
+@pytest.mark.asyncio
+async def test_expired_wait_leaves_the_next_stop_for_another_client(server, tmp_path) -> None:
+    _, port = server
+    script = tmp_path / "app.py"
+    script.write_text("import time\ntime.sleep(0.4)\nprint('done')\n", encoding="utf-8")
+    async with asyncio.timeout(60), _connect(port) as first, _connect(port) as second:
+        created = await _call(first, "create_session", script=str(script), breakpoint_lines=[2, 3], python_executable=sys.executable)
+        session_id = created["session_id"]
+        stop = (await _call(first, "wait_for_stopped", session_id=session_id, timeout=10))["data"]
+        await _call(first, "continue_execution", session_id=session_id, thread_id=stop["thread_id"])
+
+        # debugpy holds the stack request until the sleeping thread stops.
+        wait = asyncio.create_task(_call(first, "wait_for_stopped", session_id=session_id, timeout=0.15))
+        await asyncio.sleep(0.06)
+        await _call(second, "get_stack_trace", session_id=session_id, thread_id=stop["thread_id"])
+        assert (await wait)["data"] == {"status": "timeout"}
+        later = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=2))["data"]
+        assert later["line"] == 3
+        await _call(second, "terminate_session", session_id=session_id)

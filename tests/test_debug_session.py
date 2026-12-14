@@ -417,6 +417,48 @@ class TestStatus:
 
 
 class TestWaitForStopped:
+    @pytest.mark.parametrize("late", [True, False])
+    def test_short_wait_checks_the_deadline_before_collecting_a_stop(self, session: DebugSession, dap: MagicMock, project: Path, late: bool) -> None:
+        dap.wait_for_any_event.return_value = None
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(3, "main", 3, project / "app.py")]}}
+        cancel = threading.Event()
+        with patch("py_debug_mcp.server.session_manager.time") as clock:
+            clock.monotonic.return_value = 0
+
+            def sleep(seconds: float) -> bool:
+                # The stop arrives while the waiter sleeps. The scheduler
+                # can give the waiter its next turn after the deadline.
+                clock.monotonic.return_value += 1 if late else seconds
+                dap.wait_for_any_event.return_value = _stopped_event()
+                return False
+
+            with patch.object(cancel, "wait", side_effect=sleep):
+                result = session.wait_for_stopped(timeout=0.02, cancel=cancel)
+
+        assert result["status"] == ("timeout" if late else "stopped")
+        assert dap.wait_for_any_event.call_count == (1 if late else 2)
+
+    @pytest.mark.parametrize("timeout", [0, 0.1, 60])
+    def test_timeout_or_cancellation_does_not_wait_for_a_busy_connection(self, session: DebugSession, dap: MagicMock, timeout: float) -> None:
+        cancel = threading.Event()
+        result = {}
+
+        def wait() -> None:
+            result.update(session.wait_for_stopped(timeout=timeout, cancel=cancel))
+
+        def during_stack_request(_thread_id: int) -> None:
+            waiter = threading.Thread(target=wait)
+            waiter.start()
+            if timeout == 60:
+                cancel.set()
+            waiter.join(timeout=2)
+            assert not waiter.is_alive()
+
+        dap.stack_trace.side_effect = during_stack_request
+        session.get_stack_trace(1)
+        assert result == {"status": "timeout"}
+        dap.wait_for_any_event.assert_not_called()
+
     def test_queued_stop_followed_by_exit_needs_no_stack_request(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
         dap.execution_state = "exited"
         dap.wait_for_any_event.return_value = _stopped_event()

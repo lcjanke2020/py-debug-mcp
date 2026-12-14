@@ -285,30 +285,44 @@ class DebugSession:
         """
         deadline = time.monotonic() + timeout
         cancel = cancel or threading.Event()
-        while True:
-            with self._dap_lock:
-                if cancel.is_set():
-                    return {"status": "timeout"}
-                if self._ended or (self.proc is not None and self.proc.poll() is not None):
+        while not cancel.is_set():
+            # A stack request can hold the connection until the next stop.
+            # Count that time against this wait and check cancellation often.
+            remaining = max(0.0, deadline - time.monotonic())
+            if not self._dap_lock.acquire(timeout=min(remaining, _STOP_POLL_INTERVAL)):
+                if time.monotonic() >= deadline:
                     break
-                try:
-                    stop = self._poll_stop()
-                except ConnectionError:
-                    # debugpy closes the connection when the program ends.
-                    if self.proc is None or self.proc.poll() is None:
-                        raise
+                continue
+            try:
+                # A zero timeout gets one immediate poll. An expired wait
+                # must leave later events for the next caller.
+                if cancel.is_set() or (timeout > 0 and time.monotonic() >= deadline):
                     break
-                if stop is not None:
-                    return stop
-                if self._ended:
-                    break
+                stop = self._poll_stop()
+            except ConnectionError:
+                # debugpy closes the connection when the program ends.
+                if self.proc is None or self.proc.poll() is None:
+                    raise
+                self._ended = True
+                stop = None
+            finally:
+                self._dap_lock.release()
+            if stop is not None:
+                return stop
+            if self._ended:
+                return {"status": "exited", "return_code": self._return_code_after_end()}
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or cancel.wait(min(remaining, _STOP_POLL_INTERVAL)):
-                return {"status": "timeout"}
-        return {"status": "exited", "return_code": self._return_code_after_end()}
+            # Shorten the last few sleeps so even a short wait can poll
+            # again before its deadline. Always sleep outside the lock.
+            if remaining <= 0 or cancel.wait(min(remaining / 2, _STOP_POLL_INTERVAL)):
+                break
+        return {"status": "timeout"}
 
     def _poll_stop(self) -> dict[str, Any] | None:
         """Collect one pending stop under the DAP lock, without waiting for a new one."""
+        if self._ended or (self.proc is not None and self.proc.poll() is not None):
+            self._ended = True
+            return None
         dap = self._require_dap()
         event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=0)
         if dap.execution_state == "disconnected":
