@@ -255,7 +255,15 @@ def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 @pytest.mark.parametrize("returncode", [None, 0])
 def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: pytest.MonkeyPatch, returncode: int | None) -> None:
-    process = Mock(spec=subprocess.Popen, pid=123, poll=Mock(return_value=returncode))
+    process = Mock(spec=subprocess.Popen, pid=123, returncode=None, poll=Mock(return_value=None))
+
+    def finish_wait(timeout: float) -> int:
+        if returncode is None:
+            raise subprocess.TimeoutExpired("probe", timeout)
+        process.returncode = returncode
+        return returncode
+
+    process.wait.side_effect = finish_wait
     killpg = Mock(side_effect=PermissionError)
     monkeypatch.setattr(os, "killpg", killpg)
     if returncode is None:
@@ -264,10 +272,22 @@ def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: py
     else:
         launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
     killpg.assert_called_once_with(process.pid, signal.SIGTERM)
+    process.wait.assert_called_once_with(timeout=1)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-def test_exited_wrapper_with_detached_pipe_holder_preserves_timeout(tmp_path: Path) -> None:
+def test_exited_wrapper_with_detached_pipe_holder_preserves_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    killpg = os.killpg
+    rejected = []
+
+    def record_native_signal(pid: int, signum: int) -> None:
+        try:
+            killpg(pid, signum)
+        except PermissionError:
+            rejected.append(signum)
+            raise
+
+    monkeypatch.setattr(os, "killpg", record_native_signal)
     child_pid = tmp_path / "child.pid"
     wrapper = (
         "import subprocess, sys\n"
@@ -281,6 +301,8 @@ def test_exited_wrapper_with_detached_pipe_holder_preserves_timeout(tmp_path: Pa
         with pytest.raises(TimeoutError, match="connect_timeout"):
             check_environment(runner=[sys.executable, "-c", wrapper], python_executable=sys.executable, connect_timeout=2)
         assert time.monotonic() - start < 5, "timeout waited for the detached pipe holder"
+        if sys.platform == "darwin":
+            assert rejected == [signal.SIGTERM], "the native first-signal rejection was not exercised"
     finally:
         if child_pid.exists():
             with suppress(ProcessLookupError):
