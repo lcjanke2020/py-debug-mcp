@@ -133,21 +133,25 @@ def test_plain_script_session_from_breakpoint_to_exit(manager) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires symlinks")
-@pytest.mark.parametrize("link", ["cwd", "script"])
+@pytest.mark.parametrize("link", ["cwd", "script", "explicit_primary"])
 @pytest.mark.parametrize("deselect", [False, True])
 def test_saving_and_restoring_preserve_live_breakpoint_paths(manager, tmp_path, isolated_state, link, deselect) -> None:
     project = tmp_path / "project"
     project.mkdir()
     script = project / "app.py"
-    script.write_text("a = 1\nprint(a)\n", encoding="utf-8")
+    script.write_text("a = 1\nprint(a)\nprint(a + 1)\n", encoding="utf-8")
     alias = tmp_path / "alias"
     alias.symlink_to(project)
     (project / "link.py").symlink_to(script)
     cwd, name = (alias, "app.py") if link == "cwd" else (project, "link.py")
     launch = {"script": name, "cwd": str(cwd), "python_executable": sys.executable}
+    if link == "explicit_primary":
+        launch["primary_file"] = "app.py"
     original = manager.create_session(**launch, breakpoint_lines=[1, 2])
     stop = original.wait_for_stopped(timeout=15)
     assert stop["line"] == 1
+    assert original.startup_breakpoints()["breakpoints"] == {stop["file"]: [1, 2]}
+    assert all(result["file"] == stop["file"] for result in original.startup_breakpoints()["results"])
     original.save_breakpoint_config("both")
     assert original.list_breakpoints() == {stop["file"]: [1, 2]}
     original.save_breakpoint_config("edited")
@@ -163,8 +167,16 @@ def test_saving_and_restoring_preserve_live_breakpoint_paths(manager, tmp_path, 
     assert restored.startup_breakpoints()["breakpoints"] == {stop["file"]: [1, 2]}
     if deselect:
         restored.deselect_breakpoint_config()
-    assert restored.remove_breakpoints([2], file=str(script))["breakpoints"] == {stop["file"]: [1]}
+    file = None if link == "explicit_primary" else str(script)
+    assert restored.remove_breakpoints([2], file=file)["breakpoints"] == {stop["file"]: [1]}
+    assert restored.remove_breakpoints([1], file=file)["breakpoints"] == {}
+    added = restored.add_breakpoints([3], file=file)
     restored.continue_execution(stop["thread_id"])
+    next_stop = restored.wait_for_stopped(timeout=15)
+    assert next_stop["line"] == 3
+    assert added["breakpoints"] == {next_stop["file"]: [3]}
+    assert added["results"][0]["file"] == next_stop["file"]
+    restored.continue_execution(next_stop["thread_id"])
     assert restored.wait_for_stopped(timeout=15)["status"] == "exited"
 
 

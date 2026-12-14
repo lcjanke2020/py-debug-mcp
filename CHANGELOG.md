@@ -8,6 +8,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ### Saved breakpoints
 
+- **Fixed.** Breakpoint edits through symlinks now update the same live source, even in session-only runs. If `script` and `primary_file` point to the same file, breakpoint results keep the script path even after you clear and re-add lines.
 - **Additive.** `deselect_breakpoint_config(session_id)` stops saving edits in the current session. Live breakpoints, filters and any saved copy stay in place. After deselecting, you can add breakpoints outside the project.
 - **Additive.** `get_breakpoint_config(cwd, name)` returns the saved files, line options and exception filters without running them. If the project directory changed or cannot be identified, review these requests before passing `data.confirmation` as `breakpoint_confirmation` to `create_session`. A stale confirmation stops the launch.
 - **Additive.** `save_breakpoint_config(session_id, name)` creates a named configuration for the session's explicit project `cwd` and saves subsequent breakpoint edits. `list_breakpoint_configs(cwd)` returns `data.names`. `delete_breakpoint_config(cwd, name)` removes the save while leaving live breakpoints in place.

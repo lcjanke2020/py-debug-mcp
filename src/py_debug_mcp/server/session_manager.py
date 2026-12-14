@@ -132,7 +132,7 @@ class DebugSession:
         # for `python -m pytest`).
         assert config.primary_file is not None  # Guaranteed by LaunchConfig validation/normalization.
         self.test_file = config.primary_file
-        self._breakpoints_by_file: dict[str, list[int]] = {self.test_file: list(breakpoint_lines)}
+        self._breakpoints_by_file: dict[str, list[int]] = {}
         # debugpy's answers for the breakpoints sent during startup.
         self._startup_breakpoint_results: list[dict[str, Any]] = []
 
@@ -161,6 +161,8 @@ class DebugSession:
                 script=config.script,
                 confirmation=breakpoint_confirmation,
             )
+        else:
+            self._breakpoints_by_file[self._breakpoint_file(None)] = list(breakpoint_lines)
         # The startup answer must stay stable if a second client edits the session.
         self._startup_lines = self._breakpoints_by_file.copy()
         self._startup_config = breakpoint_config
@@ -568,13 +570,16 @@ class DebugSession:
             raise RuntimeError(f"The debugger applied the change, but it was not saved. {exc}") from exc
 
     def _breakpoint_file(self, file: str | None) -> str:
-        # debugpy replaces requests by their original path spelling. Match
-        # aliases from the first edit through deselection, even if startup
-        # registered an empty list. Only a selected save limits project scope.
+        # Replace an existing DAP request using its original path spelling.
+        # At launch or after the last line is cleared, prefer the script
+        # spelling debugpy reports at a stop, just as on restore.
         path = self._resolve_file(file)
         source = self._selection.source if self._selection else os.path.realpath
         target = source(path)
-        return next((tracked for tracked in self._breakpoints_by_file if source(tracked) == target), path)
+        for candidate in (*self._breakpoints_by_file, self._config.script, self.test_file):
+            if candidate and source(candidate) == target:
+                return candidate
+        return path
 
     def add_breakpoints(
         self,
