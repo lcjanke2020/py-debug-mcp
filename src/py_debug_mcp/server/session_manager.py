@@ -22,6 +22,7 @@ from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
+from py_debug_mcp.server.breakpoint_store import BreakpointConfig, directory_id
 
 
 if TYPE_CHECKING:
@@ -106,12 +107,19 @@ class DebugSession:
         config: LaunchConfig,
         breakpoint_lines: list[int],
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        breakpoint_config: str | None = None,
     ) -> None:
         if connect_timeout <= 0:
             raise ValueError("create_session: `connect_timeout` must be greater than 0")
         self.session_id: str = os.urandom(4).hex()
         self._config = config
         self._cwd = os.path.abspath(config.cwd or os.curdir)
+        # Remember the original directory even if a link is repointed before
+        # the first save. Let the launcher diagnose an invalid cwd as usual.
+        self._launch_directory: tuple[int, int] | None = None
+        if config.cwd:
+            with suppress(OSError):
+                self._launch_directory = directory_id(config.cwd)
         self._connect_timeout = connect_timeout
         # *test_file* holds the session's *primary file*; the attribute
         # is named after the pytest shorthand.  In script mode this is
@@ -135,6 +143,16 @@ class DebugSession:
         self._dap_lock = threading.Lock()
         # Per-file, per-line breakpoint options (condition, hitCondition, logMessage)
         self._options_by_file: dict[str, dict[int, dict[str, str]]] = {}
+        self._exception_filters: list[str] | None = None
+        self._selection: BreakpointConfig | None = None
+        if breakpoint_config is not None:
+            if breakpoint_lines:
+                raise ValueError("Use breakpoint_lines=[] when restoring a breakpoint_config")
+            self._selection = self._config_for_project(breakpoint_config)
+            self._breakpoints_by_file, self._options_by_file, self._exception_filters = self._selection.load()
+        # The startup answer must stay stable if a second client edits the session.
+        self._startup_lines = self._breakpoints_by_file.copy()
+        self._startup_config = breakpoint_config
         # Guards the two breakpoint tables. `list_breakpoints` reads them
         # without waiting behind a DAP request.
         self._breakpoint_table_lock = threading.Lock()
@@ -237,9 +255,15 @@ class DebugSession:
         dap = self._require_dap()
         dap.initialize()
         dap.begin_attach()
+        if self._selection is not None:
+            # A runner can spend seconds preparing the environment between
+            # loading the request and sending expressions to the debugger.
+            self._selection.check_paths(self._breakpoints_by_file)
         for file_path, lines in self._breakpoints_by_file.items():
-            response = dap.set_breakpoints(file_path, lines)
+            response = dap.set_breakpoints(file_path, lines, breakpoint_options=self._options_by_file.get(file_path) or None)
             self._startup_breakpoint_results += _breakpoint_results(file_path, lines, response)
+        if self._exception_filters is not None:
+            dap.set_exception_breakpoints(self._exception_filters)
         dap.configuration_done()
         self._inspector = PageInspector(dap)
 
@@ -495,6 +519,44 @@ class DebugSession:
     # Breakpoint management
     # ------------------------------------------------------------------
 
+    def _config_for_project(self, name: str) -> BreakpointConfig:
+        selection = BreakpointConfig(self._config.cwd, name)
+        if selection.directory_id != self._launch_directory:
+            raise ValueError("The project cwd has changed since launch")
+        selection.source(self.test_file)
+        if self._config.script:
+            selection.source(self._config.script)
+        return selection
+
+    def save_breakpoint_config(self, name: str) -> None:
+        """Save a snapshot under a new name and keep it up to date."""
+        with self._dap_lock:
+            selection = self._config_for_project(name)
+            # Switch both tables to the same real paths used on restore and on
+            # subsequent edits, including when cwd itself is a symlink.
+            paths = {path: selection.source(path) for path in self._breakpoints_by_file}
+            if len(set(paths.values())) != len(paths):
+                raise ValueError("Multiple breakpoint paths refer to the same source file")
+            lines = {paths[path]: requested for path, requested in self._breakpoints_by_file.items()}
+            options = {paths[path]: opts for path, opts in self._options_by_file.items()}
+            selection.save(lines, options, self._exception_filters)
+            with self._breakpoint_table_lock:
+                self._breakpoints_by_file = lines
+                self._options_by_file = options
+                self._selection = selection
+
+    def _save_changes(self) -> None:
+        if self._selection is None:
+            return
+        try:
+            self._selection.save(self._breakpoints_by_file, self._options_by_file, self._exception_filters)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"The debugger applied the change, but it was not saved. {exc}") from exc
+
+    def _breakpoint_file(self, file: str | None) -> str:
+        path = self._resolve_file(file)
+        return self._selection.source(path) if self._selection else path
+
     def add_breakpoints(
         self,
         lines: list[int],
@@ -513,8 +575,8 @@ class DebugSession:
         *file* defaults to the session's primary file.
         """
         dap = self._require_dap()
-        target_file = self._resolve_file(file)
         with self._dap_lock:
+            target_file = self._breakpoint_file(file)
             existing = self._breakpoints_by_file.get(target_file, [])
             merged = sorted(set(existing) | set(lines))
             if options:
@@ -547,8 +609,8 @@ class DebugSession:
         *file* defaults to the session's primary file.
         """
         dap = self._require_dap()
-        target_file = self._resolve_file(file)
         with self._dap_lock:
+            target_file = self._breakpoint_file(file)
             existing = self._breakpoints_by_file.get(target_file, [])
             remaining = sorted(set(existing) - set(lines))
             file_options = {ln: opts for ln, opts in self._options_by_file.get(target_file, {}).items() if ln in remaining}
@@ -574,6 +636,7 @@ class DebugSession:
                 self._options_by_file[file_path] = options
             else:
                 self._options_by_file.pop(file_path, None)
+        self._save_changes()
 
     def list_breakpoints(self) -> dict[str, list[int]]:
         """Return all current breakpoints, as requested lines keyed by absolute file path."""
@@ -585,10 +648,13 @@ class DebugSession:
 
         Same shape as the result of `add_breakpoints`.
         """
-        return {
-            "breakpoints": {self.test_file: [result["line"] for result in self._startup_breakpoint_results]},
+        data: dict[str, Any] = {
+            "breakpoints": {path: list(lines) for path, lines in self._startup_lines.items()},
             "results": [dict(result) for result in self._startup_breakpoint_results],
         }
+        if self._startup_config is not None:
+            data["breakpoint_config"] = self._startup_config
+        return data
 
     # ------------------------------------------------------------------
     # Exception breakpoints
@@ -598,7 +664,10 @@ class DebugSession:
         """Set exception breakpoint filters (e.g. 'raised', 'uncaught')."""
         dap = self._require_dap()
         with self._dap_lock:
-            return dap.set_exception_breakpoints(filters)
+            response = dap.set_exception_breakpoints(filters)
+            self._exception_filters = list(filters)
+            self._save_changes()
+            return response
 
     # ------------------------------------------------------------------
     # Variable inspection
@@ -749,6 +818,7 @@ class DebugSession:
             "primary_file": self.test_file,
             "script": self._config.script,
             "module": self._config.module,
+            **({"breakpoint_config": self._selection.name} if self._selection else {}),
         }
 
     def get_status(self) -> dict[str, Any]:
@@ -1027,6 +1097,7 @@ class SessionManager:
         python_executable: str | None = None,
         config: LaunchConfig | None = None,
         connect_timeout: float | None = None,
+        breakpoint_config: str | None = None,
     ) -> DebugSession:
         """Create a new debug session.
 
@@ -1068,6 +1139,9 @@ class SessionManager:
         ``connect_timeout`` (optional) is how many seconds to wait for
         debugpy to start listening; the default is
         `DEFAULT_CONNECT_TIMEOUT`.  It may be combined with *config*.
+
+        To restore saved breakpoints, pass *breakpoint_config* with the
+        same explicit project cwd and an empty *breakpoint_lines* list.
         """
         if breakpoint_lines is None:
             raise ValueError("create_session: `breakpoint_lines` is required")
@@ -1091,6 +1165,7 @@ class SessionManager:
                     python_executable=python_executable,
                     config=config,
                 ),
+                breakpoint_config,
             )
         finally:
             self._done()
@@ -1100,11 +1175,13 @@ class SessionManager:
         breakpoint_lines: list[int],
         connect_timeout: float,
         resolved_config: LaunchConfig,
+        breakpoint_config: str | None,
     ) -> DebugSession:
         session = DebugSession(
             config=resolved_config,
             breakpoint_lines=breakpoint_lines,
             connect_timeout=connect_timeout,
+            breakpoint_config=breakpoint_config,
         )
         with self._lock:
             self._sessions[session.session_id] = session

@@ -137,6 +137,7 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
             )
 
     @pytest.mark.asyncio
@@ -174,6 +175,7 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
             )
 
     @pytest.mark.asyncio
@@ -232,6 +234,7 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
             )
 
     @pytest.mark.asyncio
@@ -272,6 +275,7 @@ class TestCreateSessionTool:
                 env_file=None,
                 python_executable=None,
                 connect_timeout=None,
+                breakpoint_config=None,
             )
 
     @pytest.mark.asyncio
@@ -585,6 +589,9 @@ class TestToolListing:
                 "add_breakpoints",
                 "remove_breakpoints",
                 "list_breakpoints",
+                "save_breakpoint_config",
+                "list_breakpoint_configs",
+                "delete_breakpoint_config",
                 "set_exception_breakpoints",
                 "get_scopes",
                 "get_variables",

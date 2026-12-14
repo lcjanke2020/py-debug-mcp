@@ -6,6 +6,11 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
+### Saved breakpoints
+
+- **Additive.** `save_breakpoint_config(session_id, name)` creates a named configuration for the session's explicit project `cwd` and saves subsequent breakpoint edits. `list_breakpoint_configs(cwd)` returns `data.names`. `delete_breakpoint_config(cwd, name)` removes the save while leaving live breakpoints in place.
+- **Additive.** `create_session` accepts `breakpoint_config` with the same `cwd` and `breakpoint_lines=[]`. It restores requested lines, conditions, hit conditions, log messages and exception filters before execution. Check `data.results` for moved or unverified lines across files. The launch result and `list_sessions` include `breakpoint_config` when selected. Other launches stay session-only.
+
 ### Recovering a live session
 
 - **Additive.** `list_sessions` returns live session IDs, target paths, module names, process IDs and execution states on this server. Pass `include_exited=True` to include ended sessions until you remove them with `terminate_session`.

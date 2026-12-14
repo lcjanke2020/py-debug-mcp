@@ -1,7 +1,7 @@
 """
 Test file designed for py-debug-mcp debugger demonstration and testing.
 
-This test exercises the full py-debug-mcp debugger API across all 29 tools,
+This test exercises the full py-debug-mcp debugger API across all 32 tools,
 covering: variable inspection, modification, expression evaluation,
 conditional breakpoints, exception handling, watch expressions,
 class attribute drilling, step-in/out with helper functions,
@@ -193,10 +193,15 @@ STATION 10 — Cross-File Breakpoint Inventory (BP:STATION_10):
     ✓ goto_targets(file="<abs path to demo_helpers.py>",
                    line=STEP_IN_TARGET_LINE) → returns valid targets
       from the helpers file (cross-file goto resolution)
+    ✓ save_breakpoint_config(session_id, name="demo") with a fresh name
+      and a project cwd that contains both files
     ✓ remove_breakpoints(file="<abs path to demo_helpers.py>",
                          lines=[STEP_IN_TARGET_LINE, STACK_DEPTH_LINE])
     ✓ list_breakpoints() again → helpers entry is gone or empty;
       primary file entry is unchanged
+    ✓ After terminating the session, list_breakpoint_configs(cwd) still
+      includes your name. Use delete_breakpoint_config(cwd, name="demo")
+      to clean up the configuration you created.
 
 ADVANCED TESTING:
   • Pause: Use pause(thread_id) to interrupt between breakpoints. The

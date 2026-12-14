@@ -14,6 +14,13 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
+def isolated_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the real server's breakpoint database out of the user's profile."""
+    for variable in ("HOME", "LOCALAPPDATA", "XDG_STATE_HOME"):
+        monkeypatch.setenv(variable, str(tmp_path))
+
+
+@pytest.fixture
 def server(tmp_path: Path) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
     """A real server process, as `(process, port)`."""
     with running_server(tmp_path) as started:

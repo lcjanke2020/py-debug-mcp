@@ -1,0 +1,176 @@
+"""Project-scoped breakpoint requests. Nothing here needs a running debugger."""
+
+import os
+import sqlite3
+import sys
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Literal, TYPE_CHECKING
+from uuid import uuid4
+
+from pydantic import BaseModel, ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
+type RequestedLines = dict[str, list[int]]
+type BreakpointOptions = dict[str, dict[int, dict[str, str]]]
+
+
+class _Settings(BaseModel, extra="forbid"):
+    # A different checkout may have taken over the same absolute path.
+    directory_id: tuple[int, int]
+    # Keep only requested lines and the options supported by add_breakpoints.
+    # A plain breakpoint has an empty options dict. Never persist DAP answers.
+    files: dict[str, dict[int, dict[Literal["condition", "hitCondition", "logMessage"], str]]]
+    exception_filters: list[str] | None
+
+
+def directory_id(path: str | Path) -> tuple[int, int]:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+def _state_directory() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library/Application Support"
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME", ""))
+        if not base.is_absolute():
+            base = Path.home() / ".local/state"
+    return base / "py-debug-mcp"
+
+
+def _project(cwd: str | None) -> Path:
+    if not cwd or not cwd.strip():
+        raise ValueError("Saved breakpoints require an explicit project cwd")
+    return Path(cwd).resolve()
+
+
+def _check_name(name: str) -> None:
+    if not name.strip():
+        raise ValueError("Breakpoint configuration name must not be blank")
+
+
+@contextmanager
+def _database(project: Path) -> Iterator[sqlite3.Connection]:
+    """One short transaction per operation, never across a DAP request."""
+    directory = _state_directory()
+    path = directory / "breakpoints.sqlite3"
+    try:
+        if directory.resolve().is_relative_to(project) or directory.is_symlink() or path.is_symlink():
+            raise ValueError("Breakpoint storage needs a private directory outside the project")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix" and (directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077):
+            raise ValueError(f"Breakpoint storage directory must be private to the current user (0700): {directory}")
+        if not path.exists():
+            path.touch(mode=0o600)
+        with closing(sqlite3.connect(path, timeout=2)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS configurations (
+                project TEXT NOT NULL, name TEXT NOT NULL,
+                revision TEXT NOT NULL, settings TEXT NOT NULL,
+                PRIMARY KEY (project, name)
+            )""")
+            yield db
+    except (OSError, sqlite3.Error) as exc:
+        raise RuntimeError(f"Cannot access breakpoint storage at {path}: {exc}") from exc
+
+
+def list_configs(cwd: str) -> list[str]:
+    project = _project(cwd)
+    with _database(project) as db:
+        return [row[0] for row in db.execute("SELECT name FROM configurations WHERE project = ? ORDER BY name", (str(project),))]
+
+
+def delete_config(cwd: str, name: str) -> None:
+    project = _project(cwd)
+    _check_name(name)
+    with _database(project) as db:
+        if not db.execute("DELETE FROM configurations WHERE project = ? AND name = ?", (str(project), name)).rowcount:
+            raise ValueError(f"No breakpoint configuration {name!r} in {project}")
+
+
+class BreakpointConfig:
+    """A session's selection. A stale session cannot overwrite or recreate a save."""
+
+    def __init__(self, cwd: str | None, name: str) -> None:
+        _check_name(name)
+        self.project = _project(cwd)
+        self._cwd = cwd
+        if not self.project.is_dir():
+            raise ValueError("The project cwd must be a directory")
+        self.directory_id = directory_id(self.project)
+        self.name = name
+        self._revision: str | None = None
+
+    def source(self, path: str) -> str:
+        """Check each file again on restore in case a link now leads elsewhere."""
+        resolved = Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+        if not resolved.is_relative_to(self.project):
+            raise ValueError(f"Saved breakpoints require source files inside the project {self.project}: {path}")
+        return str(resolved)
+
+    def check_paths(self, files: Iterable[str]) -> None:
+        """A launch or a pause may have given the project time to change."""
+        if _project(self._cwd) != self.project or directory_id(self.project) != self.directory_id:
+            raise ValueError("The project directory has been replaced")
+        for file in files:
+            if self.source(file) != file:
+                raise ValueError(f"Breakpoint path has changed: {file}")
+
+    def load(self) -> tuple[RequestedLines, BreakpointOptions, list[str] | None]:
+        with _database(self.project) as db:
+            row = db.execute(
+                "SELECT revision, settings FROM configurations WHERE project = ? AND name = ?",
+                (str(self.project), self.name),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"No breakpoint configuration {self.name!r} in {self.project}")
+        try:
+            settings = _Settings.model_validate_json(row[1])
+        except ValidationError:
+            raise ValueError(f"Invalid saved breakpoint configuration {self.name!r}") from None
+        if settings.directory_id != self.directory_id:
+            raise ValueError(f"The project directory has been replaced. Delete {self.name!r} or save a new configuration.")
+        lines: RequestedLines = {}
+        options: BreakpointOptions = {}
+        for relative, requests in settings.files.items():
+            path = self.project / relative
+            file = self.source(str(path))
+            if relative != str(Path(file).relative_to(self.project)):
+                raise ValueError(f"Saved breakpoint path has changed: {relative}")
+            lines[file] = list(requests)
+            options[file] = {line: dict[str, str](opts.items()) for line, opts in requests.items() if opts}
+        self._revision = row[0]
+        return lines, options, settings.exception_filters
+
+    def save(
+        self,
+        lines: RequestedLines,
+        options: BreakpointOptions,
+        exception_filters: list[str] | None,
+    ) -> None:
+        self.check_paths(lines)
+        files = {}
+        for file, requested in lines.items():
+            if requested:
+                relative = str(Path(file).relative_to(self.project))
+                files[relative] = {line: options.get(file, {}).get(line, {}) for line in requested}
+        settings = _Settings.model_validate({"directory_id": self.directory_id, "files": files, "exception_filters": exception_filters}).model_dump_json()
+        revision = uuid4().hex
+        key = (str(self.project), self.name)
+        with _database(self.project) as db:
+            if self._revision is None:
+                result = db.execute("INSERT OR IGNORE INTO configurations VALUES (?, ?, ?, ?)", (*key, revision, settings))
+                if not result.rowcount:
+                    raise ValueError(f"Breakpoint configuration {self.name!r} already exists. Choose a new name.")
+            else:
+                result = db.execute(
+                    "UPDATE configurations SET revision = ?, settings = ? WHERE project = ? AND name = ? AND revision = ?",
+                    (revision, settings, *key, self._revision),
+                )
+                if not result.rowcount:
+                    raise ValueError(f"Breakpoint configuration {self.name!r} changed or was deleted. Save under a new name.")
+        self._revision = revision

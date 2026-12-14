@@ -52,6 +52,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             "or `python -m module` invocations) under debugpy, set breakpoints, "
             "step through code, evaluate expressions, and inspect runtime state. "
             "After a reconnect, use list_sessions and get_status to find an existing pause. "
+            "Use save_breakpoint_config to reuse breakpoints on a fresh launch. "
             "When debugging a Playwright test, `get_page_state` additionally "
             "exposes the live browser page; for non-Playwright sessions it "
             "reports `available: false` and the other tools work the same."
@@ -110,6 +111,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         env_file: str | None = None,
         python_executable: str | None = None,
         connect_timeout: float | None = None,
+        breakpoint_config: str | None = None,
     ) -> dict[str, Any]:
         """Create a new debug session.
 
@@ -134,6 +136,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
            neither `module` nor `script` is set, this is the default.
 
         Other parameters:
+          - `breakpoint_config`: restore a name from list_breakpoint_configs
+            before execution starts. Pass the same project `cwd` and
+            `breakpoint_lines=[]`. This can run saved conditions and log
+            expressions. Only select a trusted configuration. Edits are
+            saved to that name. Omit it for a session-only launch.
           - `cwd`: working directory for the launched process.  Relative
             `script`, `primary_file`, `test_file` and `env_file` paths,
             and relative `file` paths given to the breakpoint tools
@@ -185,6 +192,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             env_file=env_file,
             python_executable=python_executable,
             connect_timeout=connect_timeout,
+            breakpoint_config=breakpoint_config,
         )
 
     @mcp.tool()
@@ -203,6 +211,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         script or module, primary_file and pid (null until debugpy reports
         it). The status values are the same as for get_status. Retry on
         "busy". Use get_status with the chosen session_id to inspect a stop.
+        If present, breakpoint_config names the selected configuration.
 
         Pass include_exited=True to also find programs that ended before
         you reconnected. Read their output with get_status and remove them
@@ -417,6 +426,33 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     # -----------------------------------------------------------------
     # Breakpoint management
     # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def save_breakpoint_config(session_id: str, name: str) -> dict[str, Any]:
+        """Save the current breakpoints under a new name and select it.
+
+        Requires an explicit project cwd at launch and source files inside it.
+        Saves requested lines, conditions, hit conditions, log messages and
+        exception filters. Further breakpoint edits update this name. An
+        existing name is never overwritten. To restore on a new run, use
+        create_session with the same cwd, breakpoint_config=name and
+        breakpoint_lines=[].
+        """
+        return await service.save_breakpoint_config(mgr, session_id, name)
+
+    @mcp.tool()
+    async def list_breakpoint_configs(cwd: str) -> dict[str, Any]:
+        """List saved breakpoint configuration names for this project cwd in data.names."""
+        return await service.list_breakpoint_configs(cwd)
+
+    @mcp.tool()
+    async def delete_breakpoint_config(cwd: str, name: str) -> dict[str, Any]:
+        """Delete a saved name for this project cwd. Live breakpoints stay in place.
+
+        Sessions still using that name cannot save further edits to it.
+        Use save_breakpoint_config to select a new name.
+        """
+        return await service.delete_breakpoint_config(cwd, name)
 
     @mcp.tool()
     async def add_breakpoints(
