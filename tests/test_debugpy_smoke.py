@@ -311,6 +311,24 @@ def test_a_resume_while_the_program_runs_is_refused_and_the_session_stays_usable
         session.continue_execution(thread_id)
 
 
+def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "import threading, time\ndef worker():\n    time.sleep(0.3)\n    n = 42\n    print(n)\nt = threading.Thread(target=worker)\nt.start()\nt.join()\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[5], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    main_thread = next(t["id"] for t in session.get_threads()["body"]["threads"] if t["name"] == "MainThread")
+    assert main_thread != stop["thread_id"]
+    # debugpy can acknowledge the request without resuming the worker.
+    session.step_over(main_thread)
+    status = session.get_status()
+    assert status.items() >= stop.items()
+    assert session.evaluate("n", status["frame_id"]) == "42"
+    session.continue_execution(status["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
 def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("x = 1\nx += 10\nprint(x)\n", encoding="utf-8")
     session = manager.create_session(

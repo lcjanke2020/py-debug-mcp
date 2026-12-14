@@ -177,19 +177,28 @@ class DAPClient:
             self.current_stop = msg
             self.execution_state = "stopped"
         elif event == _CONTINUED_EVENT:
-            self._drop_queued_events((_STOPPED_EVENT,))
             body = msg.get("body") or {}
-            if body.get("allThreadsContinued"):
-                self.current_stop = None
-                self.execution_state = "running"
-            elif self.current_stop and self.current_stop["body"].get("threadId") == body.get("threadId"):
-                # Other threads may still be paused, but these frames are gone.
-                self.current_stop = None
-                self.execution_state = "partial"
+            self._continued(body.get("threadId"), all_threads=body.get("allThreadsContinued", False))
         elif event in _END_EVENTS:
             self.current_stop = None
             self.execution_state = "exited"
         return msg
+
+    def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
+        """Retire stops only for the threads that resumed."""
+        if self.execution_state in ("exited", "disconnected"):
+            return
+        if all_threads:
+            self._drop_queued_events((_STOPPED_EVENT,))
+            self.execution_state = "running"
+        else:
+            self._event_queue = deque(msg for msg in self._event_queue if msg.get("event") != _STOPPED_EVENT or msg["body"].get("threadId") != thread_id)
+            if self.current_stop is not None and self.current_stop["body"].get("threadId") != thread_id:
+                return
+            # A response may have cleared the frame already. Other threads
+            # can still be paused and must remain resumable.
+            self.execution_state = "partial"
+        self.current_stop = None
 
     def _drop_queued_events(self, event_types: Collection[str]) -> int:
         kept = [msg for msg in self._event_queue if msg.get("event") not in event_types]
@@ -507,15 +516,22 @@ class DAPClient:
 
     def _resume(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
         previous = self.current_stop
+        previous_state = self.execution_state
         seq = self.send_request(command, arguments)
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             label = "next (stepOver)" if command == "next" else command
             raise RuntimeError(f"DAP {label} failed: {resp}")
-        # A successful response ends the old stop even if the continued
-        # event is delayed. A fast step may already have stopped again
-        # while we read the response, even on the very same line.
-        if previous is not None and self.current_stop is previous:
+        # Events already read during this request take precedence. A fast
+        # step can even have stopped again on the very same line.
+        if self.current_stop is not previous or self.execution_state != previous_state:
+            return resp
+        thread_id = arguments["threadId"]
+        if command == "continue":
+            self._continued(thread_id, all_threads=(resp.get("body") or {}).get("allThreadsContinued", True))
+        elif previous is not None and previous["body"].get("threadId") == thread_id:
+            # A step on a *different* thread (e.g. one blocked in join)
+            # can succeed without ever resuming the stopped thread.
             self.current_stop = None
             self.execution_state = "running"
             self._drop_queued_events((_STOPPED_EVENT,))
