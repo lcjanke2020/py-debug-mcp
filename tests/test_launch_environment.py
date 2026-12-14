@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -247,6 +248,23 @@ def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
     (tmp_path / "python").symlink_to(sys.executable)
     with pytest.raises(RuntimeError, match="No python or python3 on PATH"):
         check_environment(cwd=str(tmp_path), runner=[], env={"PATH": path})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_final_signal_rejected_after_exit_preserves_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    killpg = os.killpg
+    attempted = []
+
+    def reject_final_signal(pid: int, signum: int) -> None:
+        attempted.append(signum)
+        if signum == signal.SIGKILL:
+            raise PermissionError
+        killpg(pid, signum)
+
+    monkeypatch.setattr(os, "killpg", reject_final_signal)
+    with pytest.raises(TimeoutError, match="connect_timeout"):
+        check_environment(runner=[sys.executable, "-c", "import time; time.sleep(5)"], connect_timeout=0.5)
+    assert attempted == [signal.SIGTERM, signal.SIGKILL]
 
 
 @pytest.mark.parametrize("mode", ["uv", "wrapper", "capturing-wrapper"])

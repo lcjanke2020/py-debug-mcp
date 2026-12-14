@@ -91,7 +91,13 @@ def _stop_probe(process: subprocess.Popen[bytes]) -> None:
                     time.sleep(0.02)
             else:
                 time.sleep(1)
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except PermissionError:
+                # A group with only a zombie leader may reject the final
+                # signal. Preserve the timeout if the leader has exited.
+                if process.poll() is None:
+                    raise
         return
     if os.name == "nt":
         with suppress(OSError, subprocess.TimeoutExpired):
