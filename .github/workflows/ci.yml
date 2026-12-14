@@ -43,7 +43,7 @@ jobs:
         run: uv run --no-sync python scripts/check_dist.py dist
 
   # Exercise native file IDs, creation times and SQLite paths on the
-  # other platforms where sessions can reuse saved expressions.
+  # other platforms, plus launch probes and shutdown cleanup on macOS.
   breakpoint-store:
     strategy:
       fail-fast: false
@@ -59,6 +59,10 @@ jobs:
 
       - name: Test saved breakpoints on Python 3.14
         run: uv run --locked --python 3.14 pytest -v tests/test_breakpoint_store.py
+
+      - name: Test launch probes and shutdown on macOS
+        if: runner.os == 'macOS'
+        run: uv run --locked --python 3.14 pytest -v tests/test_launch_environment.py tests/test_server_shutdown.py tests/test_output_tail.py
 
   # The eval project under evals/: its type check and its tests.  They need
   # no model and no key: a scripted model drives the real server.  Ruff

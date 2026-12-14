@@ -7,8 +7,10 @@ import subprocess
 import sys
 import time
 import venv
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import debugpy  # noqa: T100 - compare the launched debugger with the installed package
 import pytest
@@ -248,6 +250,81 @@ def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
     (tmp_path / "python").symlink_to(sys.executable)
     with pytest.raises(RuntimeError, match="No python or python3 on PATH"):
         check_environment(cwd=str(tmp_path), runner=[], env={"PATH": path})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("returncode", [None, 0])
+def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: pytest.MonkeyPatch, returncode: int | None) -> None:
+    process = Mock(spec=subprocess.Popen, pid=123, returncode=None)
+
+    def finish_wait(timeout: float) -> int:
+        if returncode is None:
+            raise subprocess.TimeoutExpired("probe", timeout)
+        process.returncode = returncode
+        return returncode
+
+    process.wait.side_effect = finish_wait
+    killpg = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(os, "killpg", killpg)
+    if returncode is None:
+        with pytest.raises(PermissionError):
+            launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
+    else:
+        launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
+    killpg.assert_called_once_with(process.pid, signal.SIGTERM)
+    process.wait.assert_called_once_with(timeout=1)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_probe_permission_error_does_not_wait_for_live_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = launch_environment.LaunchEnvironment().start([sys.executable, "-c", "import time; time.sleep(8)"], probe=True)
+    try:
+        monkeypatch.setattr(launch_environment.LaunchEnvironment, "start", Mock(return_value=process))
+        monkeypatch.setattr(os, "killpg", Mock(side_effect=PermissionError("signal denied")))
+        with pytest.raises(PermissionError, match="signal denied"):
+            check_environment(runner=[], python_executable=sys.executable, connect_timeout=0.1)
+        assert process.poll() is None, "check_environment waited until the runner exited"
+        for pipe in (process.stdout, process.stderr):
+            assert pipe is not None
+            assert pipe.closed
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_exited_wrapper_with_detached_pipe_holder_preserves_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    killpg = os.killpg
+    rejected = []
+
+    def record_native_signal(pid: int, signum: int) -> None:
+        try:
+            killpg(pid, signum)
+        except PermissionError:
+            rejected.append(signum)
+            raise
+
+    monkeypatch.setattr(os, "killpg", record_native_signal)
+    child_pid = tmp_path / "child.pid"
+    wrapper = (
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+        f"Path({str(child_pid)!r}).write_text(str(child.pid))\n"
+    )
+    # Exit without running the probe: this tests pipe cleanup independently
+    # of debugpy startup time, including on a busy macOS CI runner.
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="connect_timeout"):
+            check_environment(runner=[sys.executable, "-c", wrapper], python_executable=sys.executable, connect_timeout=2)
+        assert time.monotonic() - start < 5, "timeout waited for the detached pipe holder"
+        if sys.platform == "darwin":
+            assert rejected == [signal.SIGTERM], "the native first-signal rejection was not exercised"
+    finally:
+        if child_pid.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(child_pid.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")

@@ -10,6 +10,7 @@ import time
 from contextlib import suppress
 from importlib.util import find_spec
 from pathlib import Path
+from threading import Thread
 from typing import Self, TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -82,7 +83,18 @@ def _stop_probe(process: subprocess.Popen[bytes]) -> None:
         # unreaped so its group ID cannot be reused before the final signal.
         # Descendants may have their own pipes, so EOF cannot prove exit.
         with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except PermissionError:
+                # Darwin can reject the signal once a leader begins exiting,
+                # even before it becomes waitable. Bound the wait so real
+                # permission failures still surface. Once reaped, do not signal
+                # its group again: the ID could be reused.
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1)
+                if process.returncode is None:
+                    raise
+                return
             if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
                 deadline = time.monotonic() + 1
                 while time.monotonic() < deadline:
@@ -244,11 +256,23 @@ class LaunchEnvironment(BaseModel):
         python = self.python_argv()
         if cancel is not None and cancel.is_set():
             raise RuntimeError("check_environment: the check was cancelled")
-        with self.start([*python, "-c", _PROBE, *self.debugger_argv(), "--version"], probe=True) as process:
+        process = self.start([*python, "-c", _PROBE, *self.debugger_argv(), "--version"], probe=True)
+        try:
             stdout = _ProbeOutput()
             start_pipe_drain(process.stdout, stdout)
             stderr = start_pipe_drain(process.stderr)
             _wait_for_probe(process, stdout, stderr, timeout, cancel)
+        finally:
+            # Popen.__exit__ waits forever if the OS denied the stop signal.
+            # Close our pipes and let a background waiter reap a surviving runner.
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+            if process.returncode is None:
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    Thread(target=process.wait, daemon=True).start()
         if stdout.record is None:
             detail = self.startup_error(stderr.text().strip() or stdout.text().strip())
             raise RuntimeError(f"Could not identify Python (exit code {process.returncode}). {detail}".rstrip())

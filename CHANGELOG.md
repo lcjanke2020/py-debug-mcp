@@ -4,7 +4,7 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
-## Unreleased
+## 0.1.2
 
 ### Saved breakpoints
 
@@ -26,7 +26,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 - **Changed interpreter selection.** An explicit `python_executable` runs directly when no runner is supplied. With `runner=[]` and no interpreter, each PATH directory is checked for `python` and then `python3`. Local launches now exclude the server's virtual environment from the inherited PATH. If you relied on it, set `python_executable` explicitly.
 - **Local launches use the server's debugpy.** Nonempty custom runners keep their previous `-m debugpy` invocation. A missing debugger now comes with a suggested fix.
 - **Breaking for scripts that import from a separate working directory.** Local script launches now follow `python path/to/script.py` and put the script's directory on the import path. If your script also imports packages from `cwd`, use `module=` with `primary_file=` or include the working directory in `env={"PYTHONPATH": "/path/to/project"}`.
-- **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment.
+- **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment. If a wrapper exits while a detached child keeps its output pipes open, the check reports a timeout after `connect_timeout`.
 
 ### Tool descriptions
 
@@ -39,6 +39,15 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 - The examples of station 6 key the options of a line by its number, as the tool expects. They had the placeholder name in quotes, which the tool rejects.
 - Station 3 steps into the helper before it sets the breakpoint there. A step that lands on a line with a breakpoint is reported as a breakpoint stop, so the old order did not show the step.
 - The instructions now also list the `BP:STATION_3_CALL` marker, and say how to try `pause` and how to read the exception at an exception stop.
+
+### Known limitations
+
+- Stopping with an SSE client connected can log an ASGI traceback even though cleanup succeeds ([#8](https://github.com/lcjanke2020/py-debug-mcp/issues/8)).
+- Shutdown waits at most 45 seconds for a session that is starting. A longer launch can leave its program running ([#9](https://github.com/lcjanke2020/py-debug-mcp/issues/9)).
+- `set_variable` can report success when debugpy rejected the value expression. Read the returned value and verify the variable before continuing ([#10](https://github.com/lcjanke2020/py-debug-mcp/issues/10)).
+- `goto` can end a program that treats warnings as errors when the paused function has local variables that are not assigned yet ([#12](https://github.com/lcjanke2020/py-debug-mcp/issues/12)).
+
+These issues remain open for separate fixes; this release adds interpreter selection, session recovery and saved breakpoints.
 
 ## 0.1.1
 
