@@ -85,6 +85,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         path belongs only to this check. Omit it when creating the session.
         """
         return await service.check_environment(
+            mgr,
             cwd=cwd,
             runner=runner,
             python_executable=python_executable,

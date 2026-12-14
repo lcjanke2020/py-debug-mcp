@@ -10,11 +10,15 @@ import time
 from contextlib import suppress
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Self
+from typing import Self, TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from py_debug_mcp.process_output import OUTPUT_TAIL_BYTES, OutputTail, start_pipe_drain
+
+
+if TYPE_CHECKING:
+    from threading import Event
 
 
 def _project_python(cwd: str | None) -> str | None:
@@ -118,15 +122,27 @@ class _ProbeOutput(OutputTail):
         return (tail.partition("\n")[2] if marker else tail).strip()
 
 
-def _wait_for_probe(process: subprocess.Popen[bytes], stdout: OutputTail, stderr: OutputTail, timeout: float) -> None:
-    """Wait for both pipes and the process under one deadline."""
+def _wait_for_probe(process: subprocess.Popen[bytes], stdout: OutputTail, stderr: OutputTail, timeout: float, cancel: Event | None) -> None:
+    """Give the probe worker sole ownership of signaling and reaping its group."""
     deadline = time.monotonic() + timeout
-    # Keep the leader unreaped until both pipes close. A child may
-    # still hold a pipe after the wrapper has exited.
-    for stream in (stdout, stderr):
-        if not stream.drained.wait(deadline - time.monotonic()):
-            raise subprocess.TimeoutExpired(process.args, timeout)
-    process.wait(timeout=deadline - time.monotonic())
+    while True:
+        if cancel is not None and cancel.is_set():
+            _stop_probe(process)
+            raise RuntimeError("check_environment: the check was cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _stop_probe(process)
+            raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.")
+        interval = min(remaining, 0.1) if cancel is not None else remaining
+        # Don't reap the leader while a descendant may still hold a pipe.
+        if not stdout.drained.is_set():
+            stdout.drained.wait(interval)
+        elif not stderr.drained.is_set():
+            stderr.drained.wait(interval)
+        else:
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=interval)
+                return
 
 
 class LaunchEnvironment(BaseModel):
@@ -217,18 +233,16 @@ class LaunchEnvironment(BaseModel):
         except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
             raise RuntimeError(f"Cannot start {command[0]!r}: {exc}. Check cwd, PATH and permissions or set python_executable.") from exc
 
-    def check(self, timeout: float) -> dict[str, str | bool]:
+    def check(self, timeout: float, cancel: Event | None = None) -> dict[str, str | bool]:
         """Run the chosen debugpy entry point with --version, without launching a program."""
         python = self.python_argv()
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("check_environment: the check was cancelled")
         with self.start([*python, "-c", _PROBE, *self.debugger_argv(), "--version"], probe=True) as process:
             stdout = _ProbeOutput()
             start_pipe_drain(process.stdout, stdout)
             stderr = start_pipe_drain(process.stderr)
-            try:
-                _wait_for_probe(process, stdout, stderr, timeout)
-            except subprocess.TimeoutExpired:
-                _stop_probe(process)
-                raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.") from None
+            _wait_for_probe(process, stdout, stderr, timeout, cancel)
         if stdout.record is None:
             detail = self.startup_error(stderr.text().strip() or stdout.text().strip())
             raise RuntimeError(f"Could not identify Python (exit code {process.returncode}). {detail}".rstrip())

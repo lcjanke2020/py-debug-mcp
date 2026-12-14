@@ -107,6 +107,38 @@ def test_the_server_of_a_test_ends_the_program_of_a_session_that_is_left_open(tm
         _kill_leftover(debuggee)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
+    """A long check must not keep running when its server is restarted."""
+    proc, port = server
+    pid_file = tmp_path / "probe.pid"
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os, pathlib, time\npathlib.Path('probe.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n",
+    )
+    options = {"cwd": str(tmp_path), "env": {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1"}, "connect_timeout": 60}
+    async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        call = asyncio.create_task(client.call_tool("check_environment", options))
+        pid = await asyncio.to_thread(_read_pid, pid_file, "the environment probe")
+        try:
+            proc.send_signal(signum)
+            async with asyncio.timeout(10):
+                await asyncio.gather(call, return_exceptions=True)
+            proc.wait(timeout=5)
+            assert proc.returncode == -signum
+            assert not _is_running(pid), "the environment probe outlived its server"
+        finally:
+            _kill_leftover(pid)
+
+
+def test_no_environment_checks_during_shutdown() -> None:
+    manager = SessionManager()
+    manager.terminate_all()
+    with pytest.raises(RuntimeError, match="check_environment: the server is shutting down"):
+        manager.check_environment()
+
+
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 def test_signal_ends_the_program_under_debug(
     server: tuple[subprocess.Popen[bytes], int],

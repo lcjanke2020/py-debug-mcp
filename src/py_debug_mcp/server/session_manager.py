@@ -747,6 +747,7 @@ def check_environment(
     env: dict[str, str] | None = None,
     env_file: str | None = None,
     connect_timeout: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict[str, str | bool]:
     """Use the same working directory, overrides and timeout as a launch."""
     timeout = DEFAULT_CONNECT_TIMEOUT if connect_timeout is None else connect_timeout
@@ -759,7 +760,7 @@ def check_environment(
         python_executable=python_executable,
         env=_resolve_env(env, env_file, cwd) or {},
     )
-    return launch.check(timeout)
+    return launch.check(timeout, cancel)
 
 
 def _reject_blank_arguments(arguments: dict[str, str | None], *, tool: str = "create_session") -> None:
@@ -912,14 +913,31 @@ class SessionManager:
     def __init__(self) -> None:
         self._sessions: dict[str, DebugSession] = {}
         self._lock = threading.Lock()
-        # Sessions that are being created or terminated by another thread.
+        # Environment checks and sessions being created or terminated.
         # Their program may be running, but they are not in `_sessions`:
         # a new session is registered only when its constructor returns,
         # and `terminate_session` removes a session before it ends it.
         self._in_flight = 0
         self._none_in_flight = threading.Condition(self._lock)
-        # Set when `terminate_all` begins.  No session is created after that.
         self._shutting_down = False
+        self._probes: set[threading.Event] = set()
+
+    def _begin(self, tool: str, probe: threading.Event | None = None) -> None:
+        with self._lock:
+            if self._shutting_down:
+                raise RuntimeError(f"{tool}: the server is shutting down")
+            if probe is not None:
+                self._probes.add(probe)
+            self._in_flight += 1
+
+    def check_environment(self, *, cancel: threading.Event | None = None, **options: Any) -> dict[str, str | bool]:
+        """Register the worker before launch so shutdown can stop it at any stage."""
+        cancel = cancel or threading.Event()
+        self._begin("check_environment", cancel)
+        try:
+            return check_environment(cancel=cancel, **options)
+        finally:
+            self._done(cancel)
 
     def create_session(
         self,
@@ -984,11 +1002,7 @@ class SessionManager:
         if breakpoint_lines is None:
             raise ValueError("create_session: `breakpoint_lines` is required")
 
-        with self._lock:
-            if self._shutting_down:
-                msg = "create_session: the server is shutting down"
-                raise RuntimeError(msg)
-            self._in_flight += 1
+        self._begin("create_session")
         try:
             return self._launch_and_register(
                 breakpoint_lines,
@@ -1031,9 +1045,11 @@ class SessionManager:
         )
         return session
 
-    def _done(self) -> None:
-        """Record that a creation or termination in flight has finished."""
+    def _done(self, probe: threading.Event | None = None) -> None:
+        """Record that an environment check, creation or termination has finished."""
         with self._none_in_flight:
+            if probe is not None:
+                self._probes.discard(probe)
             self._in_flight -= 1
             self._none_in_flight.notify_all()
 
@@ -1056,7 +1072,8 @@ class SessionManager:
     def terminate_all(self) -> None:
         """Terminate all active sessions (used on server shutdown).
 
-        No session is created after this call has begun.
+        Refuse new launches and checks, and ask probe workers to stop their
+        process groups before the server exits.
 
         A session that another thread is still creating has launched its
         program but is not registered yet, and a session that another
@@ -1069,15 +1086,17 @@ class SessionManager:
         """
         with self._none_in_flight:
             self._shutting_down = True
+            for probe in self._probes:
+                probe.set()
             if self._sessions or self._in_flight:
                 logger.info(
-                    "Shutting down: %d open session(s), %d being created or terminated",
+                    "Shutting down: %d open session(s), %d launch, termination or check operation(s) in progress",
                     len(self._sessions),
                     self._in_flight,
                 )
             if not self._none_in_flight.wait_for(lambda: self._in_flight == 0, timeout=SHUTDOWN_WAIT):
                 logger.warning(
-                    "%d session(s) still being created or terminated after %.0f seconds; their programs may be left running",
+                    "%d operation(s) still in progress after %.0f seconds; their programs may be left running",
                     self._in_flight,
                     SHUTDOWN_WAIT,
                 )
