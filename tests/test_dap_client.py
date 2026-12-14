@@ -487,6 +487,29 @@ class TestCurrentStop:
         assert client.current_stop is stop
         assert client.wait_for_event("stopped", timeout=0) == stop
 
+    @pytest.mark.parametrize("response_first", [True, False])
+    @pytest.mark.parametrize("method", ["step_over", "goto"])
+    def test_motion_on_one_thread_preserves_the_other_pending_stop(self, wired, response_first, method) -> None:
+        client, peer = wired
+        first = {"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 1}}
+        second = {"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 2}}
+        peer.sendall(_frame(first) + _frame(second))
+        client.poll()
+        assert client.current_stop == second
+
+        response = _frame({"type": "response", "request_seq": 1, "success": True})
+        continued = _frame({"type": "event", "event": "continued", "body": {"threadId": 2, "allThreadsContinued": False}})
+        peer.sendall(response + continued if response_first else continued + response)
+        if method == "goto":
+            client.goto(2, 3)
+        else:
+            client.step_over(2)
+
+        assert client.wait_for_event("continued", timeout=2)
+        assert client.wait_until_paused(0)
+        assert client.wait_for_event("stopped", timeout=0) == first
+        assert client.wait_for_event("stopped", timeout=0) is None
+
     @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out", "goto"])
     def test_success_invalidates_an_uncollected_stop_even_before_continued(self, wired, method) -> None:
         client, peer = wired

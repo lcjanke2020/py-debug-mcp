@@ -192,13 +192,17 @@ class DAPClient:
             self._drop_queued_events((_STOPPED_EVENT,))
             self.execution_state = "running"
         else:
-            self._event_queue = deque(msg for msg in self._event_queue if msg.get("event") != _STOPPED_EVENT or msg["body"].get("threadId") != thread_id)
+            self._drop_thread_stops(thread_id)
             if self.current_stop is not None and self.current_stop["body"].get("threadId") != thread_id:
                 return
             # A response may have cleared the frame already. Other threads
             # can still be paused and must remain resumable.
             self.execution_state = "partial"
         self.current_stop = None
+
+    def _drop_thread_stops(self, thread_id: int | None) -> None:
+        """Keep pending stops for threads that did not resume."""
+        self._event_queue = deque(msg for msg in self._event_queue if msg.get("event") != _STOPPED_EVENT or msg["body"].get("threadId") != thread_id)
 
     def _drop_queued_events(self, event_types: Collection[str]) -> int:
         kept = [msg for msg in self._event_queue if msg.get("event") not in event_types]
@@ -533,12 +537,13 @@ class DAPClient:
         thread_id = arguments["threadId"]
         if command == "continue":
             self._continued(thread_id, all_threads=(resp.get("body") or {}).get("allThreadsContinued", True))
-        elif previous is not None and previous["body"].get("threadId") == thread_id:
-            # A step on a *different* thread (e.g. one blocked in join)
-            # can succeed without ever resuming the stopped thread.
-            self.current_stop = None
-            self.execution_state = "running"
-            self._drop_queued_events((_STOPPED_EVENT,))
+        else:
+            # A step or goto response only confirms motion on its target.
+            # A later continued event may tell us all threads resumed.
+            self._drop_thread_stops(thread_id)
+            if previous is not None and previous["body"].get("threadId") == thread_id:
+                self.current_stop = None
+                self.execution_state = "running"
         return resp
 
     def continue_execution(self, thread_id: int) -> dict[str, Any]:
