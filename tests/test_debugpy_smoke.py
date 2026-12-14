@@ -7,6 +7,7 @@ handling and the session manager are exercised together.
 """
 
 import sys
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -327,6 +328,40 @@ def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path
     assert session.evaluate("n", status["frame_id"]) == "42"
     session.continue_execution(status["thread_id"])
     assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
+def test_a_second_wait_does_not_hide_a_collected_stop(manager, tmp_path, monkeypatch) -> None:
+    (tmp_path / "app.py").write_text("answer = 42\nprint(answer)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    entered = threading.Event()
+    assert session.dap is not None
+    original = session.dap.wait_for_any_event
+
+    def wait(*args, **kwargs):
+        entered.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session.dap, "wait_for_any_event", wait)
+    cancel = threading.Event()
+    waiter = threading.Thread(target=session.wait_for_stopped, kwargs={"timeout": 10, "cancel": cancel})
+    waiter.start()
+    try:
+        assert entered.wait(timeout=2)
+        deadline = time.monotonic() + 1
+        while True:
+            [summary] = manager.list_sessions()
+            status = session.get_status()
+            if "busy" not in (summary["status"], status["status"]) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        assert summary["status"] == "stopped"
+        assert status.items() >= stop.items()
+        assert waiter.is_alive()
+    finally:
+        cancel.set()
+        waiter.join(timeout=2)
+    assert not waiter.is_alive()
 
 
 def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path) -> None:

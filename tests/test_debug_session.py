@@ -351,6 +351,26 @@ class TestStatus:
         assert session.summary() is None
         dap.stack_trace.assert_not_called()
 
+    def test_resume_after_stack_response_discards_the_old_frames(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        dap.current_stop = _stopped_event()
+        dap.execution_state = "stopped"
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(2, "main", 3, project / "app.py")]}}
+
+        def poll() -> None:
+            if dap.stack_trace.called:
+                dap.current_stop = None
+                dap.execution_state = "running"
+
+        dap.poll.side_effect = poll
+        assert session.get_status() == {"session_id": session.session_id, "alive": True, "status": "running"}
+
+    def test_termination_invalidates_the_stop_even_before_process_exit(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.current_stop = _stopped_event()
+        dap.execution_state = "stopped"
+        session.terminate()
+        assert session.get_status()["status"] == "exited"
+        dap.stack_trace.assert_not_called()
+
     def test_debugger_output_is_reported_while_the_program_runs(self, session: DebugSession, dap: MagicMock) -> None:
         dap.output.return_value = "x" * 2500 + "n=3\n"
 
@@ -372,7 +392,7 @@ class TestStatus:
         assert [name for name, _args, _kwargs in dap.mock_calls] == ["poll", "output"]
 
     def test_status_does_not_wait_for_a_call_that_holds_the_connection(self, session: DebugSession, dap: MagicMock) -> None:
-        """A long `wait_for_stopped` holds the lock, and reads the connection itself."""
+        """A stack request holds the lock and reads the connection itself."""
         dap.reset_mock()
         dap.output.return_value = "n=3\n"
         entered, release = threading.Event(), threading.Event()
@@ -381,8 +401,8 @@ class TestStatus:
             entered.set()
             release.wait(timeout=10)
 
-        dap.wait_for_any_event.side_effect = long_wait
-        waiter = threading.Thread(target=session.wait_for_stopped, kwargs={"timeout": 5})
+        dap.stack_trace.side_effect = long_wait
+        waiter = threading.Thread(target=session.get_stack_trace, args=(1,))
         waiter.start()
         try:
             assert entered.wait(timeout=10)
@@ -397,6 +417,13 @@ class TestStatus:
 
 
 class TestWaitForStopped:
+    def test_queued_stop_followed_by_exit_needs_no_stack_request(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
+        dap.execution_state = "exited"
+        dap.wait_for_any_event.return_value = _stopped_event()
+        child.wait.return_value = 0
+        assert session.wait_for_stopped(timeout=0) == {"status": "exited", "return_code": 0}
+        dap.stack_trace.assert_not_called()
+
     def test_reports_the_frame_where_execution_stopped(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         """Stopped in a helper called from the primary file: both frames are reported."""
         dap.wait_for_any_event.return_value = _stopped_event()
@@ -419,7 +446,7 @@ class TestWaitForStopped:
             "line": 2,
             "function": "score",
         }
-        dap.wait_for_any_event.assert_called_once_with(("stopped", "terminated", "exited"), timeout=5)
+        dap.wait_for_any_event.assert_called_once_with(("stopped", "terminated", "exited"), timeout=0)
 
     def test_both_frame_ids_are_equal_for_a_stop_in_the_primary_file(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         dap.wait_for_any_event.return_value = _stopped_event("step")
@@ -446,7 +473,7 @@ class TestWaitForStopped:
     def test_reports_a_timeout_while_the_program_is_running(self, session: DebugSession, dap: MagicMock) -> None:
         dap.wait_for_any_event.return_value = None
 
-        assert session.wait_for_stopped(timeout=5) == {"status": "timeout"}
+        assert session.wait_for_stopped(timeout=0.1) == {"status": "timeout"}
 
     def test_reports_the_exit_code_when_the_program_ends(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
         dap.wait_for_any_event.return_value = {"type": "event", "event": "terminated", "body": {}}
@@ -460,8 +487,7 @@ class TestWaitForStopped:
         session.wait_for_stopped(timeout=5)
 
         assert session.wait_for_stopped(timeout=60) == {"status": "exited", "return_code": 0}
-        # The second wait only looks at what was already received.
-        assert dap.wait_for_any_event.call_args.kwargs == {"timeout": 0}
+        dap.wait_for_any_event.assert_called_once()
 
     def test_exit_code_is_none_when_the_process_has_not_finished(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
         dap.wait_for_any_event.return_value = {"type": "event", "event": "terminated", "body": {}}

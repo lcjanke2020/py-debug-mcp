@@ -50,6 +50,9 @@ _END_EVENTS = ("terminated", "exited")
 _RESUMED_EVENT = "continued"
 # How long a resume request waits for that event after its response.
 RESUME_CONFIRM_WAIT = 2.0
+# Sleep outside the DAP lock between checks so a second client can inspect
+# the session or interrupt the program during a long wait.
+_STOP_POLL_INTERVAL = 0.05
 # How long a request that needs a paused program waits for a stop that is
 # still on its way before it concludes that the program is not paused.  The
 # stop of a step over an ordinary line arrives within milliseconds.
@@ -132,8 +135,8 @@ class DebugSession:
         self._dap_lock = threading.Lock()
         # Per-file, per-line breakpoint options (condition, hitCondition, logMessage)
         self._options_by_file: dict[str, dict[int, dict[str, str]]] = {}
-        # Guards the two breakpoint tables.  `list_breakpoints` reads them
-        # without the DAP lock, which a long `wait_for_stopped` can hold.
+        # Guards the two breakpoint tables. `list_breakpoints` reads them
+        # without waiting behind a DAP request.
         self._breakpoint_table_lock = threading.Lock()
         # Watch expressions list
         self._watch_expressions: list[str] = []
@@ -259,7 +262,7 @@ class DebugSession:
     # DAP operations (exposed via MCP tools)
     # ------------------------------------------------------------------
 
-    def wait_for_stopped(self, timeout: float = 60) -> dict[str, Any]:
+    def wait_for_stopped(self, timeout: float = 60, *, cancel: threading.Event | None = None) -> dict[str, Any]:
         """Wait until the debuggee stops, its program ends, or *timeout* passes.
 
         The result always has a ``status``:
@@ -280,29 +283,46 @@ class DebugSession:
         On a stop this also disables Playwright timeouts, so that a
         paused session does not trip them.
         """
-        dap = self._require_dap()
-        if self._ended or (self.proc is not None and self.proc.poll() is not None):
-            # Nothing more can arrive; only look at what was already received.
-            timeout = 0
-        with self._dap_lock:
-            try:
-                event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=timeout)
-            except ConnectionError:
-                # debugpy closes the connection when the debuggee is gone.
-                if self.proc is None or self.proc.poll() is None:
-                    raise
-                event = {"event": _END_EVENTS[0]}
-            if event is not None and event["event"] == _STOP_EVENT and dap.execution_state != "exited":
-                stop = self._describe_stop(event)
-                inspector = self._require_inspector()
-                if inspector.is_available(stop["primary_frame_id"]):
-                    inspector.disable_timeouts(stop["primary_frame_id"])
-                return stop
-            if event is not None:
-                self._ended = True
-        if not self._ended and (self.proc is None or self.proc.poll() is None):
-            return {"status": "timeout"}
+        deadline = time.monotonic() + timeout
+        cancel = cancel or threading.Event()
+        while True:
+            with self._dap_lock:
+                if cancel.is_set():
+                    return {"status": "timeout"}
+                if self._ended or (self.proc is not None and self.proc.poll() is not None):
+                    break
+                try:
+                    stop = self._poll_stop()
+                except ConnectionError:
+                    # debugpy closes the connection when the program ends.
+                    if self.proc is None or self.proc.poll() is None:
+                        raise
+                    break
+                if stop is not None:
+                    return stop
+                if self._ended:
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or cancel.wait(min(remaining, _STOP_POLL_INTERVAL)):
+                return {"status": "timeout"}
         return {"status": "exited", "return_code": self._return_code_after_end()}
+
+    def _poll_stop(self) -> dict[str, Any] | None:
+        """Collect one pending stop under the DAP lock, without waiting for a new one."""
+        dap = self._require_dap()
+        event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=0)
+        if dap.execution_state == "disconnected":
+            raise ConnectionError("DAP connection closed")
+        if dap.execution_state == "exited" or (event is not None and event["event"] in _END_EVENTS):
+            self._ended = True
+            return None
+        if event is None:
+            return None
+        stop = self._describe_stop(event)
+        inspector = self._require_inspector()
+        if inspector.is_available(stop["primary_frame_id"]):
+            inspector.disable_timeouts(stop["primary_frame_id"])
+        return stop
 
     def _describe_stop(self, event: dict[str, Any]) -> dict[str, Any]:
         """Describe a pause without evaluating anything in the program."""

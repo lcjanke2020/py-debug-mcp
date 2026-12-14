@@ -153,7 +153,12 @@ async def wait_for_stopped(
     ``data["watches"]``.
     """
     session = _require_session(manager, session_id)
-    result = await asyncio.to_thread(session.wait_for_stopped, timeout=timeout)
+    # A cancelled client must not leave a worker collecting future stops.
+    cancel = threading.Event()
+    try:
+        result = await asyncio.to_thread(session.wait_for_stopped, timeout=timeout, cancel=cancel)
+    finally:
+        cancel.set()
     if auto_evaluate_watches and result["status"] == "stopped" and session.list_watches():
         result["watches"] = await asyncio.to_thread(session.evaluate_watches, result["frame_id"])
     return {"ok": True, "data": result}
