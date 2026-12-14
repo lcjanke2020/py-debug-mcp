@@ -131,6 +131,37 @@ def test_plain_script_session_from_breakpoint_to_exit(manager) -> None:
     assert "total=120" in status["stdout"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlinks")
+@pytest.mark.parametrize("link", ["cwd", "script"])
+def test_saving_and_restoring_preserve_live_breakpoint_paths(manager, tmp_path, isolated_state, link) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    script = project / "app.py"
+    script.write_text("a = 1\nprint(a)\n", encoding="utf-8")
+    alias = tmp_path / "alias"
+    alias.symlink_to(project)
+    (project / "link.py").symlink_to(script)
+    cwd, name = (alias, "app.py") if link == "cwd" else (project, "link.py")
+    launch = {"script": name, "cwd": str(cwd), "python_executable": sys.executable}
+    original = manager.create_session(**launch, breakpoint_lines=[1, 2])
+    stop = original.wait_for_stopped(timeout=15)
+    assert stop["line"] == 1
+    original.save_breakpoint_config("both")
+    assert original.list_breakpoints() == {stop["file"]: [1, 2]}
+    original.save_breakpoint_config("edited")
+    assert original.remove_breakpoints([1, 2])["breakpoints"] == {}
+    original.continue_execution(stop["thread_id"])
+    assert original.wait_for_stopped(timeout=15)["status"] == "exited"
+
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="both")
+    stop = restored.wait_for_stopped(timeout=15)
+    assert stop["line"] == 1
+    assert restored.startup_breakpoints()["breakpoints"] == {stop["file"]: [1, 2]}
+    assert restored.remove_breakpoints([2], file=str(script))["breakpoints"] == {stop["file"]: [1]}
+    restored.continue_execution(stop["thread_id"])
+    assert restored.wait_for_stopped(timeout=15)["status"] == "exited"
+
+
 def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
     """Execution stops in a file other than the primary one, then the program exits with a code."""
     (tmp_path / "helper.py").write_text("def score(base):\n    bonus = base * 2\n    return bonus\n", encoding="utf-8")

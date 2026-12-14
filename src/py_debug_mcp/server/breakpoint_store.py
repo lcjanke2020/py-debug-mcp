@@ -98,29 +98,40 @@ class BreakpointConfig:
     def __init__(self, cwd: str | None, name: str) -> None:
         _check_name(name)
         self.project = _project(cwd)
+        assert cwd is not None  # Required by _project.
         self._cwd = cwd
         if not self.project.is_dir():
             raise ValueError("The project cwd must be a directory")
         self.directory_id = directory_id(self.project)
         self.name = name
         self._revision: str | None = None
+        # debugpy replaces breakpoints by the original source spelling.
+        # Keep that spelling separate from the canonical key used on disk.
+        self._sources: dict[str, str] = {}
 
     def source(self, path: str) -> str:
         """Check each file again on restore in case a link now leads elsewhere."""
         resolved = Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
         if not resolved.is_relative_to(self.project):
             raise ValueError(f"Saved breakpoints require source files inside the project {self.project}: {path}")
-        return str(resolved)
+        target = str(resolved)
+        if self._sources.setdefault(path, target) != target:
+            raise ValueError(f"Breakpoint path has changed: {path}")
+        return target
+
+    def live_file(self, path: str, tracked: Iterable[str]) -> str:
+        """An edit through another alias must replace the original DAP request."""
+        target = self.source(path)
+        return next((file for file in tracked if self.source(file) == target), path)
 
     def check_paths(self, files: Iterable[str]) -> None:
         """A launch or a pause may have given the project time to change."""
         if _project(self._cwd) != self.project or directory_id(self.project) != self.directory_id:
             raise ValueError("The project directory has been replaced")
         for file in files:
-            if self.source(file) != file:
-                raise ValueError(f"Breakpoint path has changed: {file}")
+            self.source(file)
 
-    def load(self) -> tuple[RequestedLines, BreakpointOptions, list[str] | None]:
+    def load(self, *, primary_file: str | None = None, script: str | None = None) -> tuple[RequestedLines, BreakpointOptions, list[str] | None]:
         with _database(self.project) as db:
             row = db.execute(
                 "SELECT revision, settings FROM configurations WHERE project = ? AND name = ?",
@@ -136,10 +147,13 @@ class BreakpointConfig:
             raise ValueError(f"The project directory has been replaced. Delete {self.name!r} or save a new configuration.")
         lines: RequestedLines = {}
         options: BreakpointOptions = {}
+        launch_paths = {self.source(path): path for path in (primary_file, script) if path}
         for relative, requests in settings.files.items():
-            path = self.project / relative
-            file = self.source(str(path))
-            if relative != str(Path(file).relative_to(self.project)):
+            target = self.source(str(self.project / relative))
+            if relative != str(Path(target).relative_to(self.project)):
+                raise ValueError(f"Saved breakpoint path has changed: {relative}")
+            file = launch_paths.get(target, os.path.abspath(os.path.join(self._cwd, relative)))
+            if self.source(file) != target:
                 raise ValueError(f"Saved breakpoint path has changed: {relative}")
             lines[file] = list(requests)
             options[file] = {line: dict[str, str](opts.items()) for line, opts in requests.items() if opts}
@@ -156,7 +170,9 @@ class BreakpointConfig:
         files = {}
         for file, requested in lines.items():
             if requested:
-                relative = str(Path(file).relative_to(self.project))
+                relative = str(Path(self._sources[file]).relative_to(self.project))
+                if relative in files:
+                    raise ValueError("Multiple breakpoint paths refer to the same source file")
                 files[relative] = {line: options.get(file, {}).get(line, {}) for line in requested}
         settings = _Settings.model_validate({"directory_id": self.directory_id, "files": files, "exception_filters": exception_filters}).model_dump_json()
         revision = uuid4().hex

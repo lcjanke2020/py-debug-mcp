@@ -149,7 +149,10 @@ class DebugSession:
             if breakpoint_lines:
                 raise ValueError("Use breakpoint_lines=[] when restoring a breakpoint_config")
             self._selection = self._config_for_project(breakpoint_config)
-            self._breakpoints_by_file, self._options_by_file, self._exception_filters = self._selection.load()
+            self._breakpoints_by_file, self._options_by_file, self._exception_filters = self._selection.load(
+                primary_file=self.test_file,
+                script=config.script,
+            )
         # The startup answer must stay stable if a second client edits the session.
         self._startup_lines = self._breakpoints_by_file.copy()
         self._startup_config = breakpoint_config
@@ -540,18 +543,8 @@ class DebugSession:
         """Save a snapshot under a new name and keep it up to date."""
         with self._dap_lock:
             selection = self._config_for_project(name)
-            # Switch both tables to the same real paths used on restore and on
-            # subsequent edits, including when cwd itself is a symlink.
-            paths = {path: selection.source(path) for path in self._breakpoints_by_file}
-            if len(set(paths.values())) != len(paths):
-                raise ValueError("Multiple breakpoint paths refer to the same source file")
-            lines = {paths[path]: requested for path, requested in self._breakpoints_by_file.items()}
-            options = {paths[path]: opts for path, opts in self._options_by_file.items()}
-            selection.save(lines, options, self._exception_filters)
-            with self._breakpoint_table_lock:
-                self._breakpoints_by_file = lines
-                self._options_by_file = options
-                self._selection = selection
+            selection.save(self._breakpoints_by_file, self._options_by_file, self._exception_filters)
+            self._selection = selection
 
     def _save_changes(self) -> None:
         if self._selection is None:
@@ -563,7 +556,7 @@ class DebugSession:
 
     def _breakpoint_file(self, file: str | None) -> str:
         path = self._resolve_file(file)
-        return self._selection.source(path) if self._selection else path
+        return self._selection.live_file(path, self._breakpoints_by_file) if self._selection else path
 
     def add_breakpoints(
         self,
