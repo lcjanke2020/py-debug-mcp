@@ -33,7 +33,9 @@ def directory_id(path: str | Path) -> tuple[int, int]:
 
 def _state_directory() -> Path:
     if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+        base = Path(os.environ.get("LOCALAPPDATA", ""))
+        if not base.is_absolute():
+            base = Path.home() / "AppData/Local"
     elif sys.platform == "darwin":
         base = Path.home() / "Library/Application Support"
     else:

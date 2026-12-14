@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from typing import TYPE_CHECKING
 from unittest.mock import call, MagicMock, patch
@@ -275,6 +276,19 @@ def test_storage_failure_distinguishes_live_and_saved_state(session: DebugSessio
     assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3]}
     session.add_breakpoints([6])
     assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3, 5, 6]}
+
+
+@pytest.mark.parametrize("local_app_data", ["", "relative"])
+def test_windows_state_directory_never_falls_back_to_cwd(tmp_path, monkeypatch, local_app_data) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", local_app_data)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    breakpoint_store.BreakpointConfig(str(root), "example").save({}, {}, None)
+    assert (tmp_path / "AppData/Local/py-debug-mcp/breakpoints.sqlite3").is_file()
 
 
 def test_store_inside_project_is_refused(session: DebugSession, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
