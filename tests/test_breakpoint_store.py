@@ -285,13 +285,25 @@ def test_delete_and_recreate_directory_cannot_silently_replay(tmp_path, monkeypa
     script.write_text("print(1)", encoding="utf-8")
     original = breakpoint_store.BreakpointConfig(str(root), "saved")
     original.save({str(script): [1]}, {str(script): {1: {"logMessage": "old"}}}, None)
+    # Use native metadata here, without the project fixture's fallback.
+    current = breakpoint_store.BreakpointConfig(str(root), "saved")
+    review = current.inspect()
+    info = root.stat()
+    if info.st_ino and getattr(info, "st_birthtime", None):
+        assert not review["confirmation_required"]
+    if not review["confirmation_required"]:
+        assert current.load()[1] == {str(script): {1: {"logMessage": "old"}}}
     script.unlink()
     root.rmdir()
     root.mkdir()
     script.write_text("print(2)", encoding="utf-8")
     replacement = breakpoint_store.BreakpointConfig(str(root), "saved")
+    assert replacement.inspect()["confirmation_required"]
     with pytest.raises(ValueError, match="get_breakpoint_config"):
         replacement.load()
+    if original.directory_id != replacement.directory_id:
+        with pytest.raises(ValueError, match="stale"):
+            replacement.load(confirmation=review["confirmation"])
 
 
 def test_old_device_and_inode_pair_requires_confirmation(session, project, tmp_path) -> None:

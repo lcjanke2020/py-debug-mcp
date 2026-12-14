@@ -42,6 +42,24 @@ jobs:
       - name: Check that the distributions contain only tracked files
         run: uv run --no-sync python scripts/check_dist.py dist
 
+  # Exercise native file IDs, creation times and SQLite paths on the
+  # other platforms where sessions can reuse saved expressions.
+  breakpoint-store:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Test saved breakpoints on Python 3.14
+        run: uv run --locked --python 3.14 pytest -v tests/test_breakpoint_store.py
+
   # The eval project under evals/: its type check and its tests.  They need
   # no model and no key: a scripted model drives the real server.  Ruff
   # covers evals/ in the job above.

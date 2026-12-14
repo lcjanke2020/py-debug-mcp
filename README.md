@@ -455,7 +455,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 ## Tested Platforms
 
 - **Ubuntu Linux** (aarch64): confirmed working (on x86_64, GitHub Actions CI runs the test suite, including a smoke test against a real `debugpy` session)
-- macOS and other POSIX platforms: expected to work (pipe draining accounts for smaller macOS pipe buffers), not regularly tested in CI
+- macOS and Windows run the saved breakpoint storage and project identity tests in CI. The full debugger suite runs on Linux.
 
 ## License
 
