@@ -271,11 +271,11 @@ A normal debugging session looks like this:
    - Pass `frame_id` to `get_scopes`, `evaluate_expression`, and `evaluate_watches` to inspect the stopped frame.
    - If the debuggee is a Playwright test with a `page` object in scope, pass `primary_frame_id` to `get_page_state` (for non-Playwright targets it returns `available: false`).
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
-   - On `"timeout"`, check `get_status`. Each stop is reported once. If the program is running, wait again or interrupt it with `pause`.
+   - On `"timeout"`, check `get_status`. Each stop is reported once. If a zero-timeout check overlapped another debugger call, retry after that call finishes. If the program is running, wait again or interrupt it with `pause`.
 4. **Inspect state** with `get_stack_trace`, `get_threads`, `get_scopes`, `get_variables`, `evaluate_expression`, and watch tools. Logpoint messages appear in `get_status` under `debugger_output` (last 2000 characters), not in program `stdout`.
 5. **Drive execution** with `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `pause`, or `goto`:
    - Resume, step, and `goto` require a paused program (they return an error if the program is running or has exited).
-   - Call `wait_for_stopped` after every request that resumes execution or moves the instruction pointer; uncollected stops are dropped on the next resume or step.
+   - Call `wait_for_stopped` after every request that resumes execution or moves the instruction pointer. When a thread resumes, it loses its uncollected stop. You can still collect a pending stop on a thread that stays paused.
 6. **Terminate the session** with `terminate_session`.
 
 > **You never start `debugpy` manually.** The server owns subprocess

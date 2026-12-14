@@ -214,19 +214,20 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     async def get_status(session_id: str) -> dict[str, Any]:
         """Inspect the current state, including a stop already reported by wait_for_stopped.
 
-        `data.status` is "running", "stopped" or "exited". When stopped,
-        use reason, file, line, function, thread_id, frame_id and
-        primary_frame_id as in wait_for_stopped. Reading status leaves
-        any pending stop available. It does not evaluate watches or
-        disable Playwright timeouts.
+        `data.status` is one of "running", "stopped", "exited", "busy",
+        "partial" or "disconnected".
+
+        Only "stopped" includes reason, file, line, function, thread_id,
+        frame_id and primary_frame_id as in wait_for_stopped. Reading
+        status leaves any pending stop available. It does not evaluate
+        watches or disable Playwright timeouts.
 
         "busy" means another operation is in progress. Retry get_status.
         "partial" means only some threads resumed. "disconnected" means
-        the server lost its debugger connection. No frames are returned
-        in these cases.
+        the server lost its debugger connection.
 
-        `alive` reports subprocess health. On exit the result includes
-        return code, stdout, and stderr.
+        `alive` reports subprocess health. Once the subprocess exits,
+        the result includes return_code and any captured stdout and stderr.
 
         `debugger_output` holds the end of what the debugger itself
         reported, when there is any.  Logpoint messages arrive there and
@@ -258,16 +259,20 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         - `"exited"`: the program has ended.  `return_code` is its exit
           code, or null if the process had not finished yet; `get_status`
           has the output.  Every later call returns this at once.
-        - `"timeout"`: no new stop or exit within `timeout` seconds.
+        - `"timeout"`: the wait did not collect a stop or observe an exit
+          before its deadline.
           Each stop is reported once. Use `get_status` to check for a
           pause that was already reported, including after reconnecting.
           If running, wait again or use `pause` to interrupt the program.
 
         A `timeout` of 0 checks for a pending stop or an exit without waiting.
+        If another call is using the debugger connection, the check returns
+        `"timeout"` and leaves any stop pending. Retry when that call finishes.
 
         Call this after every request that sets the program running again.
-        A stop that was not collected before the next `continue_execution`
-        or step is dropped and is not reported by a later call.
+        When a thread resumes, the debugger discards that thread's
+        uncollected stop. If another thread stays paused, you can still
+        collect its stop.
 
         Collecting a stop evaluates configured watches in the stopped
         frame and includes their values under `watches`. It also disables

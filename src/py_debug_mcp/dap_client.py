@@ -155,10 +155,8 @@ class DAPClient:
         """Take the next complete message from the receive buffer, if there is one.
 
         Every message passes through here once, in the order the debugger
-        sent it.  A ``continued`` event says that the program has been set
-        running again, so a ``stopped`` event that came before it and that
-        no caller has taken describes a stop that is over.  Such events are
-        dropped here; a caller that asks for a stop gets the current one.
+        sent it. A ``continued`` event ends the pending stops for the
+        threads that resumed. Stops for other threads stay queued.
 
         The same events say whether the program is paused now.
         """

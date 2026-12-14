@@ -235,11 +235,11 @@ All clients connected to the server can discover and control the same programs. 
 |---|---|---|
 | `"stopped"` | Execution is paused | `reason` (`breakpoint`, `step`, `exception`, `pause`, ...), `thread_id`, `frame_id` (the frame where execution stopped), `primary_frame_id` (the frame in the session's primary file), `file`, `line`, `function`, and `watches` when watch expressions are set |
 | `"exited"` | The program has ended | `return_code` (null if the process had not finished yet); `get_status` has the output |
-| `"timeout"` | No new stop or exit within `timeout` seconds | none |
+| `"timeout"` | The wait did not collect a stop or observe an exit before its deadline | none |
 
-A `timeout` of `0` checks for a pending stop or an exit without waiting. Each stop is reported once. A second wait at the same pause can time out. Use `get_status` to read that pause again.
+A `timeout` of `0` checks for a pending stop or an exit without waiting. If another call is using the debugger connection, the check returns `"timeout"` and leaves any pending stop available. Retry after that call finishes. Each stop is reported once. Use `get_status` to read a pause that another client already collected.
 
-Call `wait_for_stopped` after every request that sets the program running again. A stop that was not collected before the next `continue_execution` or step is dropped and is not reported by a later call. After a `goto` the thread stays paused, and `wait_for_stopped` reports the new position with `reason` `goto`.
+Call `wait_for_stopped` after every request that sets the program running again. When a thread resumes, the debugger discards that thread’s uncollected stop. If another thread stays paused, you can still collect its stop. After a `goto` the thread stays paused, and `wait_for_stopped` reports the new position with `reason` `goto`.
 
 `continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger.
 

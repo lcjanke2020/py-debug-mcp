@@ -278,7 +278,8 @@ class DebugSession:
         - ``{"status": "exited", "return_code": ...}`` when the program
           has ended.  ``return_code`` is None if the process has not
           finished by the time this returns.
-        - ``{"status": "timeout"}`` when neither happened in time.
+        - ``{"status": "timeout"}`` when the wait could not collect a stop
+          or observe an exit in time, including when the connection was busy.
 
         On a stop this also disables Playwright timeouts, so that a
         paused session does not trip them.
