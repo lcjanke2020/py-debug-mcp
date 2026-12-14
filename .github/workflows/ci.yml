@@ -43,7 +43,7 @@ jobs:
         run: uv run --no-sync python scripts/check_dist.py dist
 
   # Exercise native file IDs, creation times and SQLite paths on the
-  # other platforms where sessions can reuse saved expressions.
+  # other platforms, plus launch probes and shutdown cleanup on macOS.
   breakpoint-store:
     strategy:
       fail-fast: false

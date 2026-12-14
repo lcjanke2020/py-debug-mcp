@@ -26,7 +26,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 - **Changed interpreter selection.** An explicit `python_executable` runs directly when no runner is supplied. With `runner=[]` and no interpreter, each PATH directory is checked for `python` and then `python3`. Local launches now exclude the server's virtual environment from the inherited PATH. If you relied on it, set `python_executable` explicitly.
 - **Local launches use the server's debugpy.** Nonempty custom runners keep their previous `-m debugpy` invocation. A missing debugger now comes with a suggested fix.
 - **Breaking for scripts that import from a separate working directory.** Local script launches now follow `python path/to/script.py` and put the script's directory on the import path. If your script also imports packages from `cwd`, use `module=` with `primary_file=` or include the working directory in `env={"PYTHONPATH": "/path/to/project"}`.
-- **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment. On macOS, a wrapper that exits while a detached child keeps its output pipes open reports the requested timeout.
+- **Additive.** `check_environment` reports the interpreter path, Python and debugger versions, and whether the server created a temporary environment. If a wrapper exits while a detached child keeps its output pipes open, the check reports a timeout after `connect_timeout`.
 
 ### Tool descriptions
 

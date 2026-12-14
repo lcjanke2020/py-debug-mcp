@@ -85,10 +85,10 @@ def _stop_probe(process: subprocess.Popen[bytes]) -> None:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
             except PermissionError:
-                # Darwin can reject the signal just before an exiting leader
-                # becomes waitable. Bound the wait so real permission failures
-                # still surface. Once reaped, do not signal its group again:
-                # the ID could be reused.
+                # Darwin can reject the signal once a leader begins exiting,
+                # even before it becomes waitable. Bound the wait so real
+                # permission failures still surface. Once reaped, do not signal
+                # its group again: the ID could be reused.
                 with suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=1)
                 if process.returncode is None:
