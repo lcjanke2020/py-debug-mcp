@@ -100,6 +100,7 @@ async def test_restore_before_the_first_line_after_server_restart(tmp_path, isol
             assert (await _call(client, "list_breakpoint_configs", cwd=str(project)))["data"]["names"] == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows process tree cleanup must release the project directory before rename")
 @pytest.mark.asyncio
 async def test_confirm_restore_for_a_replacement_project(tmp_path, isolated_state) -> None:
     project = tmp_path / "project"
@@ -155,12 +156,10 @@ async def _read_pause(client: ClientSession, session_id: str, frame_id: int) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("collected", [False, True])
-async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, collected) -> None:
+async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, collected, forwarding_runner) -> None:
     _, port = server
     script = tmp_path / "answer.py"
     script.write_text("import os\ndef main():\n    answer = 6 * 7\n    print(answer)\nmain()\n", encoding="utf-8")
-    # In one case the launcher has a different PID from the program.
-    wrapper = [sys.executable, "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"]
     async with asyncio.timeout(60), _connect(port) as first:
         created = await _call(
             first,
@@ -168,7 +167,8 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
             cwd=str(tmp_path),
             script=script.name,
             python_executable=sys.executable,
-            runner=wrapper if collected else [],
+            # In one case the launcher has a different PID from the program.
+            runner=forwarding_runner if collected else [],
             breakpoint_lines=[4],
             args=["private argument"],
             env={"EXAMPLE": "private value"},

@@ -156,12 +156,11 @@ def test_local_probe_does_not_import_project_modules(tmp_path: Path, module: str
     assert checked["debugpy_version"] == debugpy.__version__
 
 
-def test_custom_probe_rejects_output_from_shadowed_debugpy(tmp_path: Path) -> None:
+def test_custom_probe_rejects_output_from_shadowed_debugpy(tmp_path: Path, forwarding_runner: list[str]) -> None:
     # A custom runner uses -m debugpy, which can find a project module first.
     (tmp_path / "debugpy.py").write_text('print("project output")\n')
-    runner = [sys.executable, "-c", "import os, sys; os.execv(sys.argv[1], sys.argv[1:])"]
     with pytest.raises(RuntimeError, match="Cannot load debugpy"):
-        check_environment(cwd=str(tmp_path), runner=runner, python_executable=sys.executable)
+        check_environment(cwd=str(tmp_path), runner=forwarding_runner, python_executable=sys.executable)
 
 
 @pytest.mark.parametrize("invalid", ["cwd", "python_executable"])
@@ -225,15 +224,12 @@ def test_check_and_session_report_wrapper_stdout_on_failure(manager: SessionMana
         manager.create_session(script="app.py", runner=runner, breakpoint_lines=[])
 
 
-def test_custom_runner_missing_debugpy_names_interpreter_and_fix(manager: SessionManager, tmp_path: Path, project: Path) -> None:
-    wrapper = tmp_path / "wrapper.py"
-    wrapper.write_text("import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n")
-    runner = [sys.executable, str(wrapper)]
+def test_custom_runner_missing_debugpy_names_interpreter_and_fix(manager: SessionManager, forwarding_runner: list[str], project: Path) -> None:
     with pytest.raises(RuntimeError, match="uv pip install --python") as error:
-        manager.create_session(script="app.py", breakpoint_lines=[], runner=runner, python_executable=str(project))
+        manager.create_session(script="app.py", breakpoint_lines=[], runner=forwarding_runner, python_executable=str(project))
     assert str(project) in str(error.value)
     with pytest.raises(RuntimeError, match="debugpy") as check_error:
-        check_environment(runner=runner, python_executable=str(project))
+        check_environment(runner=forwarding_runner, python_executable=str(project))
     assert str(project) in str(check_error.value)
 
 
@@ -400,7 +396,14 @@ def test_direct_discovery_skips_the_service_venv_unless_explicit(project: Path, 
     if activated:
         monkeypatch.setenv("VIRTUAL_ENV", str(project.parent.parent))
     monkeypatch.setenv("PATH", os.pathsep.join(map(str, (service_bin, project.parent))))
-    assert check_environment(runner=[])["python_executable"] == str(project)
+    discovered = check_environment(runner=[])["python_executable"]
+    assert isinstance(discovered, str)
+    if os.name == "nt":
+        # PATHEXT can supply ".EXE" even when the file is named "python.exe".
+        assert project.samefile(discovered)
+    else:
+        # Different virtual environments can symlink the same interpreter.
+        assert discovered == str(project)
     if os.name == "posix":
         assert check_environment(python_executable="python")["python_executable"] == str(project)
     explicit = check_environment(runner=[], env={"PATH": str(service_bin)})["python_executable"]

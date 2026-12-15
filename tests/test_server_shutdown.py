@@ -30,7 +30,7 @@ from tests.server_process import running_server, wait_until
 if TYPE_CHECKING:
     from pathlib import Path
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+requires_posix_signals = pytest.mark.skipif(sys.platform == "win32", reason="server shutdown via POSIX signals")
 
 DEBUGGEE = """\
 import os
@@ -88,6 +88,7 @@ def _kill_leftover(pid: int) -> None:
         os.kill(pid, signal.SIGKILL)
 
 
+@requires_posix_signals
 def test_the_server_of_a_test_ends_the_program_of_a_session_that_is_left_open(tmp_path: Path) -> None:
     """A test that fails does not terminate its session; the end of its server has to."""
     script = tmp_path / "sleeper.py"
@@ -107,6 +108,7 @@ def test_the_server_of_a_test_ends_the_program_of_a_session_that_is_left_open(tm
         _kill_leftover(debuggee)
 
 
+@requires_posix_signals
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
@@ -139,6 +141,7 @@ def test_no_environment_checks_during_shutdown() -> None:
         manager.check_environment()
 
 
+@requires_posix_signals
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 def test_signal_ends_the_program_under_debug(
     server: tuple[subprocess.Popen[bytes], int],
@@ -167,6 +170,7 @@ def test_signal_ends_the_program_under_debug(
         _kill_leftover(debuggee)
 
 
+@requires_posix_signals
 def test_sigterm_while_a_session_is_starting(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
@@ -200,6 +204,7 @@ def test_sigterm_while_a_session_is_starting(
         client.join(timeout=10)
 
 
+@requires_posix_signals
 def test_second_sigterm_does_not_cut_cleanup_short(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
@@ -229,6 +234,7 @@ def test_second_sigterm_does_not_cut_cleanup_short(
         _kill_leftover(launched)
 
 
+@requires_posix_signals
 @pytest.mark.parametrize("second", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
     server: tuple[subprocess.Popen[bytes], int],

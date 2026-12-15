@@ -6,6 +6,7 @@ output for module and script modes, and the dispatch logic that maps
 SessionManager.create_session kwargs to a LaunchConfig.
 """
 
+import os
 from pathlib import Path
 
 import debugpy  # noqa: T100 - compare the launched debugger with the installed package
@@ -71,48 +72,54 @@ class TestLaunchConfigValidation:
         with pytest.raises(ValueError, match="primary_file"):
             LaunchConfig(module="pytest")
 
-    def test_script_mode_defaults_primary_file_to_script(self) -> None:
-        cfg = LaunchConfig(script="/tmp/myscript.py")
-        assert cfg.primary_file == "/tmp/myscript.py"
+    def test_script_mode_defaults_primary_file_to_script(self, tmp_path: Path) -> None:
+        script = str(tmp_path / "myscript.py")
+        cfg = LaunchConfig(script=script)
+        assert cfg.primary_file == script
 
     def test_primary_file_is_made_absolute(self) -> None:
         cfg = LaunchConfig(module="pytest", primary_file="rel/path.py")
-        assert cfg.primary_file is not None
-        assert cfg.primary_file.startswith("/")
-        assert cfg.primary_file.endswith("rel/path.py")
+        assert cfg.primary_file == str(Path.cwd() / "rel" / "path.py")
 
-    def test_relative_script_resolved_against_cwd(self) -> None:
+    def test_relative_script_resolved_against_cwd(self, tmp_path: Path) -> None:
         """When *cwd* is set, a relative *script* must resolve against it,
         not against the server's own working directory.  Otherwise debugpy
         loads ``/cwd/myscript.py`` while the breakpoint table is keyed
         on ``/server-cwd/myscript.py`` — silent breakpoint mis-binding.
         """
-        cfg = LaunchConfig(script="myscript.py", cwd="/tmp/work")
-        assert cfg.script == "/tmp/work/myscript.py"
-        assert cfg.primary_file == "/tmp/work/myscript.py"
+        cfg = LaunchConfig(script="myscript.py", cwd=str(tmp_path))
+        assert cfg.script == str(tmp_path / "myscript.py")
+        assert cfg.primary_file == str(tmp_path / "myscript.py")
 
-    def test_relative_primary_file_resolved_against_cwd(self) -> None:
+    def test_relative_primary_file_resolved_against_cwd(self, tmp_path: Path) -> None:
         cfg = LaunchConfig(
             module="pytest",
             primary_file="tests/test_x.py",
-            cwd="/tmp/work",
+            cwd=str(tmp_path),
         )
-        assert cfg.primary_file == "/tmp/work/tests/test_x.py"
+        assert cfg.primary_file == str(tmp_path / "tests" / "test_x.py")
 
-    def test_absolute_paths_unaffected_by_cwd(self) -> None:
-        cfg = LaunchConfig(script="/abs/path.py", cwd="/tmp/work")
-        assert cfg.script == "/abs/path.py"
-        assert cfg.primary_file == "/abs/path.py"
+    def test_absolute_paths_unaffected_by_cwd(self, tmp_path: Path) -> None:
+        work = tmp_path / "work"
+        work.mkdir()
+        script = str(tmp_path / "path.py")
+        cfg = LaunchConfig(script=script, cwd=str(work))
+        assert cfg.script == script
+        assert cfg.primary_file == script
 
-    def test_absolute_paths_are_normalized(self) -> None:
-        cfg = LaunchConfig(script="/tmp/project/../project/app.py", primary_file="/tmp/project/./app.py")
-        assert cfg.script == "/tmp/project/app.py"
-        assert cfg.primary_file == "/tmp/project/app.py"
+    def test_absolute_paths_are_normalized(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        # Path would remove the "." before LaunchConfig gets to see it.
+        cfg = LaunchConfig(script=str(project / ".." / "project" / "app.py"), primary_file=os.path.join(project, ".", "app.py"))
+        assert cfg.script == str(project / "app.py")
+        assert cfg.primary_file == str(project / "app.py")
 
-    def test_pytest_factory_normalizes_absolute_test_file(self) -> None:
-        cfg = LaunchConfig.for_pytest(test_file="/tmp/project/../project/tests/test_x.py")
-        assert cfg.primary_file == "/tmp/project/tests/test_x.py"
-        assert cfg.args[-1] == "/tmp/project/tests/test_x.py"
+    def test_pytest_factory_normalizes_absolute_test_file(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        cfg = LaunchConfig.for_pytest(test_file=str(project / ".." / "project" / "tests" / "test_x.py"))
+        expected = str(project / "tests" / "test_x.py")
+        assert cfg.primary_file == expected
+        assert cfg.args[-1] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +133,9 @@ DEBUGGER = str(Path(debugpy.__file__).parent)
 class TestBuildArgv:
     def test_pytest_mode_argv_layout(self, tmp_path: Path) -> None:
         """The pytest factory produces the expected debugpy argv layout."""
+        test_file = str(tmp_path / "tests" / "test_x.py")
         cfg = LaunchConfig.for_pytest(
-            test_file="/tmp/test_x.py",
+            test_file=test_file,
             pytest_args=["-s", "--headed"],
             cwd=str(tmp_path),
         )
@@ -148,7 +156,7 @@ class TestBuildArgv:
             "pytest",
             "-s",
             "--headed",
-            "/tmp/test_x.py",
+            test_file,
         ]
 
     def test_pytest_mode_relative_test_file_uses_resolved_primary_file(self, tmp_path) -> None:
@@ -190,8 +198,9 @@ class TestBuildArgv:
         ]
 
     def test_script_mode_argv(self, tmp_path: Path) -> None:
+        script = str(tmp_path / "src" / "myscript.py")
         cfg = LaunchConfig(
-            script="/tmp/myscript.py",
+            script=script,
             args=["--flag", "value"],
             cwd=str(tmp_path),
         )
@@ -208,7 +217,7 @@ class TestBuildArgv:
             "--wait-for-client",
             "--configure-subProcess",
             "False",
-            "/tmp/myscript.py",
+            script,
             "--flag",
             "value",
         ]
@@ -310,25 +319,26 @@ class TestResolveLaunchConfig:
                 config=None,
             )
 
-    def test_general_script_mode(self) -> None:
+    def test_general_script_mode(self, tmp_path: Path) -> None:
+        script = str(tmp_path / "src" / "myscript.py")
         cfg = resolve_launch_config(
             test_file=None,
             pytest_args=None,
             primary_file=None,
             module=None,
-            script="/tmp/myscript.py",
+            script=script,
             args=["--flag"],
-            cwd="/tmp",
+            cwd=str(tmp_path),
             runner=None,
             env=None,
             env_file=None,
             python_executable=None,
             config=None,
         )
-        assert cfg.script == "/tmp/myscript.py"
+        assert cfg.script == script
         assert cfg.module is None
         assert cfg.args == ["--flag"]
-        assert cfg.cwd == "/tmp"
+        assert cfg.cwd == str(tmp_path)
 
     def test_general_module_mode(self) -> None:
         cfg = resolve_launch_config(

@@ -42,8 +42,7 @@ jobs:
       - name: Check that the distributions contain only tracked files
         run: uv run --no-sync python scripts/check_dist.py dist
 
-  # Exercise native file IDs, creation times and SQLite paths on the
-  # other platforms, plus launch probes and shutdown cleanup on macOS.
+  # Run the full suite on Windows and targeted platform checks on macOS.
   breakpoint-store:
     strategy:
       fail-fast: false
@@ -57,7 +56,12 @@ jobs:
 
       - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
 
+      - name: Run the full suite on Windows
+        if: runner.os == 'Windows'
+        run: uv run --locked --python 3.14 pytest -v -rs
+
       - name: Test saved breakpoints on Python 3.14
+        if: runner.os == 'macOS'
         run: uv run --locked --python 3.14 pytest -v tests/test_breakpoint_store.py
 
       - name: Test launch probes and shutdown on macOS
