@@ -43,6 +43,17 @@ _OUTPUT_EVENT = "output"
 # Output categories that carry no text for the user.
 _HIDDEN_OUTPUT_CATEGORIES = frozenset({"telemetry"})
 
+# debugpy evaluates with a copy of the selected frame's globals overlaid
+# with its locals. Its injected globals() helper can itself be shadowed.
+# Get the exact frame from pydevd's evaluator (including for callers and
+# recursive calls). Fail before assigning if the evaluator ever changes.
+FRAME_BUILTINS = "(_ for _ in ()).gi_frame.f_builtins"
+EVALUATED_FRAME = (
+    f"(f.f_locals['frame'] for f, _ in {FRAME_BUILTINS}['__import__']('traceback').walk_stack(None) "
+    "if f.f_code.co_name == 'evaluate_expression' and f.f_globals['__name__'].endswith('pydevd_vars')).__next__()"
+)
+_VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
+
 
 class DAPClient:
     def __init__(self, host: str = LOCAL_HOST, port: int = DEFAULT_PORT, debug: bool = False) -> None:
@@ -484,11 +495,12 @@ class DAPClient:
         value: str,
     ) -> dict[str, Any]:
         """Assign once, preserving debugpy's evaluation errors for frame variables."""
-        if variables_reference not in self._variable_refs:
-            raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.")
+        try:
+            scope = self._variable_refs[variables_reference]
+        except KeyError:
+            raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.") from None
         if not value.strip():
             raise RuntimeError("set_variable: expected a Python expression for value")
-        scope = self._variable_refs[variables_reference]
         if scope is None:
             seq = self.send_request("setVariable", {"variablesReference": variables_reference, "name": name, "value": value})
         else:
@@ -496,11 +508,17 @@ class DAPClient:
             # value on error, or create a new local for a misspelled name.
             # setExpression reports errors without a trial evaluation.
             frame_id, kind = scope
-            members = self.variables(variables_reference)["body"]["variables"]
-            if not name.isidentifier() or keyword.iskeyword(name) or not any(v["name"] == name for v in members):
+            # Listing variables renders every sibling and hides callables
+            # and classes behind synthetic groups. Test membership directly.
+            bindings = f"{EVALUATED_FRAME}.f_{kind.lower()}"
+            if not name.isidentifier() or keyword.iskeyword(name) or self.evaluate(f"{name!r} in {bindings}", frame_id)["body"]["result"] != "True":
                 raise RuntimeError(f"set_variable: no variable {name!r} in {kind}. Check get_variables for the exact name.")
-            target = f"globals()[{name!r}]" if kind == "Globals" else name
-            seq = self.send_request("setExpression", {"frameId": frame_id, "expression": target, "value": value})
+            target = f"{bindings}[{name!r}]" if kind == "Globals" else name
+            # setExpression wraps the value in parentheses. Parse the
+            # original text as one expression in the target interpreter so
+            # those parentheses cannot turn e.g. "2) + (3" into valid code.
+            rhs = f"{FRAME_BUILTINS}['eval']({value!r})"
+            seq = self.send_request("setExpression", {"frameId": frame_id, "expression": target, "value": rhs})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"set_variable: could not assign {name!r}. {resp.get('message') or 'Check the value expression and scope.'}")
@@ -632,7 +650,10 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP variables failed: {resp}")
+        scope = self._variable_refs.get(variables_reference)
         for variable in resp["body"]["variables"]:
             if reference := variable.get("variablesReference"):
-                self._variable_refs[reference] = None
+                # debugpy groups some names in the UI without introducing
+                # another Python scope. Ordinary children remain containers.
+                self._variable_refs[reference] = scope if variable.get("name") in _VARIABLE_GROUPS else None
         return resp

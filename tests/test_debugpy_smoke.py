@@ -521,7 +521,7 @@ def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> 
     frame = stop["frame_id"]
     scopes = {scope["name"]: scope["variablesReference"] for scope in session.get_scopes(frame)["body"]["scopes"]}
     local = scopes["Locals"]
-    for text in ("1 +", "no_such_name", "1 / 0", ""):
+    for text in ("1 +", "2) + (3", "no_such_name", "1 / 0", ""):
         with pytest.raises(RuntimeError, match="set_variable"):
             session.set_variable(local, "rate", text)
     with pytest.raises(RuntimeError, match="raet"):
@@ -529,7 +529,8 @@ def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> 
     assert session.evaluate("rate", frame) == "3"
     variables = {v["name"]: v for v in session.get_variables(local)["body"]["variables"]}
     assert "raet" not in variables
-    assert session.set_variable(local, "rate", "3")["body"]["value"] == "3"
+    session.set_variable(local, "rate", "lambda: 99")
+    assert session.set_variable(local, "rate", "3  # override")["body"]["value"] == "3"
     assert session.set_variable(local, "rate", "values.pop()")["body"]["value"] == "5"
     assert session.evaluate("values", frame) == "[4]"
     with pytest.raises(RuntimeError, match="set_variable"):
@@ -541,6 +542,52 @@ def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> 
     session.continue_execution(stop["thread_id"])
     assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
     assert _status_after_exit(session)["stdout"].strip() == "(25, [9]) 6"
+
+
+def test_set_variable_uses_real_bindings_without_rendering_other_variables(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "rate = 100\n"
+        "def helper(): return 'old'\n"
+        "class Report:\n"
+        "    def __repr__(self):\n"
+        "        print('rendered')\n"
+        "        return '<report>'\n"
+        "def price(callback):\n"
+        "    alternate = {'rate': 1}\n"
+        "    globals = lambda: alternate\n"
+        "    __import__ = eval = None\n"
+        "    report = Report()\n"
+        "    rate = 3\n"
+        "    class K: pass\n"
+        "    return callback, rate, alternate, helper(), K\n"
+        "print(price(abs), rate)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[14], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = {s["name"]: s["variablesReference"] for s in session.get_scopes(stop["frame_id"])["body"]["scopes"]}
+    local, module = scopes["Locals"], scopes["Globals"]
+    session.set_variable(module, "rate", "rate + 3")
+    session.set_variable(local, "callback", "None")
+    session.set_variable(local, "K", "42")
+    session.set_variable(module, "helper", "lambda: 'new'")
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "(None, 3, {'rate': 1}, 'new', 42) 6"
+
+
+def test_set_variable_accepts_a_debugpy_group_reference(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("__version__ = 1\nprint(__version__)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    module = next(s["variablesReference"] for s in scopes if s["name"] == "Globals")
+    groups = session.get_variables(module)["body"]["variables"]
+    special = next(v["variablesReference"] for v in groups if v["name"] == "special variables")
+    assert session.set_variable(special, "__version__", "2")["body"]["value"] == "2"
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "2"
 
 
 @pytest.mark.parametrize(("action", "line", "refuse"), [("error", 6, True), ("error", 8, False), ("default", 6, False)])
