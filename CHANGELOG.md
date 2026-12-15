@@ -13,6 +13,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ### Server shutdown
 
+- **Dependency.** The server requires `mcp>=1.27,<2`. With 1.26 the SDK could wait for a pending tool call after its SSE stream closed, delaying shutdown until the call finished.
 - **Fixed [#8](https://github.com/lcjanke2020/py-debug-mcp/issues/8).** Stopping the server with an SSE client connected no longer sends a second empty HTTP response or logs the resulting ASGI traceback.
 - **Fixed [#9](https://github.com/lcjanke2020/py-debug-mcp/issues/9).** SIGTERM and Ctrl+C interrupt a pending connection attempt even when `connect_timeout` exceeds 45 seconds. On POSIX the launch worker stops the runner and children in its process group before the server exits.
 

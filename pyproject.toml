@@ -19,7 +19,8 @@ classifiers = [
 ]
 dependencies = [
     "debugpy>=1.8,<2",
-    "mcp>=1.26,<2",
+    # Shutdown needs the SDK to cancel pending handlers when SSE closes.
+    "mcp>=1.27,<2",
     "pydantic>=2.10,<3",
     "python-dotenv>=1.0,<2",
 ]
