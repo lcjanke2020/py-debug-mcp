@@ -14,11 +14,26 @@ This validates that:
 import json
 from unittest.mock import ANY, MagicMock
 
+import httpx
 import pytest
 
 from mcp.shared.memory import create_connected_server_and_client_session
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Mount
 
-from py_debug_mcp.server.mcp_app import create_mcp_server, resolve_port
+from py_debug_mcp.server.mcp_app import _SingleSseResponse, create_mcp_server, resolve_port
+
+
+@pytest.mark.asyncio
+async def test_mounted_sse_stream_sends_only_one_response() -> None:
+    async def stream_then_return(scope, receive, send):
+        await Response("event: close\n\n", media_type="text/event-stream")(scope, receive, send)
+        await Response()(scope, receive, send)
+
+    app = Starlette(routes=[Mount("/debug", app=_SingleSseResponse(stream_then_return, "/sse"))])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/debug/sse")).text == "event: close\n\n"
 
 
 # ---------------------------------------------------------------------------

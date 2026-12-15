@@ -20,6 +20,7 @@ from typing import Annotated, Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field, WrapValidator
+from starlette._utils import get_route_path
 
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
@@ -53,7 +54,7 @@ class _SingleSseResponse:
         self.path = path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] != "GET" or scope["path"] != self.path:
+        if scope["type"] != "http" or scope["method"] != "GET" or get_route_path(scope) != self.path:
             await self.app(scope, receive, send)
             return
 
