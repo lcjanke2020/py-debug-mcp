@@ -22,7 +22,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 
 from py_debug_mcp.server import session_manager
-from py_debug_mcp.server.mcp_app import terminate_sessions_on_sigterm
+from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal
 from py_debug_mcp.server.session_manager import SessionManager
 from tests.server_process import running_server, wait_until
 
@@ -235,7 +235,7 @@ def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
     tmp_path: Path,
     second: signal.Signals,
 ) -> None:
-    """After Ctrl+C the cleanup runs in the atexit hook; a further signal must not end the server before it is done."""
+    """After Ctrl+C a further signal must not end the server before cleanup is done."""
     proc, port = server
     script = tmp_path / "sleeper.py"
     script.write_text(DEBUGGEE, encoding="utf-8")
@@ -268,7 +268,7 @@ class TestWithoutAServerProcess:
 
         def install() -> None:
             try:
-                terminate_sessions_on_sigterm(SessionManager())
+                terminate_sessions_on_signal(SessionManager())
             except BaseException as exc:  # noqa: BLE001 — reported to the test thread
                 errors.append(exc)
 
@@ -370,3 +370,52 @@ class TestWithoutAServerProcess:
         with pytest.raises(RuntimeError, match="shutting down"):
             manager.create_session(script="program.py", breakpoint_lines=[], runner=[])
         assert created == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+async def test_shutdown_finishes_the_sse_response_once(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
+    proc, port = server
+    async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        proc.send_signal(signum)
+        assert await asyncio.to_thread(proc.wait, timeout=10) == -signum
+    log = (tmp_path / "server.log").read_text(encoding="utf-8")
+    assert "Unexpected ASGI message" not in log, log
+    assert "Exception in ASGI application" not in log, log
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+async def test_signal_cancels_a_slow_runner_and_its_child(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
+    """Neither process should need to finish startup for the server to exit."""
+    proc, port = server
+    script = tmp_path / "sleeper.py"
+    script.write_text(DEBUGGEE, encoding="utf-8")
+    options = {
+        "script": str(script),
+        "cwd": str(tmp_path),
+        "runner": ["/bin/sh", "-c", 'echo $$ > launched.pid; sleep 60 & echo $! > child.pid; wait; exec "$@"', "runner"],
+        "python_executable": sys.executable,
+        "breakpoint_lines": [],
+        "connect_timeout": 120,
+    }
+    async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        call = asyncio.create_task(client.call_tool("create_session", options))
+        runner = await asyncio.to_thread(_read_pid, tmp_path / "launched.pid", "the runner")
+        try:
+            child = await asyncio.to_thread(_read_pid, tmp_path / "child.pid", "the runner's child")
+            try:
+                proc.send_signal(signum)
+                assert await asyncio.to_thread(proc.wait, timeout=15) == -signum
+                assert not _is_running(runner), "the runner outlived its server"
+                assert wait_until(lambda: not _is_running(child), timeout=5), "the runner's child outlived its server"
+            finally:
+                _kill_leftover(child)
+        finally:
+            _kill_leftover(runner)
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)

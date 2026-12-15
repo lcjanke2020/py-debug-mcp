@@ -543,6 +543,25 @@ class TestCurrentStop:
         assert client.execution_state == "running"
         assert client.wait_for_event("stopped", timeout=0) is None
 
+    def test_failed_jump_without_a_message_points_to_the_program_output(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_frame({"type": "response", "request_seq": 1, "success": False, "command": "goto", "message": ""}))
+        with pytest.raises(RuntimeError, match=r"goto.*get_status.*stderr"):
+            client.goto(1, 2)
+
+    def test_resume_retires_variable_references(self, wired) -> None:
+        client, peer = wired
+        scopes = [{"name": "Locals", "variablesReference": 7}]
+        peer.sendall(_frame({"type": "response", "request_seq": 1, "success": True, "body": {"scopes": scopes}}))
+        client.scopes(2)
+        peer.sendall(_frame({"type": "response", "request_seq": 2, "success": True, "body": {"variables": [{"variablesReference": 8}]}}))
+        client.variables(7)
+        peer.sendall(_frame({"type": "response", "request_seq": 3, "success": True}))
+        client.step_over(1)
+        for reference in (7, 8):
+            with pytest.raises(RuntimeError, match="get_scopes"):
+                client.set_variable(reference, "rate", "4")
+
     def test_a_fast_step_can_stop_before_the_response(self, wired) -> None:
         client, peer = wired
         peer.sendall(_stopped("step"))

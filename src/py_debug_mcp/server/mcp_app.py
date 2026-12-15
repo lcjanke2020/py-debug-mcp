@@ -29,6 +29,9 @@ from py_debug_mcp.server.session_manager import SessionManager
 if TYPE_CHECKING:
     from types import FrameType
 
+    from starlette.applications import Starlette
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 logger = logging.getLogger(__name__)
 
 # FastMCP pre-parses JSON strings for unions. Keep the underlying type
@@ -40,6 +43,45 @@ _ConfigArgument = Annotated[
     WrapValidator(lambda value, validate: "" if value is None else validate(value), json_schema_input_type=_NonemptyString | None),
 ]
 _CONFIG_DEFAULT = Field(default_factory=str)
+
+
+class _SingleSseResponse:
+    """Keep FastMCP's empty return response off an already finished stream."""
+
+    def __init__(self, app: ASGIApp, path: str) -> None:
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "GET" or scope["path"] != self.path:
+            await self.app(scope, receive, send)
+            return
+
+        # FastMCP 1.x streams directly through ASGI, then returns a blank
+        # Starlette Response. On shutdown the client can still be connected
+        # when Starlette tries to send that second response.
+        complete = False
+        duplicate = False
+
+        async def send_once(message: Message) -> None:
+            nonlocal complete, duplicate
+            if complete and message["type"] == "http.response.start" and message["status"] == 200 and message.get("headers") == [(b"content-length", b"0")]:
+                duplicate = True
+                return
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                if duplicate and not message.get("body"):
+                    return
+                complete = True
+            await send(message)
+
+        await self.app(scope, receive, send_once)
+
+
+class _SseServer(FastMCP):
+    def sse_app(self, mount_path: str | None = None) -> Starlette:
+        app = super().sse_app(mount_path)
+        app.add_middleware(_SingleSseResponse, path=self.settings.sse_path)
+        return app
 
 
 def create_mcp_server(  # noqa: C901 — complexity from tool registrations in one closure
@@ -55,7 +97,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     """
     mgr = manager or SessionManager()
 
-    mcp = FastMCP(
+    mcp = _SseServer(
         name="py-debug-mcp",
         instructions=(
             "DAP session management for general-purpose Python debugging. "
@@ -668,8 +710,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         identified by variables_reference. The value is a string that
         will be parsed by the debugger (e.g., "42", "'hello'", "True").
 
-        Use get_scopes and get_variables first to find the correct
-        variables_reference and variable name.
+        Use get_scopes and get_variables at this stop. Pass the exact
+        name of an existing variable and its scope or container reference.
+        An invalid value expression fails the call. On success, check
+        data.body.value for the value the debugger reports after assignment.
+        Get fresh references after resuming, stepping or jumping.
         """
         return await service.set_variable(
             manager=mgr,
@@ -797,6 +842,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         instruction pointer. Use with caution — it can cause unexpected
         behavior if the program state doesn't match the target location.
 
+        Python can set unassigned locals to None during a jump. If the
+        program treats that RuntimeWarning as an error, the tool refuses
+        the jump and keeps the thread paused. Step past the assignments
+        before retrying. Check get_status after a refused jump.
+
         The program has to be paused, as for `continue_execution`.  The
         thread stays paused at the target.  `wait_for_stopped` then
         reports the new position, with `reason` `goto`.
@@ -837,8 +887,8 @@ def terminate_sessions_undisturbed(manager: SessionManager) -> None:
     manager.terminate_all()
 
 
-def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
-    """Make SIGTERM end the debug sessions before it ends the server.
+def terminate_sessions_on_signal(manager: SessionManager) -> None:
+    """End pending launches and active sessions on SIGTERM or Ctrl+C.
 
     The web server handles SIGTERM itself: it shuts down, puts back the
     handler that was installed before it started, and raises the signal
@@ -848,9 +898,8 @@ def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
     terminates the sessions and then lets the signal end the process in
     the default way, so the exit status still shows the signal.
 
-    SIGINT needs no handler: Python turns it into `KeyboardInterrupt`,
-    the interpreter exits normally, and the `atexit` hook that
-    `run_server` registers terminates the sessions.
+    On Ctrl+C the event loop can wait for a slow launch worker before
+    `atexit` runs. Cancel the launch before that wait, just as for SIGTERM.
 
     Signal handlers can only be set from the main thread.  From any other
     thread this function does nothing, as the web server does with its
@@ -867,6 +916,8 @@ def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
             signal.raise_signal(signum)
 
     signal.signal(signal.SIGTERM, handle)
+    if os.name == "posix":
+        signal.signal(signal.SIGINT, handle)
 
 
 def run_server(
@@ -883,7 +934,7 @@ def run_server(
 
     manager = SessionManager()
     atexit.register(terminate_sessions_undisturbed, manager)
-    terminate_sessions_on_sigterm(manager)
+    terminate_sessions_on_signal(manager)
     server = create_mcp_server(host=host, port=port, manager=manager)
 
     logger.info(

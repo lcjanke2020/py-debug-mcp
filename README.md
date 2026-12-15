@@ -285,6 +285,14 @@ Call `wait_for_stopped` after every request that sets the program running again.
 
 `continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger.
 
+On Python 3.12 and later, a jump can set unassigned local variables to `None` and trigger a `RuntimeWarning`. Before jumping, `goto` checks the paused frame and the program's warning filters. If the warning would raise an exception, the tool refuses the jump. Use `get_status` to inspect the same pause, then step past the assignments before trying again.
+
+### Changing a variable
+
+Use `get_scopes` and `get_variables` at the current stop. Pass `set_variable` the scope or container's `variables_reference`, the exact name of an existing variable and a Python expression for the new value. For example, `name="rate", value="rate + 2"` adds two to the current rate. A misspelled local or a value such as `"rate +"` fails the call. A valid assignment can leave the value unchanged.
+
+Check `data.body.value` for the value the debugger reports. Refresh references after resuming, stepping or jumping. Expressions can have side effects even if they raise an exception.
+
 ### What the breakpoint tools return
 
 `create_session`, `add_breakpoints` and `remove_breakpoints` return `breakpoints` (the requested lines of every file) and `results`, with `debugpy`'s answer for each line: `verified`, `bound_line` and sometimes `message`. `debugpy` moves a breakpoint on a blank or comment line to code nearby, so compare `bound_line` with the line you asked for. `verified: false` means the breakpoint will not stop anything, for example because the file does not exist.
@@ -441,7 +449,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 - By default, the MCP server binds to `127.0.0.1` (configurable via `--host`), and `debugpy`/DAP listeners always bind to `127.0.0.1` on an ephemeral port.
 - **Localhost is not an authentication boundary.** `py-debug-mcp` does not implement authentication. Any local process or client that can reach the SSE endpoint can execute arbitrary Python code under the OS user account running `py-debug-mcp`.
 - **Do not bind `--host` to a non-loopback interface** (such as `0.0.0.0`) or expose the port to a network without strong authentication and network isolation.
-- The server cannot attach to an existing process. Each `create_session` call starts a new one. On `Ctrl+C` (SIGINT) or SIGTERM, the server stops active environment checks and ends the debug sessions it manages. A server killed with SIGKILL cannot clean up.
+- The server cannot attach to an existing process. Each `create_session` call starts a new one. On `Ctrl+C` (SIGINT) or SIGTERM, the server stops active environment checks and ends the debug sessions it manages. On POSIX, shutdown also cancels a pending connection attempt and stops the runner's process group, even with a long `connect_timeout`. A server killed with SIGKILL cannot clean up.
 
 ### High-Privilege Tools
 

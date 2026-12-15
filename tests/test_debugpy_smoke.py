@@ -506,6 +506,95 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
 
 
+def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "rate = 100\n"
+        "def price(quantity):\n"
+        "    rate = 3\n"
+        "    values = [4, 5]\n"
+        "    return quantity * rate, values\n"
+        "print(price(5), rate)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[5], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame = stop["frame_id"]
+    scopes = {scope["name"]: scope["variablesReference"] for scope in session.get_scopes(frame)["body"]["scopes"]}
+    local = scopes["Locals"]
+    for text in ("1 +", "no_such_name", "1 / 0", ""):
+        with pytest.raises(RuntimeError, match="set_variable"):
+            session.set_variable(local, "rate", text)
+    with pytest.raises(RuntimeError, match="raet"):
+        session.set_variable(local, "raet", "values.pop()")
+    assert session.evaluate("rate", frame) == "3"
+    variables = {v["name"]: v for v in session.get_variables(local)["body"]["variables"]}
+    assert "raet" not in variables
+    assert session.set_variable(local, "rate", "3")["body"]["value"] == "3"
+    assert session.set_variable(local, "rate", "values.pop()")["body"]["value"] == "5"
+    assert session.evaluate("values", frame) == "[4]"
+    with pytest.raises(RuntimeError, match="set_variable"):
+        session.set_variable(scopes["Globals"], "rate", "missing_value")
+    assert session.evaluate("globals()['rate']", frame) == "100"
+    assert session.set_variable(scopes["Globals"], "rate", "quantity + 1")["body"]["value"] == "6"
+    assert session.evaluate("rate", frame) == "5"
+    assert session.set_variable(variables["values"]["variablesReference"], "0", "9")["body"]["value"] == "9"
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "(25, [9]) 6"
+
+
+@pytest.mark.parametrize(("action", "line", "refuse"), [("error", 6, True), ("error", 8, False), ("default", 6, False)])
+def test_goto_preserves_the_pause_when_unbound_locals_would_raise(manager, tmp_path, action, line, refuse) -> None:
+    (tmp_path / "app.py").write_text(
+        "import warnings\n"
+        f"warnings.simplefilter({action!r})\n"
+        "original = list(warnings.filters)\n"
+        "def total():\n"
+        "    first = 1\n"
+        "    second = 2\n"
+        "    third = 3\n"
+        "    return first + second + third\n"
+        "print(total())\n"
+        "assert original == warnings.filters\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[line], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(5)["body"]["targets"][0]["id"]
+    if refuse:
+        with pytest.raises(RuntimeError, match=r"RuntimeWarning.*unbound local"):
+            session.goto(stop["thread_id"], target)
+        assert session.get_status()["line"] == line
+        assert session.evaluate("first", stop["frame_id"]) == "1"
+    else:
+        session.goto(stop["thread_id"], target)
+        moved = session.wait_for_stopped(timeout=5)
+        assert (moved["reason"], moved["line"]) == ("goto", 5)
+    session.remove_breakpoints([line])
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
+def test_goto_checks_the_warning_filter_active_inside_pytest(manager, tmp_path) -> None:
+    test_file = tmp_path / "test_jump.py"
+    test_file.write_text("def test_total():\n    first = 1\n    second = 2\n    assert first + second == 3\n", encoding="utf-8")
+    session = manager.create_session(
+        test_file=str(test_file),
+        cwd=str(tmp_path),
+        pytest_args=["-W", "error"],
+        env={"PYTHON_CONTEXT_AWARE_WARNINGS": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        breakpoint_lines=[3],
+        python_executable=sys.executable,
+    )
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(2)["body"]["targets"][0]["id"]
+    with pytest.raises(RuntimeError, match="RuntimeWarning"):
+        session.goto(stop["thread_id"], target)
+    assert session.get_status()["line"] == 3
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
 def test_a_goto_is_reported_once_and_not_again_after_a_resume(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("x = 1\nx += 10\nx += 100\nprint(x)\n", encoding="utf-8")
     session = manager.create_session(

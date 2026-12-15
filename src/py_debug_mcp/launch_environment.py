@@ -76,8 +76,8 @@ def _debugpy_directory() -> str:
     )
 
 
-def _stop_probe(process: subprocess.Popen[bytes]) -> None:
-    """Stop the runner and the interpreter it may have spawned."""
+def stop_process_group(process: subprocess.Popen[bytes]) -> None:
+    """Stop an unreaped probe or launch, including the runner's children."""
     if os.name == "posix":
         # Give uv time to remove its temporary environment. Keep the leader
         # unreaped so its group ID cannot be reused before the final signal.
@@ -145,11 +145,11 @@ def _wait_for_probe(process: subprocess.Popen[bytes], stdout: OutputTail, stderr
     deadline = time.monotonic() + timeout
     while True:
         if cancel is not None and cancel.is_set():
-            _stop_probe(process)
+            stop_process_group(process)
             raise RuntimeError("check_environment: the check was cancelled")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            _stop_probe(process)
+            stop_process_group(process)
             raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.")
         interval = min(remaining, 0.1) if cancel is not None else remaining
         # Don't reap the leader while a descendant may still hold a pipe.
@@ -246,7 +246,9 @@ class LaunchEnvironment(BaseModel):
                 # Allow timeout cleanup to close a probe pipe even if a reader
                 # is blocked on a handle inherited by a detached child.
                 bufsize=0 if probe else -1,
-                start_new_session=probe and os.name == "posix",
+                # During startup the runner may already have children,
+                # but there is no DAP connection to terminate them through.
+                start_new_session=os.name == "posix",
             )
         except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
             raise RuntimeError(f"Cannot start {command[0]!r}: {exc}. Check cwd, PATH and permissions or set python_executable.") from exc

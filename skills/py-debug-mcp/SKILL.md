@@ -299,8 +299,10 @@ A normal debugging session looks like this:
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
    - On `"timeout"`, check `get_status`. Each stop is reported once. If a zero-timeout check overlapped another debugger call, retry after that call finishes. If the program is running, wait again or interrupt it with `pause`.
 4. **Inspect state** with `get_stack_trace`, `get_threads`, `get_scopes`, `get_variables`, `evaluate_expression`, and watch tools. Logpoint messages appear in `get_status` under `debugger_output` (last 2000 characters), not in program `stdout`.
+   - To change a variable, use `set_variable` with its exact name and a reference from this stop. Check `data.body.value` on success. A failed expression may have side effects, so inspect the state before retrying.
 5. **Drive execution** with `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `pause`, or `goto`:
    - Resume, step, and `goto` require a paused program (they return an error if the program is running or has exited).
+   - If `goto` refuses a jump because of unbound locals and `RuntimeWarning`, use `get_status` to inspect the current pause. Step past the assignments before trying again.
    - Call `wait_for_stopped` after every request that resumes execution or moves the instruction pointer. When a thread resumes, it loses its uncollected stop. You can still collect a pending stop on a thread that stays paused.
 6. **Terminate the session** with `terminate_session`.
 

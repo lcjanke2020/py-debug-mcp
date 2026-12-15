@@ -268,9 +268,9 @@ def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: py
     monkeypatch.setattr(os, "killpg", killpg)
     if returncode is None:
         with pytest.raises(PermissionError):
-            launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
+            launch_environment.stop_process_group(process)
     else:
-        launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
+        launch_environment.stop_process_group(process)
     killpg.assert_called_once_with(process.pid, signal.SIGTERM)
     process.wait.assert_called_once_with(timeout=1)
 

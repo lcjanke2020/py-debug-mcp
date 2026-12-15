@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import keyword
 import logging
 import socket
 import threading
@@ -63,6 +64,9 @@ class DAPClient:
         # current stop even after another client collected the event.
         self.execution_state = "running"
         self.current_stop: dict[str, Any] | None = None
+        # DAP handles are valid only during a pause. A scope needs its
+        # owning frame for setExpression. Nested containers use setVariable.
+        self._variable_refs: dict[int, tuple[int, str] | None] = {}
         self.process_id: int | None = None
         self.debug = debug
 
@@ -86,6 +90,7 @@ class DAPClient:
             self.sock = None
 
     def _connection_lost(self) -> None:
+        self._variable_refs.clear()
         # A normal end is often immediately followed by EOF.
         if self.execution_state != "exited":
             self.execution_state = "disconnected"
@@ -178,12 +183,14 @@ class DAPClient:
             body = msg.get("body") or {}
             self._continued(body.get("threadId"), all_threads=body.get("allThreadsContinued", False))
         elif event in _END_EVENTS:
+            self._variable_refs.clear()
             self.current_stop = None
             self.execution_state = "exited"
         return msg
 
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""
+        self._variable_refs.clear()
         if self.execution_state in ("exited", "disconnected"):
             return
         if all_threads:
@@ -476,18 +483,29 @@ class DAPClient:
         name: str,
         value: str,
     ) -> dict[str, Any]:
-        """Set a variable's value in the given scope/container."""
-        seq = self.send_request(
-            "setVariable",
-            {
-                "variablesReference": variables_reference,
-                "name": name,
-                "value": value,
-            },
-        )
+        """Assign once, preserving debugpy's evaluation errors for frame variables."""
+        if variables_reference not in self._variable_refs:
+            raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.")
+        if not value.strip():
+            raise RuntimeError("set_variable: expected a Python expression for value")
+        scope = self._variable_refs[variables_reference]
+        if scope is None:
+            seq = self.send_request("setVariable", {"variablesReference": variables_reference, "name": name, "value": value})
+        else:
+            # For a frame debugpy's setVariable can silently keep the old
+            # value on error, or create a new local for a misspelled name.
+            # setExpression reports errors without a trial evaluation.
+            frame_id, kind = scope
+            members = self.variables(variables_reference)["body"]["variables"]
+            if not name.isidentifier() or keyword.iskeyword(name) or not any(v["name"] == name for v in members):
+                raise RuntimeError(f"set_variable: no variable {name!r} in {kind}. Check get_variables for the exact name.")
+            target = f"globals()[{name!r}]" if kind == "Globals" else name
+            seq = self.send_request("setExpression", {"frameId": frame_id, "expression": target, "value": value})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
-            raise RuntimeError(f"DAP setVariable failed: {resp}")
+            raise RuntimeError(f"set_variable: could not assign {name!r}. {resp.get('message') or 'Check the value expression and scope.'}")
+        if reference := resp["body"].get("variablesReference"):
+            self._variable_refs[reference] = None
         return resp
 
     def pause(self, thread_id: int) -> dict[str, Any]:
@@ -526,8 +544,11 @@ class DAPClient:
         seq = self.send_request(command, arguments)
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
+            if command == "goto" and not resp.get("message"):
+                raise RuntimeError("DAP goto failed without a diagnostic. Call get_status to check whether the program exited and read its stderr.")
             label = "next (stepOver)" if command == "next" else command
             raise RuntimeError(f"DAP {label} failed: {resp}")
+        self._variable_refs.clear()
         # Events already read during this request take precedence. A fast
         # step can even have stopped again on the very same line.
         if self.current_stop is not previous or self.execution_state != previous_state:
@@ -578,6 +599,9 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP scopes failed: {resp}")
+        for scope in resp["body"]["scopes"]:
+            if scope["name"] in ("Locals", "Globals"):
+                self._variable_refs[scope["variablesReference"]] = (frame_id, scope["name"])
         return resp
 
     def evaluate(self, expression: str, frame_id: int) -> dict[str, Any]:
@@ -608,4 +632,7 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP variables failed: {resp}")
+        for variable in resp["body"]["variables"]:
+            if reference := variable.get("variablesReference"):
+                self._variable_refs[reference] = None
         return resp
