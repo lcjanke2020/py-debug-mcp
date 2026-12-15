@@ -19,7 +19,7 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient, EVALUATED_FRAME, FRAME_BUILTINS
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
-from py_debug_mcp.launch_environment import LaunchEnvironment, stop_process_group
+from py_debug_mcp.launch_environment import LaunchEnvironment, process_exited, stop_process_group
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 from py_debug_mcp.server.breakpoint_store import BreakpointConfig
@@ -201,6 +201,9 @@ class DebugSession:
         self._startup_breakpoint_results: list[dict[str, Any]] = []
 
         self.proc: subprocess.Popen[bytes] | None = None
+        # Keep status polls and exit waits from reaping a group leader
+        # between the first and last signal sent by terminate().
+        self._process_lock = threading.Lock()
         self.dap: DAPClient | None = None
         self._inspector: PageInspector | None = None
         self.stdout_buf = OutputTail()
@@ -249,12 +252,7 @@ class DebugSession:
             # SessionManager registers a session only after construction
             # returns, so nothing else can reach the child process or the
             # DAP socket if startup fails part-way.
-            if self._shutdown.is_set() and self.proc is not None and self.proc.returncode is None:
-                # The launch worker owns the process until registration.
-                # Only it can safely signal the group before reaping it.
-                with suppress(OSError):
-                    stop_process_group(self.proc)
-            self.terminate()
+            self.terminate(starting=True)
             raise
 
     # ------------------------------------------------------------------
@@ -310,7 +308,12 @@ class DebugSession:
         deadline = time.monotonic() + self._connect_timeout
         while True:
             self._check_shutdown()
-            if self.proc and self.proc.poll() is not None:
+            if self.proc and process_exited(self.proc):
+                # A failed runner can leave children holding both pipes.
+                # End its group while the runner still owns the group ID.
+                if self.proc.returncode is None:
+                    stop_process_group(self.proc)
+                    self.proc.wait(timeout=5)
                 # A fast import failure can exit before the drain thread runs.
                 # A grandchild can hold the pipe open, so bound the wait.
                 if self.proc.stderr:
@@ -360,13 +363,29 @@ class DebugSession:
         dap.configuration_done()
         self._inspector = PageInspector(dap)
 
-    def terminate(self) -> None:
+    def _poll_process(self) -> int | None:
+        """Read the return code without waiting behind session cleanup."""
+        if self.proc is None:
+            return None
+        if not self._process_lock.acquire(blocking=False):
+            return self.proc.returncode
+        try:
+            return self.proc.poll()
+        finally:
+            self._process_lock.release()
+
+    def terminate(self, *, starting: bool = False) -> None:
         """Terminate the debug session and clean up resources."""
         self._ended = True
-        if self.dap:
-            with suppress(Exception):
-                self.dap.disconnect()
-        if self.proc:
+        with self._process_lock:
+            if self.dap:
+                with suppress(Exception):
+                    self.dap.disconnect()
+            if self.proc is None:
+                return
+            if self.proc.returncode is None and (os.name == "posix" or (starting and self._shutdown.is_set())):
+                with suppress(OSError):
+                    stop_process_group(self.proc, grace=1 if starting else 10)
             with suppress(Exception):
                 self.proc.terminate()
                 try:
@@ -419,7 +438,7 @@ class DebugSession:
                 stop = self._poll_stop()
             except ConnectionError:
                 # debugpy closes the connection when the program ends.
-                if self.proc is None or self.proc.poll() is None:
+                if self.proc is None or self._poll_process() is None:
                     raise
                 self._ended = True
                 stop = None
@@ -438,7 +457,7 @@ class DebugSession:
 
     def _poll_stop(self) -> dict[str, Any] | None:
         """Collect one pending stop under the DAP lock, without waiting for a new one."""
-        if self._ended or (self.proc is not None and self.proc.poll() is not None):
+        if self._ended or self._poll_process() is not None:
             self._ended = True
             return None
         dap = self._require_dap()
@@ -485,7 +504,8 @@ class DebugSession:
         if self.proc is None:
             return None
         try:
-            return self.proc.wait(timeout=EXIT_CODE_WAIT)
+            with self._process_lock:
+                return self.proc.wait(timeout=EXIT_CODE_WAIT)
         except subprocess.TimeoutExpired:
             return None
 
@@ -884,7 +904,7 @@ class DebugSession:
             return {"status": "busy"}
         try:
             dap.poll()
-            if self._ended or self.proc is None or self.proc.poll() is not None:
+            if self._ended or self.proc is None or self._poll_process() is not None:
                 return {"status": "exited"}
             event = dap.current_stop
             if not frames or event is None:
@@ -911,7 +931,7 @@ class DebugSession:
         # An unattended process can finish before anyone reads the DAP
         # process event carrying its PID. Poll even for those results.
         state = self._execution_status(frames=False)["status"]
-        if self._ended or self.proc is None or self.proc.poll() is not None:
+        if self._ended or self.proc is None or self._poll_process() is not None:
             state = "exited"
         if state == "exited" and not include_exited:
             return None
@@ -930,7 +950,7 @@ class DebugSession:
     def get_status(self) -> dict[str, Any]:
         """Get the current execution state, subprocess health and output."""
         status: dict[str, Any] = self._execution_status(frames=True)
-        alive = self.proc is not None and self.proc.poll() is None
+        alive = self.proc is not None and self._poll_process() is None
         if not alive or self._ended:
             status = {"status": "exited"}
         status.update(alive=alive, session_id=self.session_id)
@@ -1158,7 +1178,8 @@ class SessionManager:
 
     def __init__(self) -> None:
         self._sessions: dict[str, DebugSession] = {}
-        self._lock = threading.Lock()
+        # A terminal hangup can interrupt a main-thread session lookup.
+        self._lock = threading.RLock()
         # Environment checks and sessions being created or terminated.
         # Their program may be running, but they are not in `_sessions`:
         # a new session is registered only when its constructor returns,
@@ -1297,7 +1318,12 @@ class SessionManager:
             shutdown=self._shutting_down,
         )
         with self._lock:
-            self._sessions[session.session_id] = session
+            cancelled = self._shutting_down.is_set()
+            if not cancelled:
+                self._sessions[session.session_id] = session
+        if cancelled:
+            session.terminate(starting=True)
+            raise RuntimeError("create_session: the server is shutting down")
         logger.info(
             "Created session %s for %s",
             session.session_id,

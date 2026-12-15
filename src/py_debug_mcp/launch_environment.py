@@ -2,6 +2,7 @@
 
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -76,7 +77,23 @@ def _debugpy_directory() -> str:
     )
 
 
-def stop_process_group(process: subprocess.Popen[bytes]) -> None:
+def process_exited(process: subprocess.Popen[bytes]) -> bool:
+    """Check for exit without releasing a POSIX process group leader's PID."""
+    if process.returncode is None and os.name == "posix":
+        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        if sys.platform == "darwin":
+            # On macOS builds without waitid, watch for exit without waitpid.
+            event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+            with select.kqueue() as queue:
+                try:
+                    return bool(queue.control([event], 1, 0))
+                except ProcessLookupError:
+                    return True
+    return process.poll() is not None
+
+
+def stop_process_group(process: subprocess.Popen[bytes], *, grace: float = 1) -> None:
     """Stop an unreaped probe or launch, including the runner's children."""
     if os.name == "posix":
         # Give uv time to remove its temporary environment. Keep the leader
@@ -95,14 +112,14 @@ def stop_process_group(process: subprocess.Popen[bytes]) -> None:
                 if process.returncode is None:
                     raise
                 return
-            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-                deadline = time.monotonic() + 1
+            if (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")) or sys.platform == "darwin":
+                deadline = time.monotonic() + grace
                 while time.monotonic() < deadline:
-                    if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                    if process_exited(process):
                         break
                     time.sleep(0.02)
             else:
-                time.sleep(1)
+                time.sleep(grace)
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except PermissionError:

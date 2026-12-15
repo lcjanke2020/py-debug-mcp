@@ -449,7 +449,8 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 - By default, the MCP server binds to `127.0.0.1` (configurable via `--host`), and `debugpy`/DAP listeners always bind to `127.0.0.1` on an ephemeral port.
 - **Localhost is not an authentication boundary.** `py-debug-mcp` does not implement authentication. Any local process or client that can reach the SSE endpoint can execute arbitrary Python code under the OS user account running `py-debug-mcp`.
 - **Do not bind `--host` to a non-loopback interface** (such as `0.0.0.0`) or expose the port to a network without strong authentication and network isolation.
-- The server cannot attach to an existing process. Each `create_session` call starts a new one. On `Ctrl+C` (SIGINT) or SIGTERM, the server stops active environment checks and ends the debug sessions it manages. On POSIX, shutdown also cancels a pending connection attempt and stops the runner's process group, even with a long `connect_timeout`. A server killed with SIGKILL cannot clean up.
+- The server cannot attach to an existing process. Each `create_session` call starts a new one. On `Ctrl+C` (SIGINT) or SIGTERM, the server stops active environment checks and ends the debug sessions it manages. On POSIX, a terminal hangup (SIGHUP) also triggers cleanup unless the server inherited an ignored signal or a custom handler.
+- On POSIX, shutdown cancels pending connections even with a long `connect_timeout`. Ending a session stops the runner and children still in its process group. Children that leave the group can outlive the session. A server killed with SIGKILL cannot clean up.
 
 ### High-Privilege Tools
 

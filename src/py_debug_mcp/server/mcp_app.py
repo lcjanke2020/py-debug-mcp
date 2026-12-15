@@ -875,21 +875,23 @@ def resolve_port(port: int | None) -> int:
 
 
 def terminate_sessions_undisturbed(manager: SessionManager) -> None:
-    """Terminate all sessions; a further SIGTERM or SIGINT does not cut that short.
+    """Terminate all sessions without interruption by another shutdown signal.
 
     Terminating a session can take seconds.  A signal in that time would
     otherwise end the process, or raise `KeyboardInterrupt`, before the
-    remaining sessions are done.  Both signals are therefore ignored from
+    remaining sessions are done. Shutdown signals are therefore ignored from
     here on; the caller is about to end the process anyway.
     """
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if os.name == "posix":
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
     manager.terminate_all()
 
 
 def terminate_sessions_on_signal(manager: SessionManager) -> None:
-    """End pending launches and active sessions on SIGTERM or Ctrl+C.
+    """End pending launches and active sessions on SIGTERM, Ctrl+C or hangup.
 
     The web server handles SIGTERM itself: it shuts down, puts back the
     handler that was installed before it started, and raises the signal
@@ -919,6 +921,10 @@ def terminate_sessions_on_signal(manager: SessionManager) -> None:
     signal.signal(signal.SIGTERM, handle)
     if os.name == "posix":
         signal.signal(signal.SIGINT, handle)
+        # A launch has its own session and won't receive terminal hangups.
+        # Preserve an inherited ignore disposition (e.g. under nohup).
+        if signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:
+            signal.signal(signal.SIGHUP, handle)
 
 
 def run_server(

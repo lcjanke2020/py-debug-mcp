@@ -167,6 +167,49 @@ def test_signal_ends_the_program_under_debug(
         _kill_leftover(debuggee)
 
 
+@pytest.mark.parametrize("signame", ["SIGINT", "SIGHUP"])
+def test_foreground_signal_ends_connected_session_and_child(tmp_path: Path, signame: str) -> None:
+    signum = getattr(signal, signame)
+    script = tmp_path / "sleeper.py"
+    script.write_text(
+        "import os, pathlib, subprocess, time\n"
+        "pathlib.Path('debuggee.pid').write_text(str(os.getpid()))\n"
+        "child = subprocess.Popen(['sleep', '60'])\n"
+        "pathlib.Path('child.pid').write_text(str(child.pid))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    pid_file = tmp_path / "debuggee.pid"
+    with running_server(tmp_path, start_new_session=True) as (proc, port):
+        asyncio.run(_create_session(port, script, pid_file))
+        debuggee = _read_pid(pid_file, "the debuggee")
+        try:
+            child = _read_pid(tmp_path / "child.pid", "the child")
+            try:
+                os.killpg(proc.pid, signum)
+                assert proc.wait(timeout=30) == -signum
+                assert wait_until(lambda: not _is_running(debuggee), timeout=3), "the debuggee outlived its server"
+                assert wait_until(lambda: not _is_running(child), timeout=3), "the child outlived its server"
+            finally:
+                _kill_leftover(child)
+        finally:
+            _kill_leftover(debuggee)
+
+
+def test_exited_runner_leaves_no_child_holding_the_pipes(tmp_path: Path) -> None:
+    manager = SessionManager()
+    runner = ["/bin/sh", "-c", "sleep 60 & echo $! > child.pid; echo failure >&2; exit 7", "runner"]
+    try:
+        with pytest.raises(RuntimeError, match=r"(?s)exited with code 7.*failure"):
+            manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[], runner=runner)
+        child = _read_pid(tmp_path / "child.pid", "the runner's child")
+        assert wait_until(lambda: not _is_running(child), timeout=3), "the child outlived its failed runner"
+    finally:
+        manager.terminate_all()
+        if (tmp_path / "child.pid").exists():
+            _kill_leftover(_read_pid(tmp_path / "child.pid", "the runner's child"))
+
+
 def test_sigterm_while_a_session_is_starting(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
@@ -262,6 +305,13 @@ def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
 class TestWithoutAServerProcess:
     """The parts of the shutdown handling that can be tested in process."""
 
+    def test_handler_preserves_an_ignored_hangup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        installed: dict[int, object] = {}
+        monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_IGN)
+        monkeypatch.setattr(signal, "signal", installed.__setitem__)
+        terminate_sessions_on_signal(SessionManager())
+        assert signal.SIGHUP not in installed
+
     def test_handler_setup_is_skipped_off_the_main_thread(self) -> None:
         errors: list[BaseException] = []
         before = signal.getsignal(signal.SIGTERM)
@@ -291,14 +341,21 @@ class TestWithoutAServerProcess:
                 constructing.set()
                 finish.wait(timeout=10)
 
-            def terminate(self) -> None:
+            def terminate(self, *, starting: bool) -> None:
+                assert starting
                 terminated.append(self.session_id)
 
         monkeypatch.setattr(session_manager, "DebugSession", SlowSession)
         manager = SessionManager()
-        creator = threading.Thread(
-            target=lambda: manager.create_session(script="program.py", breakpoint_lines=[], runner=[]),
-        )
+        results: list[str] = []
+
+        def create() -> None:
+            try:
+                results.append(manager.create_session(script="program.py", breakpoint_lines=[], runner=[]).session_id)
+            except RuntimeError as exc:
+                results.append(str(exc))
+
+        creator = threading.Thread(target=create)
         creator.start()
         assert constructing.wait(timeout=5)
 
@@ -312,6 +369,7 @@ class TestWithoutAServerProcess:
         creator.join(timeout=5)
         assert not stopper.is_alive()
         assert terminated == ["slow"]
+        assert results == ["create_session: the server is shutting down"]
 
     def test_terminate_all_does_not_wait_after_a_failed_start(self, monkeypatch: pytest.MonkeyPatch) -> None:
         class FailingSession:
