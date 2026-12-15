@@ -622,6 +622,38 @@ def test_goto_preserves_the_pause_when_unbound_locals_would_raise(manager, tmp_p
     assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
 
 
+@pytest.mark.parametrize(
+    ("setup", "line"),
+    [
+        ("warnings.simplefilter('error')", 7),
+        ("__import__ = None", 6),
+        ("warnings.filterwarnings('error', category=RuntimeWarning, module='pydevd', lineno=1)", 6),
+        ("warnings.simplefilter('error')\nwarnings.filterwarnings('ignore', category=RuntimeWarning, module='pydevd', lineno=assignment)", 6),
+    ],
+    ids=["same-name-and-line", "shadowed-import", "unrelated-error", "specific-ignore"],
+)
+def test_goto_allows_a_safe_jump(manager, tmp_path, setup, line) -> None:
+    (tmp_path / "app.py").write_text(
+        "import warnings, pydevd, inspect\n"
+        "lines, start = inspect.getsourcelines(pydevd.PyDB.set_next_statement)\n"
+        "assignment = next(i for i, text in enumerate(lines, start) if 'frame.f_lineno = ' in text)\n"
+        "def unsafe():\n"
+        "    a = 1\n"
+        "    b = 2\n"
+        "    return a + b\n"
+        f"{setup}\n"
+        "print(unsafe())\n",
+        encoding="utf-8",
+    )
+    # At line 7 a walk by function name and line could select the probe's
+    # own unsafe() frame. Line 6 still has an unassigned local.
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[line], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(5)["body"]["targets"][0]["id"]
+    session.goto(stop["thread_id"], target)
+    assert session.wait_for_stopped(timeout=5)["line"] == 5
+
+
 def test_goto_checks_the_warning_filter_active_inside_pytest(manager, tmp_path) -> None:
     test_file = tmp_path / "test_jump.py"
     test_file.write_text("def test_total():\n    first = 1\n    second = 2\n    assert first + second == 3\n", encoding="utf-8")

@@ -17,7 +17,7 @@ from typing import Any, TYPE_CHECKING
 
 from dotenv import dotenv_values
 
-from py_debug_mcp.dap_client import DAPClient
+from py_debug_mcp.dap_client import DAPClient, EVALUATED_FRAME, FRAME_BUILTINS
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment, stop_process_group
 from py_debug_mcp.page_inspector import PageInspector
@@ -65,24 +65,25 @@ NOT_PAUSED = (
     "It is running or has ended: call wait_for_stopped to find out, or pause to interrupt a running thread."
 )
 
-# debugpy evaluates on the suspended thread, but its locals() merges the
-# frame's locals and globals. Inspect the actual frame so a global of the
-# same name cannot hide an unassigned local. Run in a separate namespace
-# to keep probe names out of the program and avoid shadowed builtins.
+# Inspect the selected frame in a separate namespace. A global of the
+# same name must not mask an unassigned local in debugpy's merged locals.
 _GOTO_CHECK = """
-import sys, traceback, warnings
+import sys, warnings
+
+def warning_line():
+    # The relevant line varies with the debugpy version. Use the running
+    # code, even if the debugger's source is unavailable.
+    import dis, pydevd
+    for op in dis.get_instructions(pydevd.PyDB.set_next_statement):
+        if op.opname == "STORE_ATTR" and op.argval == "f_lineno":
+            return op.positions.lineno
 
 def unsafe():
     if sys.version_info < (3, 12):
         return False
-    for frame, lineno in traceback.walk_stack(None):
-        if lineno == line and frame.f_code.co_name == name:
-            missing = len(set(frame.f_code.co_varnames).difference(frame.f_locals))
-            if not missing:
-                return False
-            break
-    else:
-        return None
+    missing = len(set(frame.f_code.co_varnames).difference(frame.f_locals))
+    if not missing:
+        return False
 
     # Python warns at the assignment to f_lineno in pydevd. Respect
     # filter order without emitting a warning or changing the filters.
@@ -90,6 +91,7 @@ def unsafe():
     # With context-aware warnings (3.14+), e.g. in pytest's
     # catch_warnings block, warnings.filters is only the global list.
     filters = warnings._get_filters() if hasattr(warnings, "_get_filters") else warnings.filters
+    line = None
     for action, message, category, module, number in filters:
         if not issubclass(RuntimeWarning, category):
             continue
@@ -97,9 +99,13 @@ def unsafe():
             continue
         if module and not module.match("pydevd"):
             continue
-        # The assignment's line number varies across debugpy versions.
-        if not number or action == "error":
-            return action == "error"
+        if number:
+            line = line or warning_line()
+            if line is None:
+                return None
+            if number != line:
+                continue
+        return action == "error"
     return warnings.defaultaction == "error"
 
 blocked = unsafe()
@@ -112,8 +118,7 @@ def _check_goto(dap: DAPClient, thread_id: int) -> None:
     if not frames:
         raise RuntimeError("goto: the thread has no paused frame")
     top = frames[0]
-    context = {"name": top["name"], "line": top["line"]}
-    probe = f"(lambda ns: (__import__('builtins').exec({_GOTO_CHECK!r}, ns), ns['blocked'])[1])({context!r})"
+    probe = f"(lambda ns: ({FRAME_BUILTINS}['exec']({_GOTO_CHECK!r}, ns), ns['blocked'])[1])({{'frame': {EVALUATED_FRAME}}})"
     blocked = dap.evaluate(probe, top["id"])["body"]["result"]
     if blocked == "True":
         raise RuntimeError(
