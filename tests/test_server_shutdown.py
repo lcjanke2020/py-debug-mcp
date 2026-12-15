@@ -167,49 +167,6 @@ def test_signal_ends_the_program_under_debug(
         _kill_leftover(debuggee)
 
 
-@pytest.mark.parametrize("signame", ["SIGINT", "SIGHUP"])
-def test_foreground_signal_ends_connected_session_and_child(tmp_path: Path, signame: str) -> None:
-    signum = getattr(signal, signame)
-    script = tmp_path / "sleeper.py"
-    script.write_text(
-        "import os, pathlib, subprocess, time\n"
-        "pathlib.Path('debuggee.pid').write_text(str(os.getpid()))\n"
-        "child = subprocess.Popen(['sleep', '60'])\n"
-        "pathlib.Path('child.pid').write_text(str(child.pid))\n"
-        "time.sleep(60)\n",
-        encoding="utf-8",
-    )
-    pid_file = tmp_path / "debuggee.pid"
-    with running_server(tmp_path, start_new_session=True) as (proc, port):
-        asyncio.run(_create_session(port, script, pid_file))
-        debuggee = _read_pid(pid_file, "the debuggee")
-        try:
-            child = _read_pid(tmp_path / "child.pid", "the child")
-            try:
-                os.killpg(proc.pid, signum)
-                assert proc.wait(timeout=30) == -signum
-                assert wait_until(lambda: not _is_running(debuggee), timeout=3), "the debuggee outlived its server"
-                assert wait_until(lambda: not _is_running(child), timeout=3), "the child outlived its server"
-            finally:
-                _kill_leftover(child)
-        finally:
-            _kill_leftover(debuggee)
-
-
-def test_exited_runner_leaves_no_child_holding_the_pipes(tmp_path: Path) -> None:
-    manager = SessionManager()
-    runner = ["/bin/sh", "-c", "sleep 60 & echo $! > child.pid; echo failure >&2; exit 7", "runner"]
-    try:
-        with pytest.raises(RuntimeError, match=r"(?s)exited with code 7.*failure"):
-            manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[], runner=runner)
-        child = _read_pid(tmp_path / "child.pid", "the runner's child")
-        assert wait_until(lambda: not _is_running(child), timeout=3), "the child outlived its failed runner"
-    finally:
-        manager.terminate_all()
-        if (tmp_path / "child.pid").exists():
-            _kill_leftover(_read_pid(tmp_path / "child.pid", "the runner's child"))
-
-
 def test_sigterm_while_a_session_is_starting(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
@@ -305,6 +262,7 @@ def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
 class TestWithoutAServerProcess:
     """The parts of the shutdown handling that can be tested in process."""
 
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
     def test_handler_preserves_an_ignored_hangup(self, monkeypatch: pytest.MonkeyPatch) -> None:
         installed: dict[int, object] = {}
         monkeypatch.setattr(signal, "getsignal", lambda _sig: signal.SIG_IGN)
@@ -477,3 +435,48 @@ async def test_signal_cancels_a_slow_runner_and_its_child(server: tuple[subproce
             _kill_leftover(runner)
             call.cancel()
             await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("signame", ["SIGINT", "SIGHUP"])
+def test_foreground_signal_ends_connected_session_and_child(tmp_path: Path, signame: str) -> None:
+    signum = getattr(signal, signame)
+    script = tmp_path / "sleeper.py"
+    script.write_text(
+        "import os, pathlib, subprocess, time\n"
+        "pathlib.Path('debuggee.pid').write_text(str(os.getpid()))\n"
+        "child = subprocess.Popen(['sleep', '60'])\n"
+        "pathlib.Path('child.pid').write_text(str(child.pid))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    pid_file = tmp_path / "debuggee.pid"
+    with running_server(tmp_path, start_new_session=True) as (proc, port):
+        asyncio.run(_create_session(port, script, pid_file))
+        debuggee = _read_pid(pid_file, "the debuggee")
+        try:
+            child = _read_pid(tmp_path / "child.pid", "the child")
+            try:
+                os.killpg(proc.pid, signum)
+                assert proc.wait(timeout=30) == -signum
+                assert wait_until(lambda: not _is_running(debuggee), timeout=3), "the debuggee outlived its server"
+                assert wait_until(lambda: not _is_running(child), timeout=3), "the child outlived its server"
+            finally:
+                _kill_leftover(child)
+        finally:
+            _kill_leftover(debuggee)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+def test_exited_runner_leaves_no_child_holding_the_pipes(tmp_path: Path) -> None:
+    manager = SessionManager()
+    runner = ["/bin/sh", "-c", "sleep 60 & echo $! > child.pid; echo failure >&2; exit 7", "runner"]
+    try:
+        with pytest.raises(RuntimeError, match=r"(?s)exited with code 7.*failure"):
+            manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[], runner=runner)
+        child = _read_pid(tmp_path / "child.pid", "the runner's child")
+        assert wait_until(lambda: not _is_running(child), timeout=3), "the child outlived its failed runner"
+    finally:
+        manager.terminate_all()
+        if (tmp_path / "child.pid").exists():
+            _kill_leftover(_read_pid(tmp_path / "child.pid", "the runner's child"))
