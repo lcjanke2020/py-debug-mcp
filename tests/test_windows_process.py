@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from py_debug_mcp.launch_environment import LaunchEnvironment
-from py_debug_mcp.server.session_manager import DebugSession, SessionManager
+from py_debug_mcp.server.session_manager import _resolve_env, DebugSession, SessionManager
 from tests.server_process import wait_until
 
 
@@ -330,7 +330,8 @@ def test_exited_wrapper_with_inherited_pipes_times_out(tmp_path: Path) -> None:
             assert _gone(child)
 
 
-def test_unicode_environment_quoting_and_exit_status(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("file_key", "call_key"), [("Path", "PATH"), ("PATH", "Path")])
+def test_unicode_environment_quoting_and_exit_status(tmp_path: Path, file_key: str, call_key: str) -> None:
     project = tmp_path / "project λ"
     project.mkdir()
     arguments = ["", "two words", 'quotes "inside"', "trailing slash\\", "Δ"]
@@ -342,13 +343,24 @@ ctypes.windll.kernel32.GetEnvironmentVariableW("PATH", path, len(path))
 print(json.dumps([os.getcwd(), os.environ["VALUE"], path.value, *sys.argv[1:]]))
 sys.exit(23)
 """
-    env = {"VALUE": "雪", "Path": str(project)}
+    (project / "config.env").write_text(f"{file_key}=from-file\nVALUE=first\nValue=second\n")
+    env = _resolve_env({"VALUE": "雪", call_key: str(project)}, "config.env", str(project))
+    assert env is not None
     process = LaunchEnvironment(cwd=str(project), env=env).start([sys.executable, "-c", code, *arguments])
     try:
         assert process.wait(timeout=10) == 23
         assert json.loads(process.stdout.read()) == [str(project), "雪", str(project), *arguments]
     finally:
         process.terminate()
+
+
+def test_discovery_uses_mixed_case_path_override(tmp_path: Path, monkeypatch) -> None:
+    python = tmp_path / "python.exe"
+    python.touch()
+    monkeypatch.setenv("PATH", "inherited")
+    launch = LaunchEnvironment(runner=[], env={"Path": str(tmp_path)})
+    [selected] = launch.python_argv()
+    assert Path(selected).samefile(python)
 
 
 def test_empty_environment_name_is_invalid() -> None:

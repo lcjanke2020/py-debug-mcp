@@ -20,7 +20,7 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient, EVALUATOR
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
-from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error
+from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error, merge_environment
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 from py_debug_mcp.server.breakpoint_store import BreakpointConfig
@@ -994,10 +994,8 @@ def _resolve_env(env: dict[str, str] | None, env_file: str | None, cwd: str | No
     """
     if env_file is None:
         return env
-    merged = _load_env_file(resolve_launch_path(env_file, cwd))
-    if env:
-        merged.update(env)
-    return merged
+    file_env = _load_env_file(resolve_launch_path(env_file, cwd))
+    return merge_environment(file_env, env or {})
 
 
 def check_environment(

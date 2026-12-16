@@ -23,9 +23,13 @@ if TYPE_CHECKING:
     from threading import Event
 
 if sys.platform == "win32":
+    from py_debug_mcp.windows_process import merge_environment
     from py_debug_mcp.windows_process import WindowsProcess as LaunchProcess
 else:
     LaunchProcess = subprocess.Popen[bytes]
+
+    def merge_environment(base: dict[str, str], overrides: dict[str, str]) -> dict[str, str]:
+        return base | overrides
 
 
 def _project_python(cwd: str | None) -> str | None:
@@ -197,7 +201,7 @@ class LaunchEnvironment(BaseModel):
         if self.python_executable:
             return [self.python_executable]
         if self.runner == []:
-            return [_path_python({**_local_environment(), **self.env}, self.cwd)]
+            return [_path_python(merge_environment(_local_environment(), self.env), self.cwd)]
         python = _project_python(self.cwd)
         if python:
             return [python]
@@ -226,7 +230,7 @@ class LaunchEnvironment(BaseModel):
             if (venv / "pyvenv.cfg").is_file():
                 env["VIRTUAL_ENV"] = str(venv)
                 env["PATH"] = os.pathsep.join([str(bin_dir), *filter(None, os.get_exec_path(env))])
-        return command, {**env, **self.env}
+        return command, merge_environment(env, self.env)
 
     def startup_error(self, stderr: str) -> str:
         """Explain an import failure without running a custom wrapper a second time."""

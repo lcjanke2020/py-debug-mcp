@@ -152,19 +152,24 @@ def _compare_keys(left: str, right: str) -> int:
     return _check(_compare(left, -1, right, -1, 1)) - 2
 
 
-def _environment_block(env: dict[str, str]) -> ct.Array:
-    if any(not key or "\0" in key + value or "=" in key[1:] for key, value in env.items()):
+def merge_environment(base: dict[str, str], overrides: dict[str, str]) -> dict[str, str]:
+    """Keep the last value for each Windows name, in environment block order."""
+    # A dict update would keep an inherited key in its original position,
+    # ahead of a differently spelled override. Sort both layers together.
+    entries = [*base.items(), *overrides.items()]
+    if any(not key or "\0" in key + value or "=" in key[1:] for key, value in entries):
         raise ValueError("Invalid environment for Windows process")
-    # Match Popen's stable Windows sort and keep the last spelling of
-    # each name. Python uppercasing can expand a single character.
-    names: list[str] = []
-    for key in sorted(env, key=cmp_to_key(_compare_keys)):
-        if names and _compare_keys(names[-1], key) == 0:
-            names[-1] = key
-        else:
-            names.append(key)
-    # create_unicode_buffer adds the final NUL.
-    return ct.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in names) or "\0")
+    ordinal = cmp_to_key(_compare_keys)
+    merged: dict[str, str] = {}
+    previous = None
+    for name, value in sorted(entries, key=lambda pair: ordinal(pair[0])):
+        # os.get_exec_path looks up this exact spelling during discovery.
+        key = "PATH" if _compare_keys(name, "PATH") == 0 else name
+        if previous is not None and _compare_keys(previous, key) == 0:
+            del merged[previous]
+        merged[key] = value
+        previous = key
+    return merged
 
 
 def _start(job: int, command: list[str], cwd: str | None, env: dict[str, str], streams: list[int]) -> _ProcessInfo:
@@ -172,7 +177,9 @@ def _start(job: int, command: list[str], cwd: str | None, env: dict[str, str], s
     if any("\0" in part for part in [*command, cwd or ""]):
         raise ValueError("Invalid command for Windows process")
     argv = ct.create_unicode_buffer(subprocess.list2cmdline(command))
-    block = _environment_block(env)
+    # LaunchEnvironment.prepare supplies the sorted, case-insensitive merge.
+    # create_unicode_buffer adds the final NUL.
+    block = ct.create_unicode_buffer("".join(f"{key}={value}\0" for key, value in env.items()) or "\0")
     info = _ProcessInfo()
     startup = _StartupInfoEx()
     startup.cb = ct.sizeof(startup)
