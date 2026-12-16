@@ -266,7 +266,12 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
 
     @mcp.tool()
     async def terminate_session(session_id: str) -> dict[str, Any]:
-        """Terminate a debug session and clean up its subprocess."""
+        """Terminate a debug session and clean up its subprocess.
+
+        On Windows this ends the whole local process tree, including
+        children left by a program that already exited. If cleanup fails,
+        retry with the same session ID.
+        """
         return await service.terminate_session(
             manager=mgr,
             session_id=session_id,

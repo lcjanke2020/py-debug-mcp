@@ -100,7 +100,6 @@ async def test_restore_before_the_first_line_after_server_restart(tmp_path, isol
             assert (await _call(client, "list_breakpoint_configs", cwd=str(project)))["data"]["names"] == []
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows process tree cleanup must release the project directory before rename")
 @pytest.mark.asyncio
 async def test_confirm_restore_for_a_replacement_project(tmp_path, isolated_state) -> None:
     project = tmp_path / "project"

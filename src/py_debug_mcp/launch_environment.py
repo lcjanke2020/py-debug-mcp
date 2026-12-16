@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Thread
@@ -20,6 +20,11 @@ from py_debug_mcp.process_output import OUTPUT_TAIL_BYTES, OutputTail, start_pip
 
 if TYPE_CHECKING:
     from threading import Event
+
+if sys.platform == "win32":
+    from py_debug_mcp.windows_process import WindowsProcess as LaunchProcess
+else:
+    LaunchProcess = subprocess.Popen[bytes]
 
 
 def _project_python(cwd: str | None) -> str | None:
@@ -76,7 +81,7 @@ def _debugpy_directory() -> str:
     )
 
 
-def _stop_probe(process: subprocess.Popen[bytes]) -> None:
+def _stop_probe(process: LaunchProcess) -> None:
     """Stop the runner and the interpreter it may have spawned."""
     if os.name == "posix":
         # Give uv time to remove its temporary environment. Keep the leader
@@ -111,10 +116,9 @@ def _stop_probe(process: subprocess.Popen[bytes]) -> None:
                 if process.poll() is None:
                     raise
         return
-    if os.name == "nt":
-        with suppress(OSError, subprocess.TimeoutExpired):
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False, timeout=5)
-    process.kill()
+    # On Windows the finally block in check() owns job cleanup on all paths.
+    if sys.platform != "win32":
+        process.kill()
 
 
 class _ProbeOutput(OutputTail):
@@ -140,7 +144,7 @@ class _ProbeOutput(OutputTail):
         return (tail.partition("\n")[2] if marker else tail).strip()
 
 
-def _wait_for_probe(process: subprocess.Popen[bytes], stdout: OutputTail, stderr: OutputTail, timeout: float, cancel: Event | None) -> None:
+def _wait_for_probe(process: LaunchProcess, stdout: OutputTail, stderr: OutputTail, timeout: float, cancel: Event | None) -> None:
     """Give the probe worker sole ownership of signaling and reaping its group."""
     deadline = time.monotonic() + timeout
     while True:
@@ -233,10 +237,12 @@ class LaunchEnvironment(BaseModel):
             )
         return stderr[-2000:]
 
-    def start(self, command: list[str], *, probe: bool = False) -> subprocess.Popen[bytes]:
+    def start(self, command: list[str], *, probe: bool = False) -> LaunchProcess:
         """Start a probe or session with the same environment and path diagnostics."""
         command, env = self.prepare(command)
         try:
+            if sys.platform == "win32":
+                return LaunchProcess(command, self.cwd, env)
             return subprocess.Popen(
                 command,
                 cwd=self.cwd,
@@ -250,6 +256,10 @@ class LaunchEnvironment(BaseModel):
             )
         except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
             raise RuntimeError(f"Cannot start {command[0]!r}: {exc}. Check cwd, PATH and permissions or set python_executable.") from exc
+        except OSError as exc:
+            if sys.platform != "win32":
+                raise
+            raise RuntimeError(f"Cannot start {command[0]!r} in a Windows job: {exc}") from exc
 
     def check(self, timeout: float, cancel: Event | None = None) -> dict[str, str | bool]:
         """Run the chosen debugpy entry point with --version, without launching a program."""
@@ -257,22 +267,21 @@ class LaunchEnvironment(BaseModel):
         if cancel is not None and cancel.is_set():
             raise RuntimeError("check_environment: the check was cancelled")
         process = self.start([*python, "-c", _PROBE, *self.debugger_argv(), "--version"], probe=True)
-        try:
+        with ExitStack() as cleanup:
+            if sys.platform != "win32":
+                cleanup.callback(_reap_probe, process)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    cleanup.callback(pipe.close)
+            if sys.platform == "win32":
+                # End descendants first, even if the wrapper has exited and
+                # its child still holds a pipe. Nothing can retry this probe.
+                cleanup.callback(process.close_job)
+                cleanup.callback(process.terminate)
             stdout = _ProbeOutput()
             start_pipe_drain(process.stdout, stdout)
             stderr = start_pipe_drain(process.stderr)
             _wait_for_probe(process, stdout, stderr, timeout, cancel)
-        finally:
-            # Popen.__exit__ waits forever if the OS denied the stop signal.
-            # Close our pipes and let a background waiter reap a surviving runner.
-            for pipe in (process.stdout, process.stderr):
-                if pipe is not None:
-                    pipe.close()
-            if process.returncode is None:
-                try:
-                    process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    Thread(target=process.wait, daemon=True).start()
         if stdout.record is None:
             detail = self.startup_error(stderr.text().strip() or stdout.text().strip())
             raise RuntimeError(f"Could not identify Python (exit code {process.returncode}). {detail}".rstrip())
@@ -291,6 +300,15 @@ class LaunchEnvironment(BaseModel):
             "debugpy_version": debugger,
             "temporary": self.runner is None and len(python) > 1,
         }
+
+
+def _reap_probe(process: subprocess.Popen[bytes]) -> None:
+    # Popen.__exit__ waits forever if the OS denied the stop signal.
+    if process.returncode is None:
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            Thread(target=process.wait, daemon=True).start()
 
 
 # Identify the interpreter *inside* the runner, including when debugpy fails to load.

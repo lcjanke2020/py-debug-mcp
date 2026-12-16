@@ -41,6 +41,7 @@ from py_debug_mcp.server.service import (
     terminate_session,
     wait_for_stopped,
 )
+from py_debug_mcp.server.session_manager import SessionManager
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +177,23 @@ class TestTerminateSession:
         )
         assert result["ok"] is True
         mock_manager.terminate_session.assert_called_once_with("abc123")
+
+    @pytest.mark.asyncio
+    async def test_only_one_client_can_report_success(self, monkeypatch: pytest.MonkeyPatch, mock_session: MagicMock) -> None:
+        manager = SessionManager()
+        manager._sessions["abc123"] = mock_session  # noqa: SLF001
+        claim = manager.terminate_session
+        ready = threading.Barrier(2)
+
+        def concurrent_stop(session_id: str) -> bool:
+            ready.wait(timeout=5)
+            return claim(session_id)
+
+        monkeypatch.setattr(manager, "terminate_session", concurrent_stop)
+        results = await asyncio.gather(terminate_session(manager, "abc123"), terminate_session(manager, "abc123"), return_exceptions=True)
+        assert results.count({"ok": True}) == 1
+        assert any(isinstance(result, SessionNotFoundError) for result in results)
+        mock_session.terminate.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------

@@ -181,6 +181,8 @@ A custom runner may run on another filesystem, so its Python still needs `debugp
 
 ### What is debugged
 
+On Windows each session and environment check runs in its own Job Object. Removing a session with `terminate_session` ends the whole local process tree, including children left by an exited program. Start any service that must outlive a session separately. If cleanup fails, retry with the same session ID. If Windows refuses job assignment, the launch fails. Temporary uv environments can remain in the uv cache after a run.
+
 Only the launched program is debugged. A Python process that the program starts itself (through `subprocess` or `multiprocessing`, for example) runs without the debugger, and breakpoints in its code are not hit.
 
 ### Optional Playwright inspection
@@ -463,7 +465,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 ## Tested Platforms
 
 - **Ubuntu Linux** (aarch64): confirmed working (on x86_64, GitHub Actions CI runs the test suite, including a smoke test against a real `debugpy` session)
-- **Windows** CI runs the full suite with platform-specific skips. The project replacement test is temporarily skipped because a session can leave the project directory locked.
+- **Windows** CI runs the full suite with platform-specific skips. The suite includes process tree cleanup and immediate replacement of a project directory after a session ends.
 - **macOS** CI runs the saved breakpoint, project identity, launch probe, shutdown and output tests.
 
 ## License

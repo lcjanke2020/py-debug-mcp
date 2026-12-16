@@ -67,7 +67,7 @@ def child() -> MagicMock:
 def session(project: Path, dap: MagicMock, child: MagicMock) -> Iterator[DebugSession]:
     """A started session for ``app.py`` in *project* with a breakpoint on line 3."""
     with (
-        patch.object(subprocess, "Popen", return_value=child),
+        patch.object(LaunchConfig, "start", return_value=child),
         patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
     ):
         yield DebugSession(LaunchConfig(script="app.py", cwd=str(project), runner=[]), breakpoint_lines=[3])

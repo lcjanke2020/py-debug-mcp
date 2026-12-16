@@ -1,0 +1,265 @@
+"""Native Windows process lifetime tests. Keep handles open across teardown."""
+
+import ctypes as ct
+import json
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+from py_debug_mcp.launch_environment import LaunchEnvironment
+from py_debug_mcp.server.session_manager import DebugSession, SessionManager
+from tests.server_process import wait_until
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+if sys.platform != "win32":
+    raise pytest.skip.Exception("Windows Job Objects", allow_module_level=True)
+
+from py_debug_mcp import windows_process as win
+
+
+_CHILD = """\
+import os, time
+from pathlib import Path
+Path('child.tmp').write_text(str(os.getpid()))
+Path('child.tmp').rename('child.pid')
+time.sleep(60)
+"""
+_FAMILY = f"""\
+import os, sys, subprocess, time
+from pathlib import Path
+Path('parent.pid').write_text(str(os.getpid()))
+subprocess.Popen([sys.executable, '-S', '-c', {_CHILD!r}])
+"""
+
+
+@pytest.fixture(params=["venv", "uv", "wrapper"])
+def launch(request, tmp_path: Path, forwarding_runner: list[str]) -> dict:
+    project = tmp_path / "test project"
+    project.mkdir()
+    env = {"UV_OFFLINE": "1", "UV_CACHE_DIR": str(tmp_path / "cache"), "UV_PYTHON": sys.executable}
+    options = {"cwd": str(project), "env": env}
+    if request.param != "uv":
+        options["python_executable"] = sys.executable
+    if request.param == "wrapper":
+        options["runner"] = forwarding_runner
+    return options
+
+
+@pytest.fixture
+def manager() -> Iterator[SessionManager]:
+    sessions = SessionManager()
+    try:
+        yield sessions
+    finally:
+        sessions.terminate_all()
+
+
+@contextmanager
+def _watch(path: Path) -> Iterator[int]:
+    assert wait_until(path.exists, timeout=20), f"no PID recorded in {path}"
+    pid = int(path.read_text())
+    handle = win._open(0x100000, 0, pid)  # noqa: SLF001 - SYNCHRONIZE
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        assert not _gone(handle)
+        yield handle
+    finally:
+        win._close(handle)  # noqa: SLF001
+
+
+def _gone(handle: int, timeout: float = 0) -> bool:
+    return win._signaled(handle, timeout)  # noqa: SLF001
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_session_owns_children_until_removed(manager, launch, finished) -> None:
+    project = Path(launch["cwd"])
+    (project / "app.py").write_text(_FAMILY + ("print('done')\n" if finished else "time.sleep(60)\n"))
+    session = manager.create_session(script="app.py", breakpoint_lines=[], **launch)
+    with _watch(project / "child.pid") as child:
+        if finished:
+            assert session.proc.wait(timeout=15) == 0
+            assert manager.list_sessions() == []
+            assert manager.list_sessions(include_exited=True)[0]["session_id"] == session.session_id
+            assert not _gone(child)
+        manager.terminate_session(session.session_id)
+        project.rename(project.with_name("moved"))
+        assert _gone(child)
+        assert manager.get_session(session.session_id) is None
+        assert session.stdout_buf.drained.wait(2)
+
+
+def test_failed_start_ends_children(manager, launch, monkeypatch) -> None:
+    project = Path(launch["cwd"])
+    (project / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
+    with ExitStack() as stack:
+        handles = []
+
+        setup = DebugSession._setup_dap  # noqa: SLF001
+
+        def fail_after_launch(session) -> None:
+            setup(session)
+            handles.append(stack.enter_context(_watch(project / "child.pid")))
+            raise RuntimeError("startup failed")
+
+        monkeypatch.setattr("py_debug_mcp.server.session_manager.DebugSession._setup_dap", fail_after_launch)
+        with pytest.raises(RuntimeError, match="startup failed"):
+            manager.create_session(script="app.py", breakpoint_lines=[], **launch)
+        assert _gone(handles[0])
+        project.rename(project.with_name("moved"))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_probe_stops_its_tree(manager, launch, cancel) -> None:
+    project = Path(launch["cwd"])
+    (project / "sitecustomize.py").write_text(_FAMILY + "time.sleep(60)\n")
+    launch["env"]["PYTHONPATH"] = str(project)
+    if "runner" in launch:
+        # Load sitecustomize in the target interpreter only.
+        launch["runner"].insert(1, "-S")
+    event = threading.Event()
+    with ThreadPoolExecutor() as pool:
+        probe = pool.submit(manager.check_environment, **launch, cancel=event, connect_timeout=30 if cancel else 3)
+        with _watch(project / "child.pid") as child, _watch(project / "parent.pid") as parent:
+            if cancel:
+                event.set()
+                with pytest.raises(RuntimeError, match="cancelled"):
+                    probe.result(timeout=8)
+            else:
+                with pytest.raises(TimeoutError, match="connect_timeout"):
+                    probe.result(timeout=8)
+            assert _gone(parent)
+            assert _gone(child)
+            project.rename(project.with_name("moved"))
+
+
+def test_server_death_ends_session(launch) -> None:
+    project = Path(launch["cwd"])
+    (project / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
+    # Exit the actual server interpreter, even if sys.executable is a venv
+    # launcher. No Python finalizers or shutdown handlers run on os._exit.
+    driver = """
+import json, os, sys
+from py_debug_mcp.server.session_manager import SessionManager
+from tests.server_process import wait_until
+from pathlib import Path
+manager = SessionManager()
+manager.create_session(script="app.py", breakpoint_lines=[], **json.loads(sys.argv[1]))
+wait_until(Path(sys.argv[2]).exists, timeout=30)
+os._exit(42)
+"""
+    stop = project / "stop"
+    with subprocess.Popen([sys.executable, "-c", driver, json.dumps(launch), str(stop)]) as server:
+        try:
+            with _watch(project / "child.pid") as child, _watch(project / "parent.pid") as parent:
+                stop.touch()
+                assert server.wait(timeout=10) == 42
+                assert _gone(child, 5)
+                assert _gone(parent, 5)
+        finally:
+            stop.touch()
+
+
+def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
+    session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
+    with _watch(tmp_path / "child.pid") as child:
+        with monkeypatch.context() as patch:
+
+            def denied(*_args):
+                ct.set_last_error(5)
+                return 0
+
+            patch.setattr(win, "_end_job", denied)
+            with pytest.raises(PermissionError):
+                manager.terminate_session(session.session_id)
+            assert manager.get_session(session.session_id) is session
+        manager.terminate_session(session.session_id)
+        assert _gone(child)
+
+
+def test_parallel_jobs_keep_separate_streams_and_lifetimes(manager, tmp_path: Path) -> None:
+    def create(project: Path):
+        project.mkdir()
+        (project / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
+        return manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
+
+    one, two = tmp_path / "first", tmp_path / "second"
+    with ThreadPoolExecutor() as pool:
+        first, second = pool.map(create, [one, two])
+    with _watch(one / "child.pid") as child, _watch(two / "child.pid") as other:
+        manager.terminate_session(first.session_id)
+        assert _gone(child)
+        assert first.stdout_buf.drained.wait(2)
+        assert not _gone(other)
+        manager.terminate_session(second.session_id)
+        assert _gone(other)
+
+
+def test_exited_wrapper_with_inherited_pipes_times_out(tmp_path: Path) -> None:
+    runner = [sys.executable, "-c", _FAMILY]
+    with ThreadPoolExecutor() as pool:
+        probe = pool.submit(LaunchEnvironment(cwd=str(tmp_path), runner=runner).check, 2)
+        with _watch(tmp_path / "child.pid") as child:
+            with pytest.raises(TimeoutError, match="connect_timeout"):
+                probe.result(timeout=8)
+            assert _gone(child)
+
+
+def test_unicode_environment_quoting_and_exit_status(tmp_path: Path) -> None:
+    project = tmp_path / "project λ"
+    project.mkdir()
+    arguments = ["", "two words", 'quotes "inside"', "trailing slash\\", "Δ"]
+    code = "import json, os, sys; print(json.dumps([os.getcwd(), os.environ['VALUE'], *sys.argv[1:]])); sys.exit(23)"
+    process = LaunchEnvironment(cwd=str(project), env={"VALUE": "雪"}).start([sys.executable, "-c", code, *arguments])
+    try:
+        assert process.wait(timeout=10) == 23
+        assert json.loads(process.stdout.read()) == [str(project), "雪", *arguments]
+    finally:
+        process.terminate()
+
+
+@pytest.mark.parametrize("deny", [False, True])
+def test_nested_job_launch(tmp_path: Path, deny: bool) -> None:
+    """An outer job can prohibit any more children. Never retry outside a job."""
+    ready, go, ran = tmp_path / "ready", tmp_path / "go", tmp_path / "ran"
+    driver = """
+import sys
+from pathlib import Path
+from py_debug_mcp.launch_environment import LaunchEnvironment
+from tests.server_process import wait_until
+Path(sys.argv[1]).touch()
+assert wait_until(Path(sys.argv[2]).exists, timeout=10)
+command = [sys.executable, '-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).touch()', sys.argv[3]]
+try:
+    child = LaunchEnvironment().start(command)
+except RuntimeError as error:
+    print(error)
+    sys.exit(42)
+try:
+    sys.exit(child.wait(timeout=5))
+finally:
+    child.terminate()
+"""
+    server = LaunchEnvironment().start([sys.executable, "-c", driver, str(ready), str(go), str(ran)])
+    try:
+        assert wait_until(ready.exists, timeout=10)
+        if deny:
+            win._limits(server._job, stopping=True)  # noqa: SLF001 - enforce a real outer job limit
+        go.touch()
+        assert server.wait(timeout=15) == (42 if deny else 0), server.stderr.read()
+        if deny:
+            assert b"Windows job" in server.stdout.read()
+        assert ran.exists() is not deny
+    finally:
+        server.terminate()

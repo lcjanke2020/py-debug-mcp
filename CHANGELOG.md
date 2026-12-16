@@ -6,6 +6,10 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
+### Windows process cleanup
+
+- **Changed.** `terminate_session` now ends the entire local process tree on Windows, including children of a program that has exited. Start long-lived services separately. A failed cleanup leaves the session available for another attempt. Environment checks also clean up their descendants.
+
 ### Debugger tools
 
 - **Fixed [#10](https://github.com/lcjanke2020/py-debug-mcp/issues/10).** `set_variable` rejects unknown frame variables and reports invalid value expressions. It evaluates the value once. Read `data.body.value` on success. Clients that inspect `data.command` will see `setExpression` for locals and globals and `setVariable` for nested containers. Refresh references at each stop.

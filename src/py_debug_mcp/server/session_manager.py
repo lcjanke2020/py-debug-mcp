@@ -10,6 +10,7 @@ import logging
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -19,7 +20,7 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient, EVALUATOR
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
-from py_debug_mcp.launch_environment import LaunchEnvironment
+from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 from py_debug_mcp.server.breakpoint_store import BreakpointConfig
@@ -211,7 +212,7 @@ class DebugSession:
         # debugpy's answers for the breakpoints sent during startup.
         self._startup_breakpoint_results: list[dict[str, Any]] = []
 
-        self.proc: subprocess.Popen[bytes] | None = None
+        self.proc: LaunchProcess | None = None
         self.dap: DAPClient | None = None
         self._inspector: PageInspector | None = None
         self.stdout_buf = OutputTail()
@@ -259,7 +260,11 @@ class DebugSession:
             # SessionManager registers a session only after construction
             # returns, so nothing else can reach the child process or the
             # DAP socket if startup fails part-way.
-            self.terminate()
+            try:
+                self.terminate()
+            finally:
+                if sys.platform == "win32" and self.proc is not None:
+                    self.proc.close_job()
             raise
 
     # ------------------------------------------------------------------
@@ -362,6 +367,9 @@ class DebugSession:
             with suppress(Exception):
                 self.dap.disconnect()
         if self.proc:
+            if sys.platform == "win32":
+                self.proc.terminate()
+                return
             with suppress(Exception):
                 self.proc.terminate()
                 try:
@@ -1317,17 +1325,24 @@ class SessionManager:
             sessions = list(self._sessions.values())
         return [summary for session in sessions if (summary := session.summary(include_exited=include_exited)) is not None]
 
-    def terminate_session(self, session_id: str) -> None:
+    def terminate_session(self, session_id: str) -> bool:
+        """Claim the session and stop it. Only the caller that stopped it can report success."""
         with self._lock:
             session = self._sessions.pop(session_id, None)
-            if session:
-                self._in_flight += 1
-        if session:
-            try:
-                session.terminate()
-            finally:
-                self._done()
-            logger.info("Terminated session %s", session_id)
+            if session is None:
+                return False
+            self._in_flight += 1
+        try:
+            session.terminate()
+        except Exception:
+            # Keep ownership of a partially stopped tree for a retry.
+            with self._lock:
+                self._sessions[session_id] = session
+            raise
+        finally:
+            self._done()
+        logger.info("Terminated session %s", session_id)
+        return True
 
     def terminate_all(self) -> None:
         """Terminate all active sessions (used on server shutdown).
@@ -1363,4 +1378,11 @@ class SessionManager:
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for session in sessions:
-            session.terminate()
+            try:
+                session.terminate()
+            except (OSError, RuntimeError):
+                if sys.platform != "win32":
+                    raise
+                logger.exception("Failed to stop a session during shutdown")
+                if session.proc is not None:
+                    session.proc.close_job()

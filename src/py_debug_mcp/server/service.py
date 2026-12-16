@@ -118,8 +118,8 @@ async def terminate_session(
     session_id: str,
 ) -> dict[str, Any]:
     """Terminate a debug session and clean up its subprocess."""
-    _require_session(manager, session_id)
-    await asyncio.to_thread(manager.terminate_session, session_id)
+    if not await asyncio.to_thread(manager.terminate_session, session_id):
+        raise SessionNotFoundError(session_id)
     return {"ok": True}
 
 
