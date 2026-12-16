@@ -701,6 +701,39 @@ def test_goto_allows_a_safe_jump(manager, tmp_path, setup, line) -> None:
     assert session.wait_for_stopped(timeout=5)["line"] == 5
 
 
+@pytest.mark.parametrize(
+    ("body", "line"),
+    [
+        ("i = 3\nvalue = 1\nitems = [i for i in range(2)]\n", 5),
+        ("class C:\n    i = 3\n    value = 1\n    items = [i for i in range(2)]\n", 6),
+    ],
+    ids=["module", "class"],
+)
+def test_goto_checks_hidden_comprehension_slots(manager, tmp_path, body, line) -> None:
+    (tmp_path / "app.py").write_text("import warnings\nwarnings.simplefilter('error')\n" + body, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[line], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(line - 1)["body"]["targets"][0]["id"]
+    with pytest.raises(RuntimeError, match=r"RuntimeWarning.*unbound local"):
+        session.goto(stop["thread_id"], target)
+    assert session.get_status()["line"] == line
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
+def test_goto_allows_a_deleted_captured_parameter(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "import warnings\nwarnings.simplefilter('error')\n"
+        "def run(i):\n    def inner(): return i\n    del i\n    value = 1\n    print(value)\nrun(3)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[7], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(6)["body"]["targets"][0]["id"]
+    session.goto(stop["thread_id"], target)
+    assert session.wait_for_stopped(timeout=5)["line"] == 6
+
+
 def test_goto_checks_the_warning_filter_active_inside_pytest(manager, tmp_path) -> None:
     test_file = tmp_path / "test_jump.py"
     test_file.write_text("def test_total():\n    first = 1\n    second = 2\n    assert first + second == 3\n", encoding="utf-8")

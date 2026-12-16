@@ -70,7 +70,7 @@ NOT_PAUSED = (
 # Inspect the selected frame in a separate namespace. A global of the
 # same name must not mask an unassigned local in debugpy's merged locals.
 _GOTO_CHECK = """
-import sys, warnings
+import inspect, sys, warnings
 
 def warning_line():
     # The relevant line varies with the debugpy version. Use the running
@@ -83,10 +83,18 @@ def warning_line():
 def unsafe():
     if sys.version_info < (3, 12):
         return False
-    missing = len(set(frame.f_code.co_varnames).difference(frame.f_locals))
-    if not missing:
-        return False
+    code = frame.f_code
+    # A captured parameter has a cell even after its value is deleted.
+    slots = set(code.co_varnames).difference(code.co_cellvars)
+    if code.co_flags & inspect.CO_OPTIMIZED:
+        missing = len(slots.difference(frame.f_locals))
+        return missing > 0 and warning_is_error(missing)
+    # At module and class scope an inlined comprehension uses fast slots
+    # separate from the namespace. A name in that namespace tells us
+    # nothing about its slot. Check each possible positive warning count.
+    return any(warning_is_error(n) is not False for n in range(1, len(slots) + 1))
 
+def warning_is_error(missing):
     # Python warns at the assignment to f_lineno in pydevd. Respect
     # filter order without emitting a warning or changing the filters.
     text = f"assigning None to {missing} unbound local" + ("s" if missing != 1 else "")
@@ -125,7 +133,7 @@ def _check_goto(dap: DAPClient, thread_id: int) -> None:
     if blocked == "True":
         raise RuntimeError(
             "goto: the program treats RuntimeWarning as an error. Jumping with unbound locals could end it. "
-            "The thread is still paused. Step until the locals are assigned and try again.",
+            "The thread is still paused. Step through this code instead.",
         )
     if blocked != "False":
         raise RuntimeError("goto: could not check the paused frame for unbound locals. The jump was not sent.")
