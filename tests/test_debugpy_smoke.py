@@ -535,6 +535,9 @@ def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> 
     assert session.evaluate("values", frame) == "[4]"
     with pytest.raises(RuntimeError, match="set_variable"):
         session.set_variable(scopes["Globals"], "rate", "missing_value")
+    with pytest.raises(RuntimeError, match="1 / 0") as error:
+        session.set_variable(scopes["Globals"], "rate", "1 / 0")
+    assert "walk_stack" not in str(error.value)
     assert session.evaluate("globals()['rate']", frame) == "100"
     assert session.set_variable(scopes["Globals"], "rate", "quantity + 1")["body"]["value"] == "6"
     assert session.evaluate("rate", frame) == "5"
@@ -574,6 +577,32 @@ def test_set_variable_uses_real_bindings_without_rendering_other_variables(manag
     session.continue_execution(stop["thread_id"])
     assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
     assert _status_after_exit(session)["stdout"].strip() == "(None, 3, {'rate': 1}, 'new', 42) 6"
+
+
+def test_assigned_callbacks_see_later_global_changes(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("rate = 2\njobs = []\nrate = 5\nprint([job() for job in jobs])\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    module = next(s["variablesReference"] for s in scopes if s["name"] == "Globals")
+    session.set_variable(module, "jobs", "[lambda: rate]")
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "[5]"
+
+
+def test_global_assignment_returns_a_writable_reference(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [1]\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    module = next(s["variablesReference"] for s in scopes if s["name"] == "Globals")
+    ref = session.set_variable(module, "items", "[3, 4]")["body"]["variablesReference"]
+    session.get_variables(ref)
+    assert session.set_variable(ref, "0", "7")["body"]["value"] == "7"
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "[7, 4]"
 
 
 def test_set_variable_accepts_a_debugpy_group_reference(manager, tmp_path) -> None:

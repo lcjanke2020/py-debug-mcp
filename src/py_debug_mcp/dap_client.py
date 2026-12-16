@@ -45,12 +45,16 @@ _HIDDEN_OUTPUT_CATEGORIES = frozenset({"telemetry"})
 
 # debugpy evaluates with a copy of the selected frame's globals overlaid
 # with its locals. Its injected globals() helper can itself be shadowed.
-# Get the exact frame from pydevd's evaluator (including for callers and
-# recursive calls). Fail before assigning if the evaluator ever changes.
+# Get the exact frame from pydevd's evaluator, including for callers and
+# recursive calls. For a nested write pydevd reuses the original target
+# expression inside _ObjectVariable.change_variable instead.
 FRAME_BUILTINS = "(_ for _ in ()).gi_frame.f_builtins"
 EVALUATED_FRAME = (
-    f"(f.f_locals['frame'] for f, _ in {FRAME_BUILTINS}['__import__']('traceback').walk_stack(None) "
-    "if f.f_code.co_name == 'evaluate_expression' and f.f_globals['__name__'].endswith('pydevd_vars')).__next__()"
+    f"(f.f_locals['frame'] for f, _ in {FRAME_BUILTINS}['__import__']('traceback').walk_stack("
+    f"{FRAME_BUILTINS}['__import__']('sys')._getframe()) "
+    "if (f.f_globals.get('__name__'), f.f_code.co_name) in ("
+    "('_pydevd_bundle.pydevd_vars', 'evaluate_expression'), "
+    "('_pydevd_bundle.pydevd_suspended_frames', 'change_variable'))).__next__()"
 )
 _VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
 
@@ -517,11 +521,16 @@ class DAPClient:
             # setExpression wraps the value in parentheses. Parse the
             # original text as one expression in the target interpreter so
             # those parentheses cannot turn e.g. "2) + (3" into valid code.
-            rhs = f"{FRAME_BUILTINS}['eval']({value!r})"
+            # Functions created by the expression must retain the program's
+            # live globals rather than debugpy's snapshot of this stop.
+            rhs = f"(lambda f: {FRAME_BUILTINS}['eval']({value!r}, f.f_globals, f.f_locals))({EVALUATED_FRAME})"
             seq = self.send_request("setExpression", {"frameId": frame_id, "expression": target, "value": rhs})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
-            raise RuntimeError(f"set_variable: could not assign {name!r}. {resp.get('message') or 'Check the value expression and scope.'}")
+            detail = resp.get("message") or "Check the value expression and scope."
+            if scope is not None and detail.startswith("Error executing:"):
+                detail = f"Check the expression {value!r} and the selected scope."
+            raise RuntimeError(f"set_variable: could not assign {name!r}. {detail}")
         if reference := resp["body"].get("variablesReference"):
             self._variable_refs[reference] = None
         return resp
