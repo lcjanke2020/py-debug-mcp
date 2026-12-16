@@ -854,8 +854,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
 
         Python can set unassigned locals to None during a jump. If the
         program treats that RuntimeWarning as an error, the tool refuses
-        the jump and keeps the thread paused. Step past the assignments
-        before retrying. Check get_status after a refused jump.
+        the jump and keeps the thread paused. Use get_status to inspect
+        the pause and step through the code instead.
 
         The program has to be paused, as for `continue_execution`.  The
         thread stays paused at the target.  `wait_for_stopped` then
