@@ -278,7 +278,7 @@ class LaunchEnvironment(BaseModel):
             )
         return stderr[-2000:]
 
-    def start(self, command: list[str], *, probe: bool = False) -> subprocess.Popen[bytes]:
+    def start(self, command: list[str], *, probe: bool = False, own_group: bool = True) -> subprocess.Popen[bytes]:
         """Start a probe or session with the same environment and path diagnostics."""
         command, env = self.prepare(command)
         try:
@@ -291,9 +291,8 @@ class LaunchEnvironment(BaseModel):
                 # Allow timeout cleanup to close a probe pipe even if a reader
                 # is blocked on a handle inherited by a detached child.
                 bufsize=0 if probe else -1,
-                # During startup the runner may already have children,
-                # but there is no DAP connection to terminate them through.
-                start_new_session=os.name == "posix",
+                # Probes always need an isolated group for timeout cleanup.
+                start_new_session=os.name == "posix" and (probe or own_group),
             )
         except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
             raise RuntimeError(f"Cannot start {command[0]!r}: {exc}. Check cwd, PATH and permissions or set python_executable.") from exc

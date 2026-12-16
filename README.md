@@ -52,6 +52,7 @@ py-debug-mcp [--port PORT] [--host HOST] [--help]
 |---|---|---|
 | `PY_DEBUG_MCP_PORT` / `--port` | `9718` | Port for the SSE server (`--port` overrides the env var) |
 | `PY_DEBUG_MCP_KEEP_SERVER_PATH` | unset | Set to `1` to keep the server virtual environment on the inherited PATH for local launches. |
+| `PY_DEBUG_MCP_INHERIT_TERMINAL` | unset | On POSIX, set to `1` when starting the server to let interactive programs and runners read from its controlling terminal. This shares the foreground process group and disables group cleanup for debug sessions. |
 | `--host` | `127.0.0.1` | Bind address for the SSE server |
 
 ### MCP client configuration
@@ -450,7 +451,8 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 - **Localhost is not an authentication boundary.** `py-debug-mcp` does not implement authentication. Any local process or client that can reach the SSE endpoint can execute arbitrary Python code under the OS user account running `py-debug-mcp`.
 - **Do not bind `--host` to a non-loopback interface** (such as `0.0.0.0`) or expose the port to a network without strong authentication and network isolation.
 - The server cannot attach to an existing process. Each `create_session` call starts a new one. On `Ctrl+C` (SIGINT) or SIGTERM, the server stops active environment checks and ends the debug sessions it manages. On POSIX, a terminal hangup (SIGHUP) also triggers cleanup unless the server inherited an ignored signal or a custom handler.
-- On POSIX, shutdown cancels pending connections even with a long `connect_timeout`. Ending a session stops the runner and children still in its process group. Children that leave the group can outlive the session. A server killed with SIGKILL cannot clean up.
+- On POSIX, shutdown cancels pending connections even with a long `connect_timeout`. By default, the server stops the runner's process group when the program exits or the session ends. Children that leave the group can outlive the session. A server killed with SIGKILL cannot clean up.
+- With `PY_DEBUG_MCP_INHERIT_TERMINAL=1`, the server can stop the debuggee and runner individually, but their children can outlive the session. Use this option only when the server runs in the foreground and a program needs a terminal prompt. Environment probes always use an isolated group.
 
 ### High-Privilege Tools
 

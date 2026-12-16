@@ -201,6 +201,10 @@ class DebugSession:
         self._startup_breakpoint_results: list[dict[str, Any]] = []
 
         self.proc: subprocess.Popen[bytes] | None = None
+        # Sharing the server's terminal also shares its foreground group.
+        # Only the server operator can opt in, and we must never signal
+        # that group when cleaning up an individual debug session.
+        self._own_group = os.name == "posix" and os.environ.get("PY_DEBUG_MCP_INHERIT_TERMINAL") != "1"
         # Keep status polls and exit waits from reaping a group leader
         # between the first and last signal sent by terminate().
         self._process_lock = threading.Lock()
@@ -290,7 +294,7 @@ class DebugSession:
         """Launch the program under debugpy, waiting for DAP client connection."""
         self._dap_port = _find_free_port()
         command = self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port)
-        self.proc = self._config.start(command)
+        self.proc = self._config.start(command, own_group=self._own_group)
         if self.proc.stdout:
             self.stdout_buf = start_pipe_drain(self.proc.stdout)
         if self.proc.stderr:
@@ -365,7 +369,7 @@ class DebugSession:
         if not self._process_lock.acquire(blocking=False):
             return self.proc.returncode
         try:
-            if os.name == "posix" and self.proc.returncode is None:
+            if self._own_group and self.proc.returncode is None:
                 # poll() and wait() both release the PID. Even an ordinary
                 # exit can leave children behind, so observe it first.
                 deadline = time.monotonic() + wait
@@ -393,7 +397,7 @@ class DebugSession:
                     self.dap.disconnect()
             if self.proc is None:
                 return
-            if self.proc.returncode is None and (os.name == "posix" or (starting and self._shutdown.is_set())):
+            if self.proc.returncode is None and (self._own_group or (os.name == "nt" and starting and self._shutdown.is_set())):
                 with suppress(OSError):
                     stop_process_group(self.proc, grace=1 if starting else 10)
             with suppress(Exception):
