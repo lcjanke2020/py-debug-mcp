@@ -270,7 +270,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
 
         On Windows this ends the whole local process tree, including
         children left by a program that already exited. If cleanup fails,
-        retry with the same session ID.
+        retry with the same session ID. If the retry says the original
+        process list was unavailable, finish other sessions and restart
+        the server.
         """
         return await service.terminate_session(
             manager=mgr,

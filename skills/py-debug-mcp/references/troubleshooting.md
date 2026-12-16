@@ -106,7 +106,13 @@ If a `debugpy` subprocess crashes or becomes unresponsive, call
 `terminate_session` to clean up, then create a fresh session. On Windows,
 if cleanup fails, retry `terminate_session` with the same session ID. You
 can find it in `list_sessions` as `"disconnected"` even if the launcher
-has exited. If cleanup still fails, restart the server.
+has exited.
+
+If the server could not obtain the original list of Windows processes,
+it still requests termination. A later empty list cannot confirm that
+those processes have finished exiting. If the retry reports that it
+cannot verify child exits, finish other sessions before restarting the
+server. A restart ends all sessions.
 
 ## MCP tools fail after server restart
 

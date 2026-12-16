@@ -181,7 +181,7 @@ A custom runner may run on another filesystem, so its Python still needs `debugp
 
 ### What is debugged
 
-On Windows each session and environment check runs in its own Job Object. Removing a session with `terminate_session` ends the whole local process tree, including children left by an exited program. Start any service that must outlive a session separately. If cleanup fails, retry with the same session ID. If Windows refuses job assignment, the launch fails. Temporary uv environments can remain in the uv cache after a run.
+On Windows each session and environment check runs in its own Job Object. Removing a session with `terminate_session` ends the whole local process tree, including children left by an exited program. Start any service that must outlive a session separately. If cleanup fails, retry with the same session ID. If Windows could not list the job's processes before stopping them, the server cannot verify their exit on retry. In that case, finish other sessions and restart the server. If Windows refuses job assignment, the launch fails. Temporary uv environments can remain in the uv cache after a run.
 
 Windows launches use `NUL` for standard input. A program that calls `input()` gets `EOFError`. Console programs start without a console window, so Ctrl+C in the server terminal does not reach them directly.
 
