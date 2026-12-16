@@ -170,6 +170,30 @@ os._exit(42)
             stop.touch()
 
 
+def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
+    session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
+    child_pid = tmp_path / "child.pid"
+    with _watch(child_pid) as child:
+        denied = int(child_pid.read_text())
+        original = win._open  # noqa: SLF001
+
+        def open_except_child(access, inherit, pid):
+            if pid == denied:
+                ct.set_last_error(5)
+                return 0
+            return original(access, inherit, pid)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(win, "_open", open_except_child)
+            with pytest.raises(PermissionError):
+                manager.terminate_session(session.session_id)
+            assert manager.get_session(session.session_id) is session
+            assert _gone(child, 3)
+        assert manager.terminate_session(session.session_id)
+        tmp_path.rename(tmp_path.with_name("released"))
+
+
 def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
     session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)

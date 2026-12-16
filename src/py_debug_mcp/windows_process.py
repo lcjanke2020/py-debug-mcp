@@ -267,8 +267,16 @@ class WindowsProcess:
             deadline = time.monotonic() + 5
             with suppress(subprocess.TimeoutExpired):
                 self.wait(timeout=0.1)
-            _limits(self._job, stopping=True)
-            self._track_members(deadline)
+            try:
+                _limits(self._job, stopping=True)
+                self._track_members(deadline)
+            except OSError as error:
+                # A denied handle or enumeration timeout prevents verification,
+                # but must not leave the other members running. Keep the job
+                # and any handles already collected for a retry.
+                if not _end_job(self._job, 1):
+                    error.add_note(f"Stopping the job also failed: {ct.WinError(ct.get_last_error())}")
+                raise
             _check(_end_job(self._job, 1))
             # The job can report zero active members before their handles
             # signal. Keep the handles for another attempt on timeout.
