@@ -308,12 +308,7 @@ class DebugSession:
         deadline = time.monotonic() + self._connect_timeout
         while True:
             self._check_shutdown()
-            if self.proc and process_exited(self.proc):
-                # A failed runner can leave children holding both pipes.
-                # End its group while the runner still owns the group ID.
-                if self.proc.returncode is None:
-                    stop_process_group(self.proc)
-                    self.proc.wait(timeout=5)
+            if self.proc and self._poll_process() is not None:
                 # A fast import failure can exit before the drain thread runs.
                 # A grandchild can hold the pipe open, so bound the wait.
                 if self.proc.stderr:
@@ -363,14 +358,29 @@ class DebugSession:
         dap.configuration_done()
         self._inspector = PageInspector(dap)
 
-    def _poll_process(self) -> int | None:
-        """Read the return code without waiting behind session cleanup."""
+    def _poll_process(self, *, wait: float = 0) -> int | None:
+        """Collect an exit without reaping the leader before its group is stopped."""
         if self.proc is None:
             return None
         if not self._process_lock.acquire(blocking=False):
             return self.proc.returncode
         try:
+            if os.name == "posix" and self.proc.returncode is None:
+                # poll() and wait() both release the PID. Even an ordinary
+                # exit can leave children behind, so observe it first.
+                deadline = time.monotonic() + wait
+                while not process_exited(self.proc):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    time.sleep(min(remaining, _STOP_POLL_INTERVAL))
+                if self.proc.returncode is None:
+                    stop_process_group(self.proc)
+            elif wait:
+                return self.proc.wait(timeout=wait)
             return self.proc.poll()
+        except subprocess.TimeoutExpired:
+            return None
         finally:
             self._process_lock.release()
 
@@ -501,13 +511,7 @@ class DebugSession:
         process is gone, so wait a short time for it.  None if it is
         still running after that.
         """
-        if self.proc is None:
-            return None
-        try:
-            with self._process_lock:
-                return self.proc.wait(timeout=EXIT_CODE_WAIT)
-        except subprocess.TimeoutExpired:
-            return None
+        return self._poll_process(wait=EXIT_CODE_WAIT)
 
     def _primary_frame_id(self, frames: list[dict[str, Any]]) -> int:
         """Pick the primary user frame out of a stack trace.

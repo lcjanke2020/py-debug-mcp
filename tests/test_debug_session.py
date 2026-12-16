@@ -322,6 +322,29 @@ class TestGoto:
 
 
 class TestStatus:
+    def test_zero_timeout_does_not_wait_for_group_cleanup(self, session: DebugSession, child: MagicMock, dap: MagicMock) -> None:
+        cleaning = threading.Event()
+        release = threading.Event()
+        child.returncode = None
+
+        def disconnect() -> None:
+            cleaning.set()
+            release.wait(timeout=3)
+
+        dap.disconnect.side_effect = disconnect
+        with patch("py_debug_mcp.server.session_manager.stop_process_group"):
+            worker = threading.Thread(target=session.terminate)
+            worker.start()
+            try:
+                assert cleaning.wait(timeout=2)
+                start = time.monotonic()
+                result = session.wait_for_stopped(timeout=0)
+                assert time.monotonic() - start < 1
+                assert result == {"status": "exited", "return_code": None}
+            finally:
+                release.set()
+                worker.join(timeout=5)
+
     @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
     def test_status_cannot_reap_the_leader_during_group_cleanup(self, session: DebugSession, child: MagicMock) -> None:
         child.returncode = None

@@ -480,3 +480,27 @@ def test_exited_runner_leaves_no_child_holding_the_pipes(tmp_path: Path) -> None
         manager.terminate_all()
         if (tmp_path / "child.pid").exists():
             _kill_leftover(_read_pid(tmp_path / "child.pid", "the runner's child"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("observe", ["wait", "status"])
+def test_normal_exit_cleans_up_children_before_reaping(tmp_path: Path, observe: str) -> None:
+    (tmp_path / "app.py").write_text(
+        "import pathlib, subprocess\n"
+        "child = subprocess.Popen(['sleep', '60'])\n"
+        "pathlib.Path('child.pid').write_text(str(child.pid))\n",
+        encoding="utf-8",
+    )
+    manager = SessionManager()
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[], runner=[], python_executable=sys.executable)
+    child = _read_pid(tmp_path / "child.pid", "the child")
+    try:
+        if observe == "wait":
+            assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+        else:
+            assert wait_until(lambda: session.get_status().get("return_code") == 0, timeout=15)
+        manager.terminate_session(session.session_id)
+        assert wait_until(lambda: not _is_running(child), timeout=2), "the child outlived its session"
+    finally:
+        manager.terminate_all()
+        _kill_leftover(child)
