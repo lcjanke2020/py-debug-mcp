@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from typing import Any, TYPE_CHECKING
-from unittest.mock import call, MagicMock, patch
+from unittest.mock import ANY, call, MagicMock, patch
 
 import pytest
 
@@ -281,6 +281,11 @@ class TestResume:
 
 
 class TestGoto:
+    @pytest.fixture(autouse=True)
+    def _paused_frame(self, dap: MagicMock, project: Path) -> None:
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(2, "score", 3, project / "app.py")]}}
+        dap.evaluate.return_value = {"body": {"result": "False"}}
+
     def test_goto_returns_when_the_stop_at_the_target_has_arrived(self, session: DebugSession, dap: MagicMock) -> None:
         dap.reset_mock()
         dap.goto.return_value = {"success": True}
@@ -291,6 +296,8 @@ class TestGoto:
         # stop.  The stop is waited for and left queued.
         assert dap.mock_calls == [
             call.wait_until_paused(0.5),
+            call.stack_trace(1),
+            call.evaluate(ANY, 2),
             call.discard_events("continued"),
             call.goto(1, 4),
             call.wait_for_event("continued", timeout=2.0),

@@ -429,13 +429,17 @@ def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path
     stop = session.wait_for_stopped(timeout=15)
     main_thread = next(t["id"] for t in session.get_threads()["body"]["threads"] if t["name"] == "MainThread")
     assert main_thread != stop["thread_id"]
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    local = next(s["variablesReference"] for s in scopes if s["name"] == "Locals")
     # debugpy can acknowledge the request without resuming the worker.
     session.step_over(main_thread)
     status = session.get_status()
     assert status.items() >= stop.items()
     assert session.evaluate("n", status["frame_id"]) == "42"
+    session.set_variable(local, "n", "43")
     session.continue_execution(status["thread_id"])
     assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "43"
 
 
 def test_a_second_wait_does_not_hide_a_collected_stop(manager, tmp_path, monkeypatch) -> None:
@@ -513,6 +517,291 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
 
     session.continue_execution(thread_id)
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
+
+
+def test_set_variable_accepts_the_stopped_frame_as_locals(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("def run():\n    n = 42\n    print(n)\nrun()\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame = stop["frame_id"]
+    assert any(v["name"] == "n" for v in session.get_variables(frame)["body"]["variables"])
+    with pytest.raises(RuntimeError, match="no variable"):
+        session.set_variable(frame, "typo", "43")
+    session.set_variable(frame, "n", "43")
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "43"
+
+
+def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "rate = 100\n"
+        "def price(quantity):\n"
+        "    rate = 3\n"
+        "    values = [4, 5]\n"
+        "    return quantity * rate, values\n"
+        "print(price(5), rate)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[5], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame = stop["frame_id"]
+    scopes = {scope["name"]: scope["variablesReference"] for scope in session.get_scopes(frame)["body"]["scopes"]}
+    local = scopes["Locals"]
+    for text in ("1 +", "2) + (3", "no_such_name", "1 / 0", ""):
+        with pytest.raises(RuntimeError, match="set_variable"):
+            session.set_variable(local, "rate", text)
+    with pytest.raises(RuntimeError, match="raet"):
+        session.set_variable(local, "raet", "values.pop()")
+    assert session.evaluate("rate", frame) == "3"
+    variables = {v["name"]: v for v in session.get_variables(local)["body"]["variables"]}
+    assert "raet" not in variables
+    session.set_variable(local, "rate", "lambda: 99")
+    assert session.set_variable(local, "rate", "3  # override")["body"]["value"] == "3"
+    assert session.set_variable(local, "rate", "values.pop()")["body"]["value"] == "5"
+    assert session.evaluate("values", frame) == "[4]"
+    with pytest.raises(RuntimeError, match="set_variable"):
+        session.set_variable(scopes["Globals"], "rate", "missing_value")
+    with pytest.raises(RuntimeError, match="1 / 0") as error:
+        session.set_variable(scopes["Globals"], "rate", "1 / 0")
+    assert "walk_stack" not in str(error.value)
+    assert session.evaluate("globals()['rate']", frame) == "100"
+    assert session.set_variable(scopes["Globals"], "rate", "quantity + 1")["body"]["value"] == "6"
+    assert session.evaluate("rate", frame) == "5"
+    assert session.set_variable(variables["values"]["variablesReference"], "0", "9")["body"]["value"] == "9"
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "(25, [9]) 6"
+
+
+@pytest.mark.parametrize("bindings", ["__builtins__ = {}", "__builtins__, globals = {}, None", "__builtins__ = {'__import__': None}", "__builtins__ = 1"])
+def test_shadowed_builtins_allow_assignment_and_jump(manager, tmp_path, bindings) -> None:
+    (tmp_path / "app.py").write_text(
+        f"def run():\n    {bindings}\n    n = 42\n    n += 1\n    print(n)\nrun()\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    local = next(s["variablesReference"] for s in scopes if s["name"] == "Locals")
+    assert session.set_variable(local, "n", "abs(-7)")["body"]["value"] == "7"
+    target = session.goto_targets(5)["body"]["targets"][0]["id"]
+    session.goto(stop["thread_id"], target)
+    assert session.wait_for_stopped(timeout=5)["line"] == 5
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "7"
+
+
+def test_frame_with_empty_builtins_keeps_its_own_expression_namespace(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "from types import FunctionType\n"
+        "def run():\n    n = 42\n    n += 1\n    return n\n"
+        "print(FunctionType(run.__code__, {'__builtins__': {}})())\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame = stop["frame_id"]
+    assert session.set_variable(frame, "n", "43")["body"]["value"] == "43"
+    with pytest.raises(RuntimeError, match="set_variable"):
+        session.set_variable(frame, "n", "abs(-7)")
+    target = session.goto_targets(5)["body"]["targets"][0]["id"]
+    session.goto(stop["thread_id"], target)
+    assert session.wait_for_stopped(timeout=5)["line"] == 5
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "43"
+
+
+def test_set_variable_uses_real_bindings_without_rendering_other_variables(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "rate = 100\n"
+        "def helper(): return 'old'\n"
+        "class Report:\n"
+        "    def __repr__(self):\n"
+        "        print('rendered')\n"
+        "        return '<report>'\n"
+        "def price(callback):\n"
+        "    alternate = {'rate': 1}\n"
+        "    globals = lambda: alternate\n"
+        "    __import__ = eval = None\n"
+        "    report = Report()\n"
+        "    rate = 3\n"
+        "    class K: pass\n"
+        "    return callback, rate, alternate, helper(), K\n"
+        "print(price(abs), rate)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[14], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = {s["name"]: s["variablesReference"] for s in session.get_scopes(stop["frame_id"])["body"]["scopes"]}
+    local, module = scopes["Locals"], scopes["Globals"]
+    session.set_variable(module, "rate", "rate + 3")
+    session.set_variable(local, "callback", "None")
+    session.set_variable(local, "K", "42")
+    session.set_variable(module, "helper", "lambda: 'new'")
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "(None, 3, {'rate': 1}, 'new', 42) 6"
+
+
+def test_assigned_callbacks_see_later_global_changes(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("rate = 2\njobs = []\nrate = 5\nprint([job() for job in jobs])\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    module = next(s["variablesReference"] for s in scopes if s["name"] == "Globals")
+    session.set_variable(module, "jobs", "[lambda: rate]")
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "[5]"
+
+
+@pytest.mark.parametrize("setup", ["pass", "__builtins__ = {}"])
+def test_global_assignment_returns_a_writable_reference(manager, tmp_path, setup) -> None:
+    (tmp_path / "app.py").write_text(f"items = [1]\n{setup}\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    module = next(s["variablesReference"] for s in scopes if s["name"] == "Globals")
+    ref = session.set_variable(module, "items", "[3, 4]")["body"]["variablesReference"]
+    session.get_variables(ref)
+    assert session.set_variable(ref, "0", "7")["body"]["value"] == "7"
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "[7, 4]"
+
+
+def test_set_variable_accepts_a_debugpy_group_reference(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("__version__ = 1\nprint(__version__)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    module = next(s["variablesReference"] for s in scopes if s["name"] == "Globals")
+    groups = session.get_variables(module)["body"]["variables"]
+    special = next(v["variablesReference"] for v in groups if v["name"] == "special variables")
+    assert session.set_variable(special, "__version__", "2")["body"]["value"] == "2"
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "2"
+
+
+@pytest.mark.parametrize(("action", "line", "refuse"), [("error", 6, True), ("error", 8, False), ("default", 6, False)])
+def test_goto_preserves_the_pause_when_unbound_locals_would_raise(manager, tmp_path, action, line, refuse) -> None:
+    (tmp_path / "app.py").write_text(
+        "import warnings\n"
+        f"warnings.simplefilter({action!r})\n"
+        "original = list(warnings.filters)\n"
+        "def total():\n"
+        "    first = 1\n"
+        "    second = 2\n"
+        "    third = 3\n"
+        "    return first + second + third\n"
+        "print(total())\n"
+        "assert original == warnings.filters\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[line], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(5)["body"]["targets"][0]["id"]
+    if refuse:
+        with pytest.raises(RuntimeError, match=r"RuntimeWarning.*unbound local"):
+            session.goto(stop["thread_id"], target)
+        assert session.get_status()["line"] == line
+        assert session.evaluate("first", stop["frame_id"]) == "1"
+    else:
+        session.goto(stop["thread_id"], target)
+        moved = session.wait_for_stopped(timeout=5)
+        assert (moved["reason"], moved["line"]) == ("goto", 5)
+    session.remove_breakpoints([line])
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
+@pytest.mark.parametrize(
+    ("setup", "line"),
+    [
+        ("warnings.simplefilter('error')", 7),
+        ("__import__ = None", 6),
+        ("warnings.filterwarnings('error', category=RuntimeWarning, module='pydevd', lineno=1)", 6),
+        ("warnings.simplefilter('error')\nwarnings.filterwarnings('ignore', category=RuntimeWarning, module='pydevd', lineno=assignment)", 6),
+    ],
+    ids=["same-name-and-line", "shadowed-import", "unrelated-error", "specific-ignore"],
+)
+def test_goto_allows_a_safe_jump(manager, tmp_path, setup, line) -> None:
+    (tmp_path / "app.py").write_text(
+        "import warnings, pydevd, inspect\n"
+        "lines, start = inspect.getsourcelines(pydevd.PyDB.set_next_statement)\n"
+        "assignment = next(i for i, text in enumerate(lines, start) if 'frame.f_lineno = ' in text)\n"
+        "def unsafe():\n"
+        "    a = 1\n"
+        "    b = 2\n"
+        "    return a + b\n"
+        f"{setup}\n"
+        "print(unsafe())\n",
+        encoding="utf-8",
+    )
+    # At line 7 a walk by function name and line could select the probe's
+    # own unsafe() frame. Line 6 still has an unassigned local.
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[line], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(5)["body"]["targets"][0]["id"]
+    session.goto(stop["thread_id"], target)
+    assert session.wait_for_stopped(timeout=5)["line"] == 5
+
+
+@pytest.mark.parametrize(
+    ("body", "line"),
+    [
+        ("i = 3\nvalue = 1\nitems = [i for i in range(2)]\n", 5),
+        ("class C:\n    i = 3\n    value = 1\n    items = [i for i in range(2)]\n", 6),
+    ],
+    ids=["module", "class"],
+)
+def test_goto_checks_hidden_comprehension_slots(manager, tmp_path, body, line) -> None:
+    (tmp_path / "app.py").write_text("import warnings\nwarnings.simplefilter('error')\n" + body, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[line], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(line - 1)["body"]["targets"][0]["id"]
+    with pytest.raises(RuntimeError, match=r"RuntimeWarning.*unbound local"):
+        session.goto(stop["thread_id"], target)
+    assert session.get_status()["line"] == line
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+
+
+def test_goto_allows_a_deleted_captured_parameter(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "import warnings\nwarnings.simplefilter('error')\n"
+        "def run(i):\n    def inner(): return i\n    del i\n    value = 1\n    print(value)\nrun(3)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[7], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(6)["body"]["targets"][0]["id"]
+    session.goto(stop["thread_id"], target)
+    assert session.wait_for_stopped(timeout=5)["line"] == 6
+
+
+def test_goto_checks_the_warning_filter_active_inside_pytest(manager, tmp_path) -> None:
+    test_file = tmp_path / "test_jump.py"
+    test_file.write_text("def test_total():\n    first = 1\n    second = 2\n    assert first + second == 3\n", encoding="utf-8")
+    session = manager.create_session(
+        test_file=str(test_file),
+        cwd=str(tmp_path),
+        pytest_args=["-W", "error"],
+        env={"PYTHON_CONTEXT_AWARE_WARNINGS": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        breakpoint_lines=[3],
+        python_executable=sys.executable,
+    )
+    stop = session.wait_for_stopped(timeout=15)
+    target = session.goto_targets(2)["body"]["targets"][0]["id"]
+    with pytest.raises(RuntimeError, match="RuntimeWarning"):
+        session.goto(stop["thread_id"], target)
+    assert session.get_status()["line"] == 3
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
 
 
 def test_a_goto_is_reported_once_and_not_again_after_a_resume(manager, tmp_path) -> None:

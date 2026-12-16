@@ -129,10 +129,10 @@ def instance(seed: int, directory: Path) -> Instance:
 def _changes(stop: Stop, new_rate: int) -> tuple[list[int], str]:
     """Return the positions of the calls at *stop* that set the variable to the new value, and what to say about them.
 
-    `set_variable` answers with the value that the variable has after the
-    call.  It reports success also when the debugger could not read the
-    new value, and the variable then keeps the old one.  So the answer has
-    to show the new value.  That proves the change while the variable is
+    Through 0.1.2, `set_variable` could report success with the old value
+    when the debugger could not evaluate the expression. Keep checking
+    that the answer shows the new value, including when scoring those
+    earlier runs. That proves the change while the variable is
     the program's: `rate + 22` as the value is a change like `47`.  Once
     the agent has assigned the variable, with an expression for instance,
     the new value may be there already, and the answer shows it whatever

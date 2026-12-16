@@ -4,6 +4,19 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
+## Unreleased
+
+### Debugger tools
+
+- **Fixed [#10](https://github.com/lcjanke2020/py-debug-mcp/issues/10).** `set_variable` rejects unknown frame variables and reports invalid value expressions. It evaluates the value once. Read `data.body.value` on success. Clients that inspect `data.command` will see `setExpression` for locals and globals and `setVariable` for nested containers. Refresh references at each stop.
+- **Fixed [#12](https://github.com/lcjanke2020/py-debug-mcp/issues/12).** `goto` checks for unbound locals before moving the instruction pointer. If the program would treat Python's warning as an exception, the tool leaves it paused and explains how to proceed. If debugpy rejects a jump without a message, the error points to `get_status`.
+
+### Server shutdown
+
+- **Dependency.** The server requires `mcp>=1.27,<2`. With 1.26, shutdown could stall while an environment check was running, even after the SSE stream closed.
+- **Dependency.** The server excludes `sse-starlette` 3.0.x because connected streams could miss the shutdown signal and keep the server running.
+- **Fixed [#8](https://github.com/lcjanke2020/py-debug-mcp/issues/8).** Stopping the server with an SSE client connected no longer sends a second empty HTTP response or logs the resulting ASGI traceback.
+
 ## 0.1.2
 
 ### Saved breakpoints

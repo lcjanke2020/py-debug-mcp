@@ -376,3 +376,17 @@ class TestWithoutAServerProcess:
         with pytest.raises(RuntimeError, match="shutting down"):
             manager.create_session(script="program.py", breakpoint_lines=[], runner=[])
         assert created == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+async def test_shutdown_finishes_the_sse_response_once(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
+    proc, port = server
+    async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        proc.send_signal(signum)
+        assert await asyncio.to_thread(proc.wait, timeout=10) == -signum
+    log = (tmp_path / "server.log").read_text(encoding="utf-8")
+    assert "Unexpected ASGI message" not in log, log
+    assert "Exception in ASGI application" not in log, log
