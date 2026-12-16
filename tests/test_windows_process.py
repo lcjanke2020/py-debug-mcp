@@ -302,15 +302,38 @@ def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monk
         assert _gone(child)
 
 
-def test_parallel_jobs_keep_separate_streams_and_lifetimes(manager, tmp_path: Path) -> None:
-    def create(project: Path):
-        project.mkdir()
-        (project / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
-        return manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
+def _launch_family(manager: SessionManager, project: Path) -> DebugSession:
+    project.mkdir()
+    (project / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
+    return manager.create_session(cwd=str(project), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
 
+
+def test_shutdown_closes_failed_job_and_stops_next_session(manager, tmp_path: Path, monkeypatch, caplog) -> None:
+    one, two = tmp_path / "first", tmp_path / "second"
+    first = _launch_family(manager, one)
+    second = _launch_family(manager, two)
+
+    assert first.proc is not None and second.proc is not None
+
+    def fail_stop():
+        raise OSError("injected stop failure")
+
+    with _watch(one / "child.pid") as child, _watch(two / "child.pid") as other:
+        monkeypatch.setattr(first.proc, "terminate", fail_stop)
+        manager.terminate_all()
+        assert "Failed to stop a session during shutdown" in caplog.text
+        assert "injected stop failure" in caplog.text
+        assert _gone(child, 5)
+        assert _gone(other, 5)
+        first.proc.wait(timeout=5)
+        second.proc.wait(timeout=5)
+        assert manager.list_sessions(include_exited=True) == []
+
+
+def test_parallel_jobs_keep_separate_streams_and_lifetimes(manager, tmp_path: Path) -> None:
     one, two = tmp_path / "first", tmp_path / "second"
     with ThreadPoolExecutor() as pool:
-        first, second = pool.map(create, [one, two])
+        first, second = pool.map(lambda project: _launch_family(manager, project), [one, two])
     with _watch(one / "child.pid") as child, _watch(two / "child.pid") as other:
         manager.terminate_session(first.session_id)
         assert _gone(child)
