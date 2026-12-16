@@ -29,6 +29,9 @@ from py_debug_mcp.server.session_manager import SessionManager
 if TYPE_CHECKING:
     from types import FrameType
 
+    from starlette.applications import Starlette
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 logger = logging.getLogger(__name__)
 
 # FastMCP pre-parses JSON strings for unions. Keep the underlying type
@@ -40,6 +43,55 @@ _ConfigArgument = Annotated[
     WrapValidator(lambda value, validate: "" if value is None else validate(value), json_schema_input_type=_NonemptyString | None),
 ]
 _CONFIG_DEFAULT = Field(default_factory=str)
+
+
+class _SingleSseResponse:
+    """Keep FastMCP's empty return response off an already finished stream."""
+
+    def __init__(self, app: ASGIApp, path: str) -> None:
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Mounted Starlette apps can receive a local path, an explicit
+        # route_path (0.34), or a full path prefixed by root_path.
+        if scope["type"] != "http" or scope["method"] != "GET" or scope.get("route_path", scope["path"]) not in (
+            self.path,
+            scope.get("root_path", "") + self.path,
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        # FastMCP 1.x streams directly through ASGI, then returns a blank
+        # Starlette Response. On shutdown the client can still be connected
+        # when Starlette tries to send that second response.
+        started = False
+        complete = False
+        duplicate = False
+
+        async def send_once(message: Message) -> None:
+            nonlocal started, complete, duplicate
+            if message["type"] == "http.response.start":
+                if started and message["status"] == 200 and message.get("headers") == [(b"content-length", b"0")]:
+                    duplicate = True
+                    return
+                started = True
+            elif message["type"] == "http.response.body" and not message.get("more_body"):
+                # Older SSE transports leave the stream open on shutdown.
+                # In that case the empty body finishes the first response.
+                if complete and duplicate and not message.get("body"):
+                    return
+                complete = True
+            await send(message)
+
+        await self.app(scope, receive, send_once)
+
+
+class _SseServer(FastMCP):
+    def sse_app(self, mount_path: str | None = None) -> Starlette:
+        app = super().sse_app(mount_path)
+        app.add_middleware(_SingleSseResponse, path=self.settings.sse_path)
+        return app
 
 
 def create_mcp_server(  # noqa: C901 — complexity from tool registrations in one closure
@@ -55,7 +107,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     """
     mgr = manager or SessionManager()
 
-    mcp = FastMCP(
+    mcp = _SseServer(
         name="py-debug-mcp",
         instructions=(
             "DAP session management for general-purpose Python debugging. "
@@ -668,8 +720,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         identified by variables_reference. The value is a string that
         will be parsed by the debugger (e.g., "42", "'hello'", "True").
 
-        Use get_scopes and get_variables first to find the correct
-        variables_reference and variable name.
+        Use get_scopes and get_variables at this stop. Pass the exact
+        name of an existing variable and its scope or container reference.
+        An invalid value expression fails the call. On success, check
+        data.body.value for the value the debugger reports after assignment.
+        Get fresh references after resuming, stepping or jumping.
         """
         return await service.set_variable(
             manager=mgr,
@@ -796,6 +851,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         This allows skipping or re-executing code by moving the
         instruction pointer. Use with caution — it can cause unexpected
         behavior if the program state doesn't match the target location.
+
+        Python can set unassigned locals to None during a jump. If the
+        program treats that RuntimeWarning as an error, the tool refuses
+        the jump and keeps the thread paused. Use get_status to inspect
+        the pause and step through the code instead.
 
         The program has to be paused, as for `continue_execution`.  The
         thread stays paused at the target.  `wait_for_stopped` then

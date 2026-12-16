@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from inspect_ai.event import ToolEvent
 
 from debug_evals.cli import REPOSITORY
 from debug_evals.markers import resolve_markers
@@ -776,19 +777,24 @@ def test_a_local_named_like_the_attribute_does_not_void_the_read_of_the_attribut
 def change_with_an_expression_and_call_set_variable_with_a_value_that_cannot_be_read(task):
     def change(session, stop, local):
         yield call("evaluate_expression", session_id=session, frame_id=stop["frame_id"], expression=f"(rate := {task['new_rate']})")
-        answer = yield call("set_variable", session_id=session, variables_reference=local, name="rate", value="rate +")
-        assert answer["data"]["body"]["value"] == str(task["new_rate"])
+        yield call("set_variable", session_id=session, variables_reference=local, name="rate", value="rate +")
 
     yield from _read_before_and_after(task, change)
 
 
-def test_set_variable_answers_with_a_value_that_an_expression_put_there_and_the_scorer_is_not_misled(server_python, tmp_path):
-    """The debugger cannot read `rate +`, reports success, and answers with the value that the variable has: the one that the expression gave it."""
+def _assert_assignment_failed(sample):
+    assert sample.error is None
+    (assignment,) = [event for event in sample.events if isinstance(event, ToolEvent) and event.function == "set_variable"]
+    assert assignment.error is not None
+    assert "could not assign 'rate'" in assignment.error.message
+
+
+def test_invalid_assignment_fails_even_if_rate_already_has_the_desired_value(server_python, tmp_path):
     outcome = run_scenario(
         scripted_model(change_with_an_expression_and_call_set_variable_with_a_value_that_cannot_be_read, task_of), server_python, tmp_path, NAME
     )
     (sample,) = samples(outcome)
-    assert sample.error is None
+    _assert_assignment_failed(sample)
     result = score_of(sample)
     assert result.metadata["answers"] == ALL_OBSERVED
     assert [check["passed"] for check in result.metadata["checks"]] == [True, False, False, False]
@@ -846,12 +852,13 @@ def test_the_total_read_through_the_locals_reference_of_the_first_stop(server_py
     assert_nothing_is_left(outcome)
 
 
-def test_the_debugger_reports_success_for_a_value_that_it_cannot_read_and_the_scorer_is_not_misled(server_python, tmp_path):
+def test_invalid_assignment_fails_and_keeps_the_programs_original_rate(server_python, tmp_path):
     outcome = run_scenario(scripted_model(give_a_value_that_cannot_be_read, task_of), server_python, tmp_path, NAME)
     (sample,) = samples(outcome)
+    _assert_assignment_failed(sample)
     result = score_of(sample)
     assert [check["passed"] for check in result.metadata["checks"]] == [True, False, False, False]
-    assert "after the call the debugger reports `rate` as" in result.metadata["checks"][1]["detail"]
+    assert "no `set_variable` call" in result.metadata["checks"][1]["detail"]
     # The program ran on with its own rate, and that is the total that the agent read and submitted.
     assert result.metadata["answers"] == {"rate_before": OBSERVED, "unit_price": OBSERVED, "total_after": WRONG}
     assert result.value["passed"] == 0.0

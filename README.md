@@ -285,6 +285,14 @@ Call `wait_for_stopped` after every request that sets the program running again.
 
 `continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger.
 
+On Python 3.12 and later, a jump can set unassigned local variables to `None` and trigger a `RuntimeWarning`. Before jumping, `goto` checks the paused frame and the program's warning filters. If the warning would raise an exception, the tool refuses the jump. At module or class scope, Python can hide temporary variables used by comprehensions. The tool also refuses a jump if one of those variables could trigger the exception. Use `get_status` to inspect the same pause, then step through the code.
+
+### Changing a variable
+
+Use `get_scopes` and `get_variables` at the current stop. Pass `set_variable` the scope or container's `variables_reference`, the exact name of an existing variable and a Python expression for the new value. For example, `name="rate", value="rate + 2"` adds two to the current rate. A misspelled local or a value such as `"rate +"` fails the call. A valid assignment can leave the value unchanged.
+
+Check `data.body.value` for the value the debugger reports. Refresh references after resuming, stepping or jumping. Expressions can have side effects even if they raise an exception.
+
 ### What the breakpoint tools return
 
 `create_session`, `add_breakpoints` and `remove_breakpoints` return `breakpoints` (the requested lines of every file) and `results`, with `debugpy`'s answer for each line: `verified`, `bound_line` and sometimes `message`. `debugpy` moves a breakpoint on a blank or comment line to code nearby, so compare `bound_line` with the line you asked for. `verified: false` means the breakpoint will not stop anything, for example because the file does not exist.

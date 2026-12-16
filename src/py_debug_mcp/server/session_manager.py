@@ -17,7 +17,7 @@ from typing import Any, TYPE_CHECKING
 
 from dotenv import dotenv_values
 
-from py_debug_mcp.dap_client import DAPClient
+from py_debug_mcp.dap_client import DAPClient, EVALUATOR
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
@@ -65,6 +65,81 @@ NOT_PAUSED = (
     "The program is not paused, so it cannot be resumed, stepped or moved to another line. "
     "It is running or has ended: call wait_for_stopped to find out, or pause to interrupt a running thread."
 )
+
+
+# Inspect the selected frame in a separate namespace. A global of the
+# same name must not mask an unassigned local in debugpy's merged locals.
+_GOTO_CHECK = """
+import inspect, sys, warnings
+
+def warning_line():
+    # The relevant line varies with the debugpy version. Use the running
+    # code, even if the debugger's source is unavailable.
+    import dis, pydevd
+    for op in dis.get_instructions(pydevd.PyDB.set_next_statement):
+        if op.opname == "STORE_ATTR" and op.argval == "f_lineno":
+            return op.positions.lineno
+
+def unsafe():
+    if sys.version_info < (3, 12):
+        return False
+    code = frame.f_code
+    # A captured parameter has a cell even after its value is deleted.
+    slots = set(code.co_varnames).difference(code.co_cellvars)
+    if code.co_flags & inspect.CO_OPTIMIZED:
+        missing = len(slots.difference(frame.f_locals))
+        return missing > 0 and warning_is_error(missing)
+    # At module and class scope an inlined comprehension uses fast slots
+    # separate from the namespace. A name in that namespace tells us
+    # nothing about its slot. Check each possible positive warning count.
+    return any(warning_is_error(n) is not False for n in range(1, len(slots) + 1))
+
+def warning_is_error(missing):
+    # Python warns at the assignment to f_lineno in pydevd. Respect
+    # filter order without emitting a warning or changing the filters.
+    text = f"assigning None to {missing} unbound local" + ("s" if missing != 1 else "")
+    # With context-aware warnings (3.14+), e.g. in pytest's
+    # catch_warnings block, warnings.filters is only the global list.
+    filters = warnings._get_filters() if hasattr(warnings, "_get_filters") else warnings.filters
+    line = None
+    for action, message, category, module, number in filters:
+        if not issubclass(RuntimeWarning, category):
+            continue
+        if message and not message.match(text):
+            continue
+        if module and not module.match("pydevd"):
+            continue
+        if number:
+            line = line or warning_line()
+            if line is None:
+                return None
+            if number != line:
+                continue
+        return action == "error"
+    return warnings.defaultaction == "error"
+
+blocked = unsafe()
+"""
+
+
+def _check_goto(dap: DAPClient, thread_id: int) -> None:
+    """Avoid a debugpy jump that would raise in the paused program."""
+    frames = dap.stack_trace(thread_id)["body"]["stackFrames"]
+    if not frames:
+        raise RuntimeError("goto: the thread has no paused frame")
+    top = frames[0]
+    probe = (
+        f"(lambda ns: (ns['__builtins__']['exec']({_GOTO_CHECK!r}, ns), ns['blocked'])[1])"
+        f"((lambda p: {{'frame': p.f_locals['frame'], '__builtins__': p.f_builtins}})({EVALUATOR}))"
+    )
+    blocked = dap.evaluate(probe, top["id"])["body"]["result"]
+    if blocked == "True":
+        raise RuntimeError(
+            "goto: the program treats RuntimeWarning as an error. Jumping with unbound locals could end it. "
+            "The thread is still paused. Step through this code instead.",
+        )
+    if blocked != "False":
+        raise RuntimeError("goto: could not check the paused frame for unbound locals. The jump was not sent.")
 
 
 def _find_free_port() -> int:
@@ -787,6 +862,7 @@ class DebugSession:
         dap = self._require_dap()
         with self._dap_lock:
             self._require_paused(dap)
+            _check_goto(dap, thread_id)
             dap.discard_events(_RESUMED_EVENT)
             response = dap.goto(thread_id, target_id)
             with suppress(ConnectionError):

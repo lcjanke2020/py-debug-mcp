@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import keyword
 import logging
 import socket
 import threading
 import time
 from collections import deque
 from contextlib import suppress
-from typing import Any, TYPE_CHECKING
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -42,6 +43,27 @@ _OUTPUT_EVENT = "output"
 # Output categories that carry no text for the user.
 _HIDDEN_OUTPUT_CATEGORIES = frozenset({"telemetry"})
 
+# These expressions run in the target. debugpy overlays the paused
+# frame's locals on its globals, so even __builtins__ and globals can
+# be program variables. Get the caller of a running generator without
+# importing or resolving a single name from that namespace.
+_CALLER = "(lambda g=None: (g := (g.gi_frame.f_back for _ in (0,))).__next__())()"
+# Find pydevd's evaluator, which holds the actual selected frame. A
+# nested write can re-evaluate the target inside change_variable.
+EVALUATOR = (
+    "(lambda find, f: find(find, f))("
+    "lambda find, f: f if (f.f_globals.get('__name__'), f.f_code.co_name) in ("
+    "('_pydevd_bundle.pydevd_vars', 'evaluate_expression'), "
+    "('_pydevd_bundle.pydevd_suspended_frames', 'change_variable')) "
+    f"else find(find, f.f_back), {_CALLER})"
+)
+_VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
+
+
+class _VariableReference(NamedTuple):
+    thread_id: int | None = None
+    scope: tuple[int, str] | None = None
+
 
 class DAPClient:
     def __init__(self, host: str = LOCAL_HOST, port: int = DEFAULT_PORT, debug: bool = False) -> None:
@@ -63,6 +85,9 @@ class DAPClient:
         # current stop even after another client collected the event.
         self.execution_state = "running"
         self.current_stop: dict[str, Any] | None = None
+        # DAP handles are valid only during a pause. A scope needs its
+        # owning frame for setExpression. Nested containers use setVariable.
+        self._variable_refs: dict[int, _VariableReference] = {}
         self.process_id: int | None = None
         self.debug = debug
 
@@ -86,6 +111,7 @@ class DAPClient:
             self.sock = None
 
     def _connection_lost(self) -> None:
+        self._variable_refs.clear()
         # A normal end is often immediately followed by EOF.
         if self.execution_state != "exited":
             self.execution_state = "disconnected"
@@ -176,11 +202,23 @@ class DAPClient:
             self.execution_state = "stopped"
         elif event == _CONTINUED_EVENT:
             body = msg.get("body") or {}
-            self._continued(body.get("threadId"), all_threads=body.get("allThreadsContinued", False))
+            thread_id = body.get("threadId")
+            all_threads = body.get("allThreadsContinued", False)
+            self._retire_variable_refs(thread_id, all_threads=all_threads)
+            self._continued(thread_id, all_threads=all_threads)
         elif event in _END_EVENTS:
+            self._variable_refs.clear()
             self.current_stop = None
             self.execution_state = "exited"
         return msg
+
+    def _retire_variable_refs(self, thread_id: int | None, *, all_threads: bool) -> None:
+        if all_threads or thread_id is None:
+            self._variable_refs.clear()
+        else:
+            # A partial resume leaves other threads paused. Retire handles
+            # without a known owner too, since they could now be stale.
+            self._variable_refs = {key: ref for key, ref in self._variable_refs.items() if ref.thread_id not in (None, thread_id)}
 
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""
@@ -476,18 +514,44 @@ class DAPClient:
         name: str,
         value: str,
     ) -> dict[str, Any]:
-        """Set a variable's value in the given scope/container."""
-        seq = self.send_request(
-            "setVariable",
-            {
-                "variablesReference": variables_reference,
-                "name": name,
-                "value": value,
-            },
-        )
+        """Assign once, preserving debugpy's evaluation errors for frame variables."""
+        try:
+            owner, scope = self._variable_refs[variables_reference]
+        except KeyError:
+            raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.") from None
+        if not value.strip():
+            raise RuntimeError("set_variable: expected a Python expression for value")
+        if scope is None:
+            seq = self.send_request("setVariable", {"variablesReference": variables_reference, "name": name, "value": value})
+        else:
+            # For a frame debugpy's setVariable can silently keep the old
+            # value on error, or create a new local for a misspelled name.
+            # setExpression reports errors without a trial evaluation.
+            frame_id, kind = scope
+            # Listing variables renders every sibling and hides callables
+            # and classes behind synthetic groups. Test membership directly.
+            bindings = f"{EVALUATOR}.f_locals['frame'].f_{kind.lower()}"
+            if not name.isidentifier() or keyword.iskeyword(name) or self.evaluate(f"{name!r} in {bindings}", frame_id)["body"]["result"] != "True":
+                raise RuntimeError(f"set_variable: no variable {name!r} in {kind}. Check get_variables for the exact name.")
+            target = f"{bindings}[{name!r}]" if kind == "Globals" else name
+            # setExpression wraps the value in parentheses. Parse the
+            # original text as one expression in the target interpreter so
+            # those parentheses cannot turn e.g. "2) + (3" into valid code.
+            # Functions created by the expression must retain the program's
+            # live globals rather than debugpy's snapshot of this stop.
+            rhs = (
+                f"(lambda p: (lambda f: p.f_builtins['eval']({value!r}, f.f_globals, f.f_locals))"
+                f"(p.f_locals['frame']))({EVALUATOR})"
+            )
+            seq = self.send_request("setExpression", {"frameId": frame_id, "expression": target, "value": rhs})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
-            raise RuntimeError(f"DAP setVariable failed: {resp}")
+            detail = resp.get("message") or "Check the value expression and scope."
+            if scope is not None and detail.startswith("Error executing:"):
+                detail = f"Check the expression {value!r} and the selected scope."
+            raise RuntimeError(f"set_variable: could not assign {name!r}. {detail}")
+        if reference := resp["body"].get("variablesReference"):
+            self._variable_refs[reference] = _VariableReference(owner)
         return resp
 
     def pause(self, thread_id: int) -> dict[str, Any]:
@@ -526,15 +590,19 @@ class DAPClient:
         seq = self.send_request(command, arguments)
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
+            if command == "goto" and not resp.get("message"):
+                raise RuntimeError("DAP goto failed without a diagnostic. Call get_status to check whether the program exited and read its stderr.")
             label = "next (stepOver)" if command == "next" else command
             raise RuntimeError(f"DAP {label} failed: {resp}")
+        thread_id = arguments["threadId"]
+        all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
+        self._retire_variable_refs(thread_id, all_threads=all_threads)
         # Events already read during this request take precedence. A fast
         # step can even have stopped again on the very same line.
         if self.current_stop is not previous or self.execution_state != previous_state:
             return resp
-        thread_id = arguments["threadId"]
         if command == "continue":
-            self._continued(thread_id, all_threads=(resp.get("body") or {}).get("allThreadsContinued", True))
+            self._continued(thread_id, all_threads=all_threads)
         else:
             # A step or goto response only confirms motion on its target.
             # A later continued event may tell us all threads resumed.
@@ -571,6 +639,10 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
+        # debugpy also accepts a frame ID directly as its Locals handle.
+        for frame in resp["body"]["stackFrames"]:
+            frame_id = frame["id"]
+            self._variable_refs[frame_id] = _VariableReference(thread_id, (frame_id, "Locals"))
         return resp
 
     def scopes(self, frame_id: int) -> dict[str, Any]:
@@ -578,6 +650,10 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP scopes failed: {resp}")
+        owner = self._variable_refs.get(frame_id, _VariableReference()).thread_id
+        for scope in resp["body"]["scopes"]:
+            if scope["name"] in ("Locals", "Globals"):
+                self._variable_refs[scope["variablesReference"]] = _VariableReference(owner, (frame_id, scope["name"]))
         return resp
 
     def evaluate(self, expression: str, frame_id: int) -> dict[str, Any]:
@@ -608,4 +684,10 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP variables failed: {resp}")
+        parent = self._variable_refs.get(variables_reference, _VariableReference())
+        for variable in resp["body"]["variables"]:
+            if reference := variable.get("variablesReference"):
+                # debugpy groups some names in the UI without introducing
+                # another Python scope. Ordinary children remain containers.
+                self._variable_refs[reference] = parent if variable.get("name") in _VARIABLE_GROUPS else _VariableReference(parent.thread_id)
         return resp
