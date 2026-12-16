@@ -20,7 +20,7 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient, EVALUATOR
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
-from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess
+from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 from py_debug_mcp.server.breakpoint_store import BreakpointConfig
@@ -257,15 +257,13 @@ class DebugSession:
             self._launch()
             self._connect_dap()
             self._setup_dap()
-        except BaseException:
+        except BaseException as error:
             # SessionManager registers a session only after construction
             # returns, so nothing else can reach the child process or the
             # DAP socket if startup fails part-way.
-            try:
-                self.terminate()
-            finally:
-                if sys.platform == "win32" and self.proc is not None:
-                    self.proc.close_job()
+            cleanup_after_error(error, self.terminate)
+            if sys.platform == "win32" and self.proc is not None:
+                cleanup_after_error(error, self.proc.close_job)
             raise
 
     # ------------------------------------------------------------------

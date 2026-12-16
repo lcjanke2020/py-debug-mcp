@@ -19,6 +19,7 @@ from py_debug_mcp.process_output import OUTPUT_TAIL_BYTES, OutputTail, start_pip
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from threading import Event
 
 if sys.platform == "win32":
@@ -116,7 +117,7 @@ def _stop_probe(process: LaunchProcess) -> None:
                 if process.poll() is None:
                     raise
         return
-    # On Windows the finally block in check() owns job cleanup on all paths.
+    # On Windows the ExitStack in check() owns job cleanup on all paths.
     if sys.platform != "win32":
         process.kill()
 
@@ -278,10 +279,17 @@ class LaunchEnvironment(BaseModel):
                 # its child still holds a pipe. Nothing can retry this probe.
                 cleanup.callback(process.close_job)
                 cleanup.callback(process.terminate)
-            stdout = _ProbeOutput()
-            start_pipe_drain(process.stdout, stdout)
-            stderr = start_pipe_drain(process.stderr)
-            _wait_for_probe(process, stdout, stderr, timeout, cancel)
+            try:
+                stdout = _ProbeOutput()
+                start_pipe_drain(process.stdout, stdout)
+                stderr = start_pipe_drain(process.stderr)
+                _wait_for_probe(process, stdout, stderr, timeout, cancel)
+                return self._probe_result(process, stdout, stderr, python)
+            except BaseException as error:
+                cleanup_after_error(error, cleanup.close)
+                raise
+
+    def _probe_result(self, process: LaunchProcess, stdout: _ProbeOutput, stderr: OutputTail, python: list[str]) -> dict[str, str | bool]:
         if stdout.record is None:
             detail = self.startup_error(stderr.text().strip() or stdout.text().strip())
             raise RuntimeError(f"Could not identify Python (exit code {process.returncode}). {detail}".rstrip())
@@ -300,6 +308,14 @@ class LaunchEnvironment(BaseModel):
             "debugpy_version": debugger,
             "temporary": self.runner is None and len(python) > 1,
         }
+
+
+def cleanup_after_error(error: BaseException, cleanup: Callable[[], None]) -> None:
+    """Keep the original failure when the caller has no session ID to retry."""
+    try:
+        cleanup()
+    except Exception as secondary:
+        error.add_note(f"Process cleanup also failed: {secondary!r}")
 
 
 def _reap_probe(process: subprocess.Popen[bytes]) -> None:

@@ -170,6 +170,48 @@ os._exit(42)
             stop.touch()
 
 
+def test_cleanup_failure_preserves_startup_error(manager, tmp_path: Path, monkeypatch) -> None:
+    def fail_connect(_session):
+        raise RuntimeError("debugger connection failed")
+
+    def fail_cleanup(_process):
+        raise TimeoutError("cleanup timed out")
+
+    monkeypatch.setattr(DebugSession, "_connect_dap", fail_connect)
+    monkeypatch.setattr(win.WindowsProcess, "terminate", fail_cleanup)
+    with pytest.raises(RuntimeError, match="debugger connection failed") as raised:
+        manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
+    assert "cleanup timed out" in raised.value.__notes__[0]
+    assert manager.list_sessions(include_exited=True) == []
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "none"])
+def test_probe_reports_cleanup_failure_without_masking_primary_error(monkeypatch, failure) -> None:
+    event = threading.Event()
+    start = LaunchEnvironment.start
+
+    def start_probe(*args, **kwargs):
+        process = start(*args, **kwargs)
+        if failure == "cancel":
+            event.set()
+        return process
+
+    def fail_cleanup(_process):
+        raise PermissionError("cleanup denied")
+
+    monkeypatch.setattr(LaunchEnvironment, "start", start_probe)
+    monkeypatch.setattr(win.WindowsProcess, "terminate", fail_cleanup)
+    launch = LaunchEnvironment(python_executable=sys.executable)
+    if failure == "none":
+        with pytest.raises(PermissionError, match="cleanup denied"):
+            launch.check(timeout=10)
+        return
+    expected = TimeoutError if failure == "timeout" else RuntimeError
+    with pytest.raises(expected, match="connect_timeout" if failure == "timeout" else "cancelled") as raised:
+        launch.check(timeout=0 if failure == "timeout" else 10, cancel=event)
+    assert "cleanup denied" in raised.value.__notes__[0]
+
+
 def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
     session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
