@@ -29,6 +29,7 @@ from py_debug_mcp.server.project_identity import directory_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Literal
 
     from py_debug_mcp.server.project_identity import DirectoryIdentity
 
@@ -251,7 +252,7 @@ class DebugSession:
         # waits answer at once instead of listening for a stop that
         # cannot come.
         self._ended = False
-        self._cleanup_failed = False
+        self._cleanup: Literal["stopping", "failed"] | None = None
 
         try:
             self._launch()
@@ -361,8 +362,12 @@ class DebugSession:
 
     def terminate(self) -> None:
         """Terminate the debug session and clean up resources."""
-        self._ended = True
-        self._cleanup_failed = False
+        # Another client can still be polling this session after the
+        # manager has claimed it. A Windows stop can take time or fail.
+        if sys.platform == "win32" and self.proc is not None:
+            self._cleanup = "stopping"
+        else:
+            self._ended = True
         if self.dap:
             with suppress(Exception):
                 self.dap.disconnect()
@@ -371,8 +376,10 @@ class DebugSession:
                 try:
                     self.proc.terminate()
                 except OSError:
-                    self._cleanup_failed = True
+                    self._cleanup = "failed"
                     raise
+                self._ended = True
+                self._cleanup = None
                 return
             with suppress(Exception):
                 self.proc.terminate()
@@ -424,17 +431,11 @@ class DebugSession:
                 if cancel.is_set() or (timeout > 0 and time.monotonic() >= deadline):
                     break
                 stop = self._poll_stop()
-            except ConnectionError:
-                # debugpy closes the connection when the program ends.
-                if self.proc is None or self.proc.poll() is None:
-                    raise
-                self._ended = True
-                stop = None
             finally:
                 self._dap_lock.release()
             if stop is not None:
                 return stop
-            if self._ended:
+            if self._ended and self._cleanup is None:
                 return {"status": "exited", "return_code": self._return_code_after_end()}
             remaining = deadline - time.monotonic()
             # Shorten the last few sleeps so even a short wait can poll
@@ -445,11 +446,25 @@ class DebugSession:
 
     def _poll_stop(self) -> dict[str, Any] | None:
         """Collect one pending stop under the DAP lock, without waiting for a new one."""
-        if self._cleanup_failed:
+        if self._cleanup == "stopping":
+            return None
+        if self._cleanup == "failed":
             raise RuntimeError("Session cleanup failed. Retry terminate_session with the same ID.")
         if self._ended or (self.proc is not None and self.proc.poll() is not None):
             self._ended = True
             return None
+        try:
+            return self._poll_dap_stop()
+        except ConnectionError:
+            # Termination can disconnect DAP before the job has stopped.
+            if self._cleanup is not None:
+                return None
+            if self.proc is None or self.proc.poll() is None:
+                raise
+            self._ended = True
+            return None
+
+    def _poll_dap_stop(self) -> dict[str, Any] | None:
         dap = self._require_dap()
         event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=0)
         if dap.execution_state == "disconnected":
@@ -916,8 +931,10 @@ class DebugSession:
     def _status_snapshot(self, *, frames: bool) -> tuple[dict[str, Any], bool]:
         # A failed stop has disconnected DAP. Even if the launcher has
         # exited, its job may still need cleanup by a reconnecting client.
-        if self._cleanup_failed:
-            return {"status": "disconnected"}, self.proc is not None and self.proc.poll() is None
+        cleanup = self._cleanup
+        if cleanup is not None:
+            state = "busy" if cleanup == "stopping" else "disconnected"
+            return {"status": state}, self.proc is not None and self.proc.poll() is None
         # Poll before checking the launcher so we can still learn its PID.
         status = self._execution_status(frames=frames)
         alive = self.proc is not None and self.proc.poll() is None
@@ -927,7 +944,7 @@ class DebugSession:
 
     def summary(self, *, include_exited: bool = False) -> dict[str, Any] | None:
         """Identify a program without exposing launch options or output."""
-        if self._ended and not self._cleanup_failed and not include_exited:
+        if self._ended and self._cleanup is None and not include_exited:
             return None
         status, _ = self._status_snapshot(frames=False)
         state = status["status"]

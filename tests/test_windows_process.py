@@ -280,15 +280,30 @@ def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monk
     with _watch(tmp_path / "child.pid") as child:
         with monkeypatch.context() as patch:
 
+            stopping = threading.Event()
+            release = threading.Event()
+
             def denied(*_args):
+                stopping.set()
+                assert release.wait(10)
                 ct.set_last_error(5)
                 return 0
 
             # Keep the launcher alive even if DAP would have stopped it.
             patch.setattr(session.dap, "disconnect", lambda: None)
             patch.setattr(win, "_end_job", denied)
-            with pytest.raises(PermissionError):
-                manager.terminate_session(session.session_id)
+            with ThreadPoolExecutor() as pool:
+                removal = pool.submit(manager.terminate_session, session.session_id)
+                try:
+                    assert stopping.wait(5)
+                    # A client that already holds the session must not see
+                    # an exit while the outcome of termination is unknown.
+                    assert session.wait_for_stopped(timeout=0) == {"status": "timeout"}
+                    assert session.get_status()["status"] == "busy"
+                finally:
+                    release.set()
+                with pytest.raises(PermissionError):
+                    removal.result(timeout=5)
             assert manager.get_session(session.session_id) is session
             [visible] = manager.list_sessions()
             assert visible["session_id"] == session.session_id
@@ -313,7 +328,8 @@ def test_shutdown_closes_failed_job_and_stops_next_session(manager, tmp_path: Pa
     first = _launch_family(manager, one)
     second = _launch_family(manager, two)
 
-    assert first.proc is not None and second.proc is not None
+    assert first.proc is not None
+    assert second.proc is not None
 
     def fail_stop():
         raise OSError("injected stop failure")
