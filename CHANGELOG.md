@@ -9,6 +9,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 ### Windows process cleanup
 
 - **Changed.** `terminate_session` now ends the entire local process tree on Windows, including children of a program that has exited. Start long-lived services separately. A failed cleanup leaves the session available for another attempt. Environment checks also clean up their descendants.
+- **Changed.** On Windows the server connects the program's standard input to `NUL`, so reads return EOF. Console programs start without a console window and do not receive Ctrl+C directly from the server's terminal. POSIX launches still inherit standard input.
 
 ### Debugger tools
 
