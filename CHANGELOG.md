@@ -6,10 +6,11 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
-### Windows process cleanup
+### Windows launches and cleanup
 
 - **Changed.** `terminate_session` now ends the entire local process tree on Windows, including children of a program that has exited. Start long-lived services separately. A failed cleanup leaves the session available for another attempt. Environment checks also clean up their descendants.
 - **Changed.** On Windows the server connects the program's standard input to `NUL`, so reads return EOF. Console programs start without a console window and do not receive Ctrl+C directly from the server's terminal. POSIX launches still inherit standard input.
+- **Fixed.** On Windows, `env` overrides `env_file` and both override inherited values even when variable names differ in case. With `runner=[]`, a `Path` override now takes precedence over an inherited `PATH` when locating Python. Empty variable names in `env` are rejected.
 
 ### Debugger tools
 
