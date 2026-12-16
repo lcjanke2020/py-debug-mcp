@@ -463,7 +463,8 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 ## Tested Platforms
 
 - **Ubuntu Linux** (aarch64): confirmed working (on x86_64, GitHub Actions CI runs the test suite, including a smoke test against a real `debugpy` session)
-- macOS and Windows run the saved breakpoint storage and project identity tests in CI. The full debugger suite runs on Linux.
+- **Windows** CI runs the full suite with platform-specific skips. The project replacement test is temporarily skipped because a session can leave the project directory locked.
+- **macOS** CI runs the saved breakpoint, project identity, launch probe, shutdown and output tests.
 
 ## License
 
