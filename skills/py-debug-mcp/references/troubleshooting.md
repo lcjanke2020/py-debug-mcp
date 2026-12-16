@@ -103,8 +103,10 @@ the server lost its connection to debugpy. Reconnecting the MCP client
 cannot restore that connection.
 
 If a `debugpy` subprocess crashes or becomes unresponsive, call
-`terminate_session` to clean up, then create a fresh session. If that
-fails, restart the server.
+`terminate_session` to clean up, then create a fresh session. On Windows,
+if cleanup fails, retry `terminate_session` with the same session ID. You
+can find it in `list_sessions` as `"disconnected"` even if the launcher
+has exited. If cleanup still fails, restart the server.
 
 ## MCP tools fail after server restart
 
