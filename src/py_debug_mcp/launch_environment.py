@@ -93,6 +93,41 @@ def process_exited(process: subprocess.Popen[bytes]) -> bool:
     return process.poll() is not None
 
 
+def _group_is_idle(group: int, timeout: float) -> bool:
+    """killpg(group, 0) can succeed for the zombie leader alone."""
+    listing = subprocess.run(
+        ["ps", "-A", "-o", "pgid=,stat="],
+        env={"PATH": os.defpath, "LC_ALL": "C"},
+        capture_output=True,
+        timeout=timeout,
+        check=True,
+    )
+    group_id = str(group).encode()
+    for row in listing.stdout.splitlines():
+        fields = row.split()
+        if len(fields) == 2 and fields[0] == group_id and not fields[1].startswith(b"Z"):
+            return False
+    return True
+
+
+def _wait_for_group(process: subprocess.Popen[bytes], grace: float) -> None:
+    """Allow descendants to finish even if their leader exits first."""
+    deadline = time.monotonic() + grace
+    if (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")) or sys.platform == "darwin":
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not process_exited(process):
+                time.sleep(min(0.02, remaining))
+                continue
+            try:
+                if _group_is_idle(process.pid, remaining):
+                    return
+            except OSError, subprocess.SubprocessError:
+                break
+            time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    # Without a reliable liveness check, allow the whole grace period.
+    time.sleep(max(0, deadline - time.monotonic()))
+
+
 def stop_process_group(process: subprocess.Popen[bytes], *, grace: float = 1) -> None:
     """Stop an unreaped probe or launch, including the runner's children."""
     if os.name == "posix":
@@ -112,14 +147,7 @@ def stop_process_group(process: subprocess.Popen[bytes], *, grace: float = 1) ->
                 if process.returncode is None:
                     raise
                 return
-            if (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")) or sys.platform == "darwin":
-                deadline = time.monotonic() + grace
-                while time.monotonic() < deadline:
-                    if process_exited(process):
-                        break
-                    time.sleep(0.02)
-            else:
-                time.sleep(grace)
+            _wait_for_group(process, grace)
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except PermissionError:
