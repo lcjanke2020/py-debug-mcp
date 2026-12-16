@@ -47,7 +47,7 @@ class TestStartupFailureCleanup:
         ):
             manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
 
-        dap.disconnect.assert_called_once_with()
+        dap.disconnect.assert_called_once()
         child.terminate.assert_called_once_with()
 
     def test_failed_session_is_not_registered(self) -> None:

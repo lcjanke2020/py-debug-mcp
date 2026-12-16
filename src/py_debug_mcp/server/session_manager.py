@@ -361,9 +361,22 @@ class DebugSession:
         self._inspector = PageInspector(dap)
 
     def _disconnect_dap(self) -> None:
-        if self.dap:
-            with suppress(Exception):
+        if self.dap is None:
+            return
+        with suppress(Exception):
+            if sys.platform != "win32":
                 self.dap.disconnect()
+                return
+            # Don't spend the job's exit deadline on a blocked write.
+            # A concurrent reader can reset the socket timeout, so skip
+            # the request entirely if the connection is already in use.
+            if not self._dap_lock.acquire(blocking=False):
+                self.dap.disconnect(notify=False)
+                return
+            try:
+                self.dap.disconnect(timeout=0)
+            finally:
+                self._dap_lock.release()
 
     def terminate(self) -> None:
         """Terminate the debug session and clean up resources."""

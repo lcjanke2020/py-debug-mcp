@@ -6,9 +6,10 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -215,6 +216,29 @@ def test_probe_reports_cleanup_failure_without_masking_primary_error(monkeypatch
     assert "cleanup denied" in caplog.text
 
 
+@pytest.mark.parametrize("busy", [False, True])
+def test_stalled_disconnect_does_not_delay_job_stop(manager, tmp_path: Path, busy: bool) -> None:
+    project = tmp_path / "session"
+    session = _launch_family(manager, project)
+    assert session.dap is not None
+    assert session.dap.sock is not None
+    stalled = Mock()
+    stalled.sendall.side_effect = BlockingIOError
+    # Keep the real connection open while substituting a stalled socket.
+    with session.dap.sock, _watch(project / "child.pid") as child:
+        session.dap.sock = stalled
+        with session._dap_lock if busy else nullcontext():  # noqa: SLF001
+            assert manager.terminate_session(session.session_id)
+        if busy:
+            stalled.sendall.assert_not_called()
+        else:
+            stalled.settimeout.assert_called_once_with(0)
+            stalled.sendall.assert_called_once()
+        stalled.close.assert_called_once()
+        assert session.dap.sock is None
+        assert _gone(child)
+
+
 def test_capture_precedes_debugger_disconnect(manager, tmp_path: Path, monkeypatch) -> None:
     project = tmp_path / "session"
     session = _launch_family(manager, project)
@@ -232,11 +256,11 @@ def test_capture_precedes_debugger_disconnect(manager, tmp_path: Path, monkeypat
                 events.append("child handle")
             return handle
 
-        def disconnect():
+        def disconnect(**kwargs):
             # A real disconnect can make a child disappear from the job
             # before its process handle signals.
             events.append("disconnect")
-            original_disconnect()
+            original_disconnect(**kwargs)
 
         monkeypatch.setattr(win, "_open", record_open)
         monkeypatch.setattr(session.dap, "disconnect", disconnect)
@@ -346,7 +370,7 @@ def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monk
                 return 0
 
             # Keep the launcher alive even if DAP would have stopped it.
-            patch.setattr(session.dap, "disconnect", lambda: None)
+            patch.setattr(session.dap, "disconnect", lambda **_kwargs: None)
             patch.setattr(win, "_end_job", denied)
             with ThreadPoolExecutor() as pool:
                 removal = pool.submit(manager.terminate_session, session.session_id)
