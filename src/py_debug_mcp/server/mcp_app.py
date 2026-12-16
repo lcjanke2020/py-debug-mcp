@@ -65,16 +65,21 @@ class _SingleSseResponse:
         # FastMCP 1.x streams directly through ASGI, then returns a blank
         # Starlette Response. On shutdown the client can still be connected
         # when Starlette tries to send that second response.
+        started = False
         complete = False
         duplicate = False
 
         async def send_once(message: Message) -> None:
-            nonlocal complete, duplicate
-            if complete and message["type"] == "http.response.start" and message["status"] == 200 and message.get("headers") == [(b"content-length", b"0")]:
-                duplicate = True
-                return
-            if message["type"] == "http.response.body" and not message.get("more_body"):
-                if duplicate and not message.get("body"):
+            nonlocal started, complete, duplicate
+            if message["type"] == "http.response.start":
+                if started and message["status"] == 200 and message.get("headers") == [(b"content-length", b"0")]:
+                    duplicate = True
+                    return
+                started = True
+            elif message["type"] == "http.response.body" and not message.get("more_body"):
+                # Older SSE transports leave the stream open on shutdown.
+                # In that case the empty body finishes the first response.
+                if complete and duplicate and not message.get("body"):
                     return
                 complete = True
             await send(message)

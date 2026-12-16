@@ -23,6 +23,8 @@ dependencies = [
     "mcp>=1.27,<2",
     "pydantic>=2.10,<3",
     "python-dotenv>=1.0,<2",
+    # The 3.0 series can miss shutdown signals with an SSE client connected.
+    "sse-starlette!=3.0.*",
 ]
 
 [project.urls]

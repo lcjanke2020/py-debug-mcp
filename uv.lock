@@ -359,6 +359,7 @@ dependencies = [
     { name = "mcp" },
     { name = "pydantic" },
     { name = "python-dotenv" },
+    { name = "sse-starlette" },
 ]
 
 [package.dev-dependencies]
@@ -375,6 +376,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=1.27,<2" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "python-dotenv", specifier = ">=1.0,<2" },
+    { name = "sse-starlette", specifier = "!=3.0.*" },
 ]
 
 [package.metadata.requires-dev]

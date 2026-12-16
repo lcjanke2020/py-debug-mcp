@@ -26,9 +26,11 @@ from py_debug_mcp.server.mcp_app import _SingleSseResponse, create_mcp_server, r
 
 
 @pytest.mark.asyncio
-async def test_mounted_sse_stream_sends_only_one_response() -> None:
+@pytest.mark.parametrize("finished", [True, False])
+async def test_mounted_sse_stream_sends_only_one_response(finished: bool) -> None:
     async def stream_then_return(scope, receive, send):
-        await Response("event: close\n\n", media_type="text/event-stream")(scope, receive, send)
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        await send({"type": "http.response.body", "body": b"event: close\n\n", "more_body": not finished})
         await Response()(scope, receive, send)
 
     app = Starlette(routes=[Mount("/debug", app=_SingleSseResponse(stream_then_return, "/sse"))])
