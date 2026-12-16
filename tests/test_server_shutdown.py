@@ -30,7 +30,7 @@ from tests.server_process import running_server, wait_until
 if TYPE_CHECKING:
     from pathlib import Path
 
-requires_posix_signals = pytest.mark.skipif(sys.platform == "win32", reason="server shutdown via POSIX signals")
+requires_posix_signals = pytest.mark.skipif(os.name != "posix", reason="server shutdown via POSIX signals")
 
 DEBUGGEE = """\
 import os
@@ -378,7 +378,7 @@ class TestWithoutAServerProcess:
         assert created == []
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@requires_posix_signals
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 async def test_shutdown_finishes_the_sse_response_once(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
