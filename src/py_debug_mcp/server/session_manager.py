@@ -360,27 +360,32 @@ class DebugSession:
         dap.configuration_done()
         self._inspector = PageInspector(dap)
 
-    def terminate(self) -> None:
-        """Terminate the debug session and clean up resources."""
-        # Another client can still be polling this session after the
-        # manager has claimed it. A Windows stop can take time or fail.
-        if sys.platform == "win32" and self.proc is not None:
-            self._cleanup = "stopping"
-        else:
-            self._ended = True
+    def _disconnect_dap(self) -> None:
         if self.dap:
             with suppress(Exception):
                 self.dap.disconnect()
-        if self.proc:
-            if sys.platform == "win32":
+
+    def terminate(self) -> None:
+        """Terminate the debug session and clean up resources."""
+        if sys.platform == "win32" and self.proc is not None:
+            self._cleanup = "stopping"
+            try:
+                # Disconnect requests debuggee termination. Capture the
+                # job first, while the children are still observable.
                 try:
-                    self.proc.terminate()
-                except OSError:
-                    self._cleanup = "failed"
-                    raise
-                self._ended = True
-                self._cleanup = None
-                return
+                    self.proc.prepare_stop()
+                finally:
+                    self._disconnect_dap()
+                self.proc.terminate()
+            except OSError:
+                self._cleanup = "failed"
+                raise
+            self._ended = True
+            self._cleanup = None
+            return
+        self._ended = True
+        self._disconnect_dap()
+        if self.proc:
             with suppress(Exception):
                 self.proc.terminate()
                 try:

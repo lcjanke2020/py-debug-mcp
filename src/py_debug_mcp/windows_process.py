@@ -233,7 +233,9 @@ class WindowsProcess:
         self.returncode: int | None = None
         self._stop_lock = Lock()
         self._pending: dict[int, int] = {}
-        self._unverified: set[int] = set()
+        self._unverified: set[int] | None = None
+        self._snapshot_lost = False
+        self._stop_deadline: float | None = None
         with ExitStack() as resources, ExitStack() as child:
             stdin = child.enter_context(open(os.devnull, "rb"))
             streams = [msvcrt.get_osfhandle(stdin.fileno())]
@@ -278,11 +280,16 @@ class WindowsProcess:
         return self.returncode
 
     def _track_members(self, deadline: float) -> None:
-        # Remember the entire snapshot before opening any handles. A failed
-        # attempt can leave the job empty before those processes signal.
-        self._unverified.update(_members(self._job, deadline))
-        self._unverified.discard(self.pid)
-        self._unverified.difference_update(self._pending)
+        if self._snapshot_lost:
+            raise OSError(
+                "Windows cannot verify child exits because the original process list was unavailable. Finish other sessions, then restart the server."
+            )
+        if self._unverified is None:
+            # Freeze membership before DAP can tell the program to exit.
+            # After a forced stop, a fresh list could already be empty.
+            _limits(self._job, stopping=True)
+            self._unverified = set(_members(self._job, deadline))
+            self._unverified.discard(self.pid)
         for pid in tuple(self._unverified):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Could not collect Windows process handles during job cleanup")
@@ -307,23 +314,36 @@ class WindowsProcess:
         else:
             _close(handle)
 
+    def _prepare_stop(self) -> float:
+        deadline = time.monotonic() + 5
+        try:
+            self._track_members(deadline)
+        except OSError as error:
+            # Still request termination. With a complete snapshot we can
+            # retry missing handles. Without one, the original set of
+            # children cannot be reconstructed after the stop request.
+            if self._unverified is None:
+                self._snapshot_lost = True
+            if not _end_job(self._job, 1):
+                error.add_note(f"Stopping the job also failed: {ct.WinError(ct.get_last_error())}")
+            raise
+        return deadline
+
+    def prepare_stop(self) -> None:
+        """Capture child handles before disconnecting the debugger."""
+        with self._stop_lock:
+            if self._job:
+                self._stop_deadline = self._prepare_stop()
+
     def terminate(self) -> None:
         with self._stop_lock:
             if not self._job:
                 return
-            deadline = time.monotonic() + 5
+            # Probes have no DAP connection and enter here directly.
+            deadline = self._stop_deadline or self._prepare_stop()
+            self._stop_deadline = None
             with suppress(subprocess.TimeoutExpired):
-                self.wait(timeout=0.1)
-            try:
-                _limits(self._job, stopping=True)
-                self._track_members(deadline)
-            except OSError as error:
-                # A denied handle or enumeration timeout prevents verification,
-                # but must not leave the other members running. Keep the job
-                # and any handles already collected for a retry.
-                if not _end_job(self._job, 1):
-                    error.add_note(f"Stopping the job also failed: {ct.WinError(ct.get_last_error())}")
-                raise
+                self.wait(timeout=max(0, min(0.1, deadline - time.monotonic())))
             _check(_end_job(self._job, 1))
             # The job can report zero active members before their handles
             # signal. Keep the handles for another attempt on timeout.
@@ -340,4 +360,4 @@ class WindowsProcess:
         self._job_handles.close()
         self._job = 0
         self._pending.clear()
-        self._unverified.clear()
+        self._unverified = None

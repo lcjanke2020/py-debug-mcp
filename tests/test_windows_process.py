@@ -215,6 +215,58 @@ def test_probe_reports_cleanup_failure_without_masking_primary_error(monkeypatch
     assert "cleanup denied" in caplog.text
 
 
+def test_capture_precedes_debugger_disconnect(manager, tmp_path: Path, monkeypatch) -> None:
+    project = tmp_path / "session"
+    session = _launch_family(manager, project)
+    child_pid = project / "child.pid"
+    with _watch(child_pid) as child:
+        pid = int(child_pid.read_text())
+        events = []
+        original = win._open  # noqa: SLF001
+        original_disconnect = session.dap.disconnect
+
+        def record_open(access, inherit, target):
+            handle = original(access, inherit, target)
+            if target == pid and handle:
+                events.append("child handle")
+            return handle
+
+        def disconnect():
+            # A real disconnect can make a child disappear from the job
+            # before its process handle signals.
+            events.append("disconnect")
+            original_disconnect()
+
+        monkeypatch.setattr(win, "_open", record_open)
+        monkeypatch.setattr(session.dap, "disconnect", disconnect)
+        assert manager.terminate_session(session.session_id)
+        assert events == ["child handle", "disconnect"]
+        assert _gone(child)
+
+
+@pytest.mark.parametrize("failure", ["_limits", "_members"])
+def test_failed_snapshot_cannot_be_verified_by_empty_retry(manager, tmp_path: Path, monkeypatch, failure) -> None:
+    project = tmp_path / "session"
+    session = _launch_family(manager, project)
+
+    def deny_snapshot(*_args, **_kwargs):
+        raise PermissionError("snapshot denied")
+
+    with _watch(project / "child.pid") as child:
+        with monkeypatch.context() as patch:
+            patch.setattr(win, failure, deny_snapshot)
+            with pytest.raises(PermissionError, match="snapshot denied"):
+                manager.terminate_session(session.session_id)
+        assert _gone(child, 5)
+        session.proc.wait(timeout=5)
+        # Even though the test holds the child's handle, the server never
+        # had its PID and cannot verify the exit on its own.
+        with pytest.raises(OSError, match=r"cannot verify.*restart"):
+            manager.terminate_session(session.session_id)
+        assert manager.get_session(session.session_id) is session
+        assert manager.list_sessions()[0]["status"] == "disconnected"
+
+
 def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
     session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
