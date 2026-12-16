@@ -170,7 +170,7 @@ os._exit(42)
             stop.touch()
 
 
-def test_cleanup_failure_preserves_startup_error(manager, tmp_path: Path, monkeypatch) -> None:
+def test_cleanup_failure_preserves_startup_error(manager, tmp_path: Path, monkeypatch, caplog) -> None:
     def fail_connect(_session):
         raise RuntimeError("debugger connection failed")
 
@@ -182,11 +182,13 @@ def test_cleanup_failure_preserves_startup_error(manager, tmp_path: Path, monkey
     with pytest.raises(RuntimeError, match="debugger connection failed") as raised:
         manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
     assert "cleanup timed out" in raised.value.__notes__[0]
+    assert "cleanup timed out" in caplog.text
+    assert "debugger connection failed" not in caplog.text
     assert manager.list_sessions(include_exited=True) == []
 
 
 @pytest.mark.parametrize("failure", ["timeout", "cancel", "none"])
-def test_probe_reports_cleanup_failure_without_masking_primary_error(monkeypatch, failure) -> None:
+def test_probe_reports_cleanup_failure_without_masking_primary_error(monkeypatch, failure, caplog) -> None:
     event = threading.Event()
     start = LaunchEnvironment.start
 
@@ -210,6 +212,7 @@ def test_probe_reports_cleanup_failure_without_masking_primary_error(monkeypatch
     with pytest.raises(expected, match="connect_timeout" if failure == "timeout" else "cancelled") as raised:
         launch.check(timeout=0 if failure == "timeout" else 10, cancel=event)
     assert "cleanup denied" in raised.value.__notes__[0]
+    assert "cleanup denied" in caplog.text
 
 
 def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatch) -> None:

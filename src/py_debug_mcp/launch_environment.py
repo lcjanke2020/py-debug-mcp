@@ -1,6 +1,7 @@
 """Select Python and the debugger separately for each launch."""
 
 import json
+import logging
 import os
 import shutil
 import signal
@@ -17,6 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from py_debug_mcp.process_output import OUTPUT_TAIL_BYTES, OutputTail, start_pipe_drain
 
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -319,6 +322,8 @@ def cleanup_after_error(error: BaseException, cleanup: Callable[[], None]) -> No
     try:
         cleanup()
     except (OSError, RuntimeError) as secondary:
+        # MCP returns the original message without Python's exception notes.
+        logger.warning("Process cleanup also failed: %r", secondary)
         error.add_note(f"Process cleanup also failed: {secondary!r}")
 
 
