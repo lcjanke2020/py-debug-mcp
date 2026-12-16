@@ -67,9 +67,13 @@ def running_server(directory: Path, *, start_new_session: bool = False) -> Itera
     """
     port = free_port()
     log = directory / "server.log"
+    bootstrap = "from py_debug_mcp.entry import main_server; main_server()"
+    if start_new_session and sys.platform != "win32":
+        # Simulate a foreground job even when pytest was started by nohup.
+        bootstrap = "import signal; signal.signal(signal.SIGHUP, signal.SIG_DFL); " + bootstrap
     with log.open("wb") as output:
         proc = subprocess.Popen(
-            [sys.executable, "-c", "from py_debug_mcp.entry import main_server; main_server()", "--port", str(port)],
+            [sys.executable, "-c", bootstrap, "--port", str(port)],
             cwd=directory,
             stdout=output,
             stderr=subprocess.STDOUT,
