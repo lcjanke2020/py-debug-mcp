@@ -218,6 +218,7 @@ def test_probe_reports_cleanup_failure_without_masking_primary_error(monkeypatch
 def test_capture_precedes_debugger_disconnect(manager, tmp_path: Path, monkeypatch) -> None:
     project = tmp_path / "session"
     session = _launch_family(manager, project)
+    assert session.dap is not None
     child_pid = project / "child.pid"
     with _watch(child_pid) as child:
         pid = int(child_pid.read_text())
@@ -248,6 +249,7 @@ def test_capture_precedes_debugger_disconnect(manager, tmp_path: Path, monkeypat
 def test_failed_snapshot_cannot_be_verified_by_empty_retry(manager, tmp_path: Path, monkeypatch, failure) -> None:
     project = tmp_path / "session"
     session = _launch_family(manager, project)
+    assert session.proc is not None
 
     def deny_snapshot(*_args, **_kwargs):
         raise PermissionError("snapshot denied")
