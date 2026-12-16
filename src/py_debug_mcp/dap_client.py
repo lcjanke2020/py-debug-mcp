@@ -48,10 +48,12 @@ _HIDDEN_OUTPUT_CATEGORIES = frozenset({"telemetry"})
 # Get the exact frame from pydevd's evaluator, including for callers and
 # recursive calls. For a nested write pydevd reuses the original target
 # expression inside _ObjectVariable.change_variable instead.
-FRAME_BUILTINS = "(_ for _ in ()).gi_frame.f_builtins"
+# A local named __builtins__ can also replace the evaluator's builtins.
+# In that case use the builtins of pydevd's injected globals function.
+_FRAME_IMPORT = "(lambda b: b['__import__'] if b and '__import__' in b else globals.__builtins__['__import__'])((lambda: None).__builtins__)"
 EVALUATED_FRAME = (
-    f"(f.f_locals['frame'] for f, _ in {FRAME_BUILTINS}['__import__']('traceback').walk_stack("
-    f"{FRAME_BUILTINS}['__import__']('sys')._getframe()) "
+    f"(f.f_locals['frame'] for f, _ in {_FRAME_IMPORT}('traceback').walk_stack("
+    f"{_FRAME_IMPORT}('sys')._getframe()) "
     "if (f.f_globals.get('__name__'), f.f_code.co_name) in ("
     "('_pydevd_bundle.pydevd_vars', 'evaluate_expression'), "
     "('_pydevd_bundle.pydevd_suspended_frames', 'change_variable'))).__next__()"
@@ -538,7 +540,7 @@ class DAPClient:
             # those parentheses cannot turn e.g. "2) + (3" into valid code.
             # Functions created by the expression must retain the program's
             # live globals rather than debugpy's snapshot of this stop.
-            rhs = f"(lambda f: {FRAME_BUILTINS}['eval']({value!r}, f.f_globals, f.f_locals))({EVALUATED_FRAME})"
+            rhs = f"(lambda f: f.f_builtins['eval']({value!r}, f.f_globals, f.f_locals))({EVALUATED_FRAME})"
             seq = self.send_request("setExpression", {"frameId": frame_id, "expression": target, "value": rhs})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
