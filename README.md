@@ -225,7 +225,7 @@ Use `continue_execution` with `state["thread_id"]` when ready. Discard old frame
 | `"disconnected"` | The server lost its connection to debugpy. Use `terminate_session` to clean up the process. |
 | `"exited"` | Read the output by ID and call `terminate_session` to remove the session. |
 
-If the program finished while you were away, call `list_sessions(include_exited=True)` to recover its ID. By default, the list shows only live programs. Once you call `terminate_session`, the entry and its output are gone.
+If the program finished while you were away, call `list_sessions(include_exited=True)` to recover its ID. By default, the list shows live programs and sessions that still need cleanup after a failed Windows stop. Those sessions appear as `"disconnected"` even if the launcher has exited. Retry `terminate_session` with the same ID. Successful removal discards the entry and its output.
 
 All clients connected to the server can discover and control the same programs. Keep the endpoint private. Reconnecting never starts a second program or resumes one. Stopping the service ends its sessions. After a restart you need a new launch.
 

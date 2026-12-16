@@ -251,6 +251,7 @@ class DebugSession:
         # waits answer at once instead of listening for a stop that
         # cannot come.
         self._ended = False
+        self._cleanup_failed = False
 
         try:
             self._launch()
@@ -363,12 +364,17 @@ class DebugSession:
     def terminate(self) -> None:
         """Terminate the debug session and clean up resources."""
         self._ended = True
+        self._cleanup_failed = False
         if self.dap:
             with suppress(Exception):
                 self.dap.disconnect()
         if self.proc:
             if sys.platform == "win32":
-                self.proc.terminate()
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    self._cleanup_failed = True
+                    raise
                 return
             with suppress(Exception):
                 self.proc.terminate()
@@ -441,6 +447,8 @@ class DebugSession:
 
     def _poll_stop(self) -> dict[str, Any] | None:
         """Collect one pending stop under the DAP lock, without waiting for a new one."""
+        if self._cleanup_failed:
+            raise RuntimeError("Session cleanup failed. Retry terminate_session with the same ID.")
         if self._ended or (self.proc is not None and self.proc.poll() is not None):
             self._ended = True
             return None
@@ -907,15 +915,24 @@ class DebugSession:
         finally:
             self._dap_lock.release()
 
+    def _status_snapshot(self, *, frames: bool) -> tuple[dict[str, Any], bool]:
+        # A failed stop has disconnected DAP. Even if the launcher has
+        # exited, its job may still need cleanup by a reconnecting client.
+        if self._cleanup_failed:
+            return {"status": "disconnected"}, self.proc is not None and self.proc.poll() is None
+        # Poll before checking the launcher so we can still learn its PID.
+        status = self._execution_status(frames=frames)
+        alive = self.proc is not None and self.proc.poll() is None
+        if not alive or self._ended:
+            status = {"status": "exited"}
+        return status, alive
+
     def summary(self, *, include_exited: bool = False) -> dict[str, Any] | None:
         """Identify a program without exposing launch options or output."""
-        if self._ended and not include_exited:
+        if self._ended and not self._cleanup_failed and not include_exited:
             return None
-        # An unattended process can finish before anyone reads the DAP
-        # process event carrying its PID. Poll even for those results.
-        state = self._execution_status(frames=False)["status"]
-        if self._ended or self.proc is None or self.proc.poll() is not None:
-            state = "exited"
+        status, _ = self._status_snapshot(frames=False)
+        state = status["status"]
         if state == "exited" and not include_exited:
             return None
         selection = self._selection
@@ -932,10 +949,7 @@ class DebugSession:
 
     def get_status(self) -> dict[str, Any]:
         """Get the current execution state, subprocess health and output."""
-        status: dict[str, Any] = self._execution_status(frames=True)
-        alive = self.proc is not None and self.proc.poll() is None
-        if not alive or self._ended:
-            status = {"status": "exited"}
+        status, alive = self._status_snapshot(frames=True)
         status.update(alive=alive, session_id=self.session_id)
         if not alive and self.proc:
             status["return_code"] = self.proc.returncode

@@ -190,6 +190,9 @@ def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatc
                 manager.terminate_session(session.session_id)
             assert manager.get_session(session.session_id) is session
             assert _gone(child, 3)
+            session.proc.wait(timeout=5)
+            assert manager.list_sessions()[0]["status"] == "disconnected"
+            assert session.get_status()["alive"] is False
         assert manager.terminate_session(session.session_id)
         tmp_path.rename(tmp_path.with_name("released"))
 
@@ -232,10 +235,20 @@ def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monk
                 ct.set_last_error(5)
                 return 0
 
+            # Keep the launcher alive even if DAP would have stopped it.
+            patch.setattr(session.dap, "disconnect", lambda: None)
             patch.setattr(win, "_end_job", denied)
             with pytest.raises(PermissionError):
                 manager.terminate_session(session.session_id)
             assert manager.get_session(session.session_id) is session
+            [visible] = manager.list_sessions()
+            assert visible["session_id"] == session.session_id
+            assert visible["status"] == "disconnected"
+            status = session.get_status()
+            assert status["status"] == "disconnected"
+            assert status["alive"] is True
+            with pytest.raises(RuntimeError, match="Retry terminate_session"):
+                session.wait_for_stopped(timeout=0)
         manager.terminate_session(session.session_id)
         assert _gone(child)
 
