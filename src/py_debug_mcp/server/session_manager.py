@@ -17,7 +17,7 @@ from typing import Any, TYPE_CHECKING
 
 from dotenv import dotenv_values
 
-from py_debug_mcp.dap_client import DAPClient, EVALUATED_FRAME
+from py_debug_mcp.dap_client import DAPClient, EVALUATOR
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
@@ -130,7 +130,7 @@ def _check_goto(dap: DAPClient, thread_id: int) -> None:
     top = frames[0]
     probe = (
         f"(lambda ns: (ns['__builtins__']['exec']({_GOTO_CHECK!r}, ns), ns['blocked'])[1])"
-        f"((lambda f: {{'frame': f, '__builtins__': f.f_builtins}})({EVALUATED_FRAME}))"
+        f"((lambda p: {{'frame': p.f_locals['frame'], '__builtins__': p.f_builtins}})({EVALUATOR}))"
     )
     blocked = dap.evaluate(probe, top["id"])["body"]["result"]
     if blocked == "True":

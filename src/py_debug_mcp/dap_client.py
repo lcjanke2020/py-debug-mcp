@@ -43,20 +43,19 @@ _OUTPUT_EVENT = "output"
 # Output categories that carry no text for the user.
 _HIDDEN_OUTPUT_CATEGORIES = frozenset({"telemetry"})
 
-# debugpy evaluates with a copy of the selected frame's globals overlaid
-# with its locals. Its injected globals() helper can itself be shadowed.
-# Get the exact frame from pydevd's evaluator, including for callers and
-# recursive calls. For a nested write pydevd reuses the original target
-# expression inside _ObjectVariable.change_variable instead.
-# A local named __builtins__ can also replace the evaluator's builtins.
-# In that case use the builtins of pydevd's injected globals function.
-_FRAME_IMPORT = "(lambda b: b['__import__'] if b and '__import__' in b else globals.__builtins__['__import__'])((lambda: None).__builtins__)"
-EVALUATED_FRAME = (
-    f"(f.f_locals['frame'] for f, _ in {_FRAME_IMPORT}('traceback').walk_stack("
-    f"{_FRAME_IMPORT}('sys')._getframe()) "
-    "if (f.f_globals.get('__name__'), f.f_code.co_name) in ("
+# These expressions run in the target. debugpy overlays the paused
+# frame's locals on its globals, so even __builtins__ and globals can
+# be program variables. Get the caller of a running generator without
+# importing or resolving a single name from that namespace.
+_CALLER = "(lambda g=None: (g := (g.gi_frame.f_back for _ in (0,))).__next__())()"
+# Find pydevd's evaluator, which holds the actual selected frame. A
+# nested write can re-evaluate the target inside change_variable.
+EVALUATOR = (
+    "(lambda find, f: find(find, f))("
+    "lambda find, f: f if (f.f_globals.get('__name__'), f.f_code.co_name) in ("
     "('_pydevd_bundle.pydevd_vars', 'evaluate_expression'), "
-    "('_pydevd_bundle.pydevd_suspended_frames', 'change_variable'))).__next__()"
+    "('_pydevd_bundle.pydevd_suspended_frames', 'change_variable')) "
+    f"else find(find, f.f_back), {_CALLER})"
 )
 _VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
 
@@ -531,7 +530,7 @@ class DAPClient:
             frame_id, kind = scope
             # Listing variables renders every sibling and hides callables
             # and classes behind synthetic groups. Test membership directly.
-            bindings = f"{EVALUATED_FRAME}.f_{kind.lower()}"
+            bindings = f"{EVALUATOR}.f_locals['frame'].f_{kind.lower()}"
             if not name.isidentifier() or keyword.iskeyword(name) or self.evaluate(f"{name!r} in {bindings}", frame_id)["body"]["result"] != "True":
                 raise RuntimeError(f"set_variable: no variable {name!r} in {kind}. Check get_variables for the exact name.")
             target = f"{bindings}[{name!r}]" if kind == "Globals" else name
@@ -540,7 +539,10 @@ class DAPClient:
             # those parentheses cannot turn e.g. "2) + (3" into valid code.
             # Functions created by the expression must retain the program's
             # live globals rather than debugpy's snapshot of this stop.
-            rhs = f"(lambda f: f.f_builtins['eval']({value!r}, f.f_globals, f.f_locals))({EVALUATED_FRAME})"
+            rhs = (
+                f"(lambda p: (lambda f: p.f_builtins['eval']({value!r}, f.f_globals, f.f_locals))"
+                f"(p.f_locals['frame']))({EVALUATOR})"
+            )
             seq = self.send_request("setExpression", {"frameId": frame_id, "expression": target, "value": rhs})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):

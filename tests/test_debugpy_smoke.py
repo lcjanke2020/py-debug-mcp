@@ -565,9 +565,10 @@ def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> 
     assert _status_after_exit(session)["stdout"].strip() == "(25, [9]) 6"
 
 
-def test_shadowed_builtins_allow_assignment_and_jump(manager, tmp_path) -> None:
+@pytest.mark.parametrize("bindings", ["__builtins__ = {}", "__builtins__, globals = {}, None", "__builtins__ = {'__import__': None}", "__builtins__ = 1"])
+def test_shadowed_builtins_allow_assignment_and_jump(manager, tmp_path, bindings) -> None:
     (tmp_path / "app.py").write_text(
-        "def run():\n    __builtins__ = {}\n    n = 42\n    n += 1\n    print(n)\nrun()\n",
+        f"def run():\n    {bindings}\n    n = 42\n    n += 1\n    print(n)\nrun()\n",
         encoding="utf-8",
     )
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
@@ -581,6 +582,27 @@ def test_shadowed_builtins_allow_assignment_and_jump(manager, tmp_path) -> None:
     session.continue_execution(stop["thread_id"])
     assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
     assert _status_after_exit(session)["stdout"].strip() == "7"
+
+
+def test_frame_with_empty_builtins_keeps_its_own_expression_namespace(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "from types import FunctionType\n"
+        "def run():\n    n = 42\n    n += 1\n    return n\n"
+        "print(FunctionType(run.__code__, {'__builtins__': {}})())\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame = stop["frame_id"]
+    assert session.set_variable(frame, "n", "43")["body"]["value"] == "43"
+    with pytest.raises(RuntimeError, match="set_variable"):
+        session.set_variable(frame, "n", "abs(-7)")
+    target = session.goto_targets(5)["body"]["targets"][0]["id"]
+    session.goto(stop["thread_id"], target)
+    assert session.wait_for_stopped(timeout=5)["line"] == 5
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "43"
 
 
 def test_set_variable_uses_real_bindings_without_rendering_other_variables(manager, tmp_path) -> None:
@@ -627,9 +649,10 @@ def test_assigned_callbacks_see_later_global_changes(manager, tmp_path) -> None:
     assert _status_after_exit(session)["stdout"].strip() == "[5]"
 
 
-def test_global_assignment_returns_a_writable_reference(manager, tmp_path) -> None:
-    (tmp_path / "app.py").write_text("items = [1]\nprint(items)\n", encoding="utf-8")
-    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+@pytest.mark.parametrize("setup", ["pass", "__builtins__ = {}"])
+def test_global_assignment_returns_a_writable_reference(manager, tmp_path, setup) -> None:
+    (tmp_path / "app.py").write_text(f"items = [1]\n{setup}\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
     stop = session.wait_for_stopped(timeout=15)
     scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
     module = next(s["variablesReference"] for s in scopes if s["name"] == "Globals")
