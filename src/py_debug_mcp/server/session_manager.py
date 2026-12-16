@@ -455,8 +455,9 @@ class DebugSession:
             return None
         try:
             return self._poll_dap_stop()
-        except ConnectionError:
-            # Termination can disconnect DAP before the job has stopped.
+        except OSError, RuntimeError:
+            # A concurrent disconnect can close the socket (OSError) or
+            # clear it before the read starts (RuntimeError).
             if self._cleanup is not None:
                 return None
             if self.proc is None or self.proc.poll() is None:

@@ -594,6 +594,23 @@ class TestWaitForStopped:
 
         assert session.wait_for_stopped(timeout=5) == {"status": "exited", "return_code": 1}
 
+    @pytest.mark.parametrize("error", [RuntimeError("Not connected — call connect() first"), OSError("closed socket")])
+    def test_disconnect_during_wait_observes_cleanup(self, session: DebugSession, dap: MagicMock, monkeypatch, error: Exception) -> None:
+        def disconnect(*_args, **_kwargs):
+            # Termination starts after the initial cleanup check.
+            monkeypatch.setattr(session, "_cleanup", "stopping")
+            raise error
+
+        dap.wait_for_any_event.side_effect = disconnect
+        assert session.wait_for_stopped(timeout=0) == {"status": "timeout"}
+
+        # An unexpected error from a live session must still reach the caller.
+        monkeypatch.setattr(session, "_cleanup", None)
+        dap.wait_for_any_event.side_effect = error
+        with pytest.raises(type(error)) as raised:
+            session.wait_for_stopped(timeout=0)
+        assert raised.value is error
+
     def test_a_closed_connection_after_exit_is_reported_as_exited(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
         dap.wait_for_any_event.side_effect = ConnectionError("DAP connection closed")
         child.poll.return_value = 0
