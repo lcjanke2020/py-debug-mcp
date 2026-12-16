@@ -226,6 +226,7 @@ class WindowsProcess:
         self.returncode: int | None = None
         self._stop_lock = Lock()
         self._pending: dict[int, int] = {}
+        self._unverified: set[int] = set()
         with ExitStack() as resources, ExitStack() as child:
             stdin = child.enter_context(open(os.devnull, "rb"))
             streams = [msvcrt.get_osfhandle(stdin.fileno())]
@@ -270,20 +271,34 @@ class WindowsProcess:
         return self.returncode
 
     def _track_members(self, deadline: float) -> None:
-        for pid in _members(self._job, deadline):
+        # Remember the entire snapshot before opening any handles. A failed
+        # attempt can leave the job empty before those processes signal.
+        self._unverified.update(_members(self._job, deadline))
+        self._unverified.discard(self.pid)
+        self._unverified.difference_update(self._pending)
+        for pid in tuple(self._unverified):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Could not collect Windows process handles during job cleanup")
-            if pid in self._pending or pid == self.pid:
-                continue
-            handle = _open(_SYNCHRONIZE | _QUERY_LIMITED_INFORMATION, 0, pid)
-            if not handle and ct.get_last_error() == _ERROR_INVALID_PARAMETER:
-                continue  # Already exited.
-            self._job_handles.callback(_close, _check(handle))
-            # A process can exit and its PID be reused before OpenProcess.
-            member = BOOL()
+            self._track_member(pid)
+            self._unverified.remove(pid)
+
+    def _track_member(self, pid: int) -> None:
+        handle = _open(_SYNCHRONIZE | _QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle and ct.get_last_error() == _ERROR_INVALID_PARAMETER:
+            return  # Already exited.
+        _check(handle)
+        # Never wait on a different process that reused this PID.
+        member = BOOL()
+        try:
             _check(_in_job(handle, self._job, ct.byref(member)))
-            if member.value:
-                self._pending[pid] = handle
+        except OSError:
+            _close(handle)
+            raise
+        if member.value:
+            self._job_handles.callback(_close, handle)
+            self._pending[pid] = handle
+        else:
+            _close(handle)
 
     def terminate(self) -> None:
         with self._stop_lock:
@@ -318,3 +333,4 @@ class WindowsProcess:
         self._job_handles.close()
         self._job = 0
         self._pending.clear()
+        self._unverified.clear()

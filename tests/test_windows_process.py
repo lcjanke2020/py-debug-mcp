@@ -235,6 +235,13 @@ def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatc
             session.proc.wait(timeout=5)
             assert manager.list_sessions()[0]["status"] == "disconnected"
             assert session.get_status()["alive"] is False
+
+            # Even an empty job cannot prove that a child whose handle we
+            # missed has signaled. Keep reporting the denial until verified.
+            patch.setattr(win, "_members", lambda *_: [])
+            with pytest.raises(PermissionError):
+                manager.terminate_session(session.session_id)
+            assert manager.get_session(session.session_id) is session
         assert manager.terminate_session(session.session_id)
         tmp_path.rename(tmp_path.with_name("released"))
 
