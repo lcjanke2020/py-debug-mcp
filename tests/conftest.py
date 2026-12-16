@@ -1,5 +1,6 @@
 """Fixtures shared by the test modules."""
 
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,6 +12,12 @@ if TYPE_CHECKING:
     import subprocess
     from collections.abc import Iterator
     from pathlib import Path
+
+
+@pytest.fixture
+def forwarding_runner() -> list[str]:
+    """Pass the command and its exit code through without shell quoting."""
+    return [sys.executable, "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"]
 
 
 @pytest.fixture

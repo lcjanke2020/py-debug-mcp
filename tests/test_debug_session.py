@@ -124,16 +124,17 @@ class TestBreakpointResults:
             {"file": app, "line": 31, "verified": True, "bound_line": 30},
         ]
 
-    def test_an_unverified_breakpoint_reports_the_debugger_message(self, session: DebugSession, dap: MagicMock) -> None:
+    def test_an_unverified_breakpoint_reports_the_debugger_message(self, session: DebugSession, dap: MagicMock, tmp_path: Path) -> None:
         dap.set_breakpoints.side_effect = None
         dap.set_breakpoints.return_value = {
             "body": {"breakpoints": [{"verified": False, "line": 1, "message": "Breakpoint in file that does not exist."}]},
         }
 
-        added = session.add_breakpoints([1], file="/no/such/file.py")
+        missing = str(tmp_path / "missing.py")
+        added = session.add_breakpoints([1], file=missing)
 
         assert added["results"] == [
-            {"file": "/no/such/file.py", "line": 1, "verified": False, "bound_line": 1, "message": "Breakpoint in file that does not exist."},
+            {"file": missing, "line": 1, "verified": False, "bound_line": 1, "message": "Breakpoint in file that does not exist."},
         ]
 
     def test_a_line_without_an_answer_is_reported_as_unverified(self, session: DebugSession, dap: MagicMock, project: Path) -> None:

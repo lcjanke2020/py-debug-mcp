@@ -6,6 +6,7 @@ the interpreter that is running the tests, so the DAP client, the process
 handling and the session manager are exercised together.
 """
 
+import os
 import sys
 import threading
 import time
@@ -273,14 +274,22 @@ def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
 def test_a_runner_that_is_slow_to_start_needs_a_matching_connect_timeout(manager, tmp_path) -> None:
     """A runner that sleeps before it starts Python stands in for a first `uv run`."""
     (tmp_path / "app.py").write_text("print('started')\n", encoding="utf-8")
-    slow_runner = ["sh", "-c", 'sleep 1.5; exec "$@"', "sh"]
+    # Run the delay in the process that receives the timeout, bypassing
+    # the Windows venv launcher. A refused connection can take two seconds
+    # on Windows. Keep the runner asleep until that first attempt returns.
+    python = str(Path(sys.base_prefix) / "python.exe") if sys.platform == "win32" else sys.executable
+    delay = "4" if sys.platform == "win32" else "1.5"
+    slow_runner = [python, "-c", "import subprocess, sys, time; time.sleep(float(sys.argv[1])); sys.exit(subprocess.call(sys.argv[2:]))", delay]
     launch = {"script": "app.py", "cwd": str(tmp_path), "breakpoint_lines": [1], "runner": slow_runner, "python_executable": sys.executable}
 
     with pytest.raises(TimeoutError, match=r"within 0\.3 s"):
         manager.create_session(**launch, connect_timeout=0.3)
 
     session = manager.create_session(**launch)
-    assert session.wait_for_stopped(timeout=30)["status"] == "stopped"
+    stop = session.wait_for_stopped(timeout=30)
+    assert stop["status"] == "stopped"
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
 
 
 def test_polling_logpoints_and_a_stop_that_was_never_collected(manager, tmp_path) -> None:
@@ -311,7 +320,7 @@ def test_polling_logpoints_and_a_stop_that_was_never_collected(manager, tmp_path
     assert (at_done["status"], at_done["reason"], at_done["line"]) == ("stopped", "breakpoint", 4)
     status = session.get_status()
     assert status["alive"] is True
-    assert status["debugger_output"] == "i=0 total=0\ni=1 total=0\ni=2 total=1\n"
+    assert status["debugger_output"] == os.linesep.join(["i=0 total=0", "i=1 total=0", "i=2 total=1", ""])
 
     # Step, look at the stack without calling wait_for_stopped, and
     # continue.  The stop of the step was never collected, and the next
@@ -322,8 +331,8 @@ def test_polling_logpoints_and_a_stop_that_was_never_collected(manager, tmp_path
     assert session.wait_for_stopped(timeout=60) == {"status": "exited", "return_code": 0}
 
     status = _status_after_exit(session)
-    assert status["stdout"] == "3\n"
-    assert status["debugger_output"].endswith("i=2 total=1\n")
+    assert status["stdout"] == f"3{os.linesep}"
+    assert status["debugger_output"].endswith(f"i=2 total=1{os.linesep}")
 
 
 def test_a_debuggee_that_runs_a_python_child_process_finishes(manager, tmp_path) -> None:
@@ -349,7 +358,7 @@ def test_a_debuggee_that_runs_a_python_child_process_finishes(manager, tmp_path)
     session.continue_execution(first["thread_id"])
 
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
-    assert _status_after_exit(session)["stdout"] == "child said 42\n"
+    assert _status_after_exit(session)["stdout"] == f"child said 42{os.linesep}"
 
 
 def test_status_polling_alone_returns_logpoint_messages(manager, tmp_path) -> None:
@@ -374,7 +383,7 @@ def test_status_polling_alone_returns_logpoint_messages(manager, tmp_path) -> No
 
     # The program is in its long sleep; the fixture ends it.
     assert status["alive"] is True
-    assert status["debugger_output"] == "value is next\n"
+    assert status["debugger_output"] == f"value is next{os.linesep}"
 
 
 def test_a_resume_while_the_program_runs_is_refused_and_the_session_stays_usable(manager, tmp_path, monkeypatch) -> None:
