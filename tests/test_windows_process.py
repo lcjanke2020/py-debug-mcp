@@ -282,7 +282,6 @@ def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monk
     session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
     with _watch(tmp_path / "child.pid") as child:
         with monkeypatch.context() as patch:
-
             stopping = threading.Event()
             release = threading.Event()
 
@@ -318,6 +317,7 @@ def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monk
                 session.wait_for_stopped(timeout=0)
         manager.terminate_session(session.session_id)
         assert _gone(child)
+        assert session.wait_for_stopped(timeout=0)["status"] == "exited"
 
 
 def _launch_family(manager: SessionManager, project: Path) -> DebugSession:

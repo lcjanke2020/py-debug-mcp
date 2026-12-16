@@ -1407,7 +1407,7 @@ class SessionManager:
         for session in sessions:
             try:
                 session.terminate()
-            except (OSError, RuntimeError):
+            except OSError, RuntimeError:
                 if sys.platform != "win32":
                     raise
                 logger.exception("Failed to stop a session during shutdown")
