@@ -19,7 +19,7 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient, EVALUATED_FRAME, FRAME_BUILTINS
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
-from py_debug_mcp.launch_environment import LaunchEnvironment, process_exited, stop_process_group
+from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 from py_debug_mcp.server.breakpoint_store import BreakpointConfig
@@ -38,9 +38,10 @@ logger = logging.getLogger(__name__)
 # runner can need a while before it starts Python at all: a first `uv run`
 # builds the environment.
 DEFAULT_CONNECT_TIMEOUT = 30.0
-# Backstop for a stuck worker. Pending launches stop retrying immediately
-# on shutdown, regardless of the caller's connect_timeout.
-SHUTDOWN_WAIT = 45.0
+# How long `SessionManager.terminate_all` waits for sessions that are still
+# being created or terminated: the default time to connect, plus room for the
+# setup after it.
+SHUTDOWN_WAIT = DEFAULT_CONNECT_TIMEOUT + 15.0
 _CONNECT_RETRY_INTERVAL = 0.25
 # After debugpy reports the end of the program, how long to wait for the
 # process itself to finish so that its exit code can be reported.
@@ -64,6 +65,7 @@ NOT_PAUSED = (
     "The program is not paused, so it cannot be resumed, stepped or moved to another line. "
     "It is running or has ended: call wait_for_stopped to find out, or pause to interrupt a running thread."
 )
+
 
 # Inspect the selected frame in a separate namespace. A global of the
 # same name must not mask an unassigned local in debugpy's merged locals.
@@ -174,7 +176,6 @@ class DebugSession:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         breakpoint_config: str | None = None,
         breakpoint_confirmation: str | None = None,
-        shutdown: threading.Event | None = None,
     ) -> None:
         if connect_timeout <= 0:
             raise ValueError("create_session: `connect_timeout` must be greater than 0")
@@ -188,7 +189,6 @@ class DebugSession:
             with suppress(OSError):
                 self._launch_directory = directory_id(config.cwd)
         self._connect_timeout = connect_timeout
-        self._shutdown = shutdown or threading.Event()
         # *test_file* holds the session's *primary file*; the attribute
         # is named after the pytest shorthand.  In script mode this is
         # the script itself; in module mode it is the source file the
@@ -201,13 +201,6 @@ class DebugSession:
         self._startup_breakpoint_results: list[dict[str, Any]] = []
 
         self.proc: subprocess.Popen[bytes] | None = None
-        # Sharing the server's terminal also shares its foreground group.
-        # Only the server operator can opt in, and we must never signal
-        # that group when cleaning up an individual debug session.
-        self._own_group = os.name == "posix" and os.environ.get("PY_DEBUG_MCP_INHERIT_TERMINAL") != "1"
-        # Keep status polls and exit waits from reaping a group leader
-        # between the first and last signal sent by terminate().
-        self._process_lock = threading.Lock()
         self.dap: DAPClient | None = None
         self._inspector: PageInspector | None = None
         self.stdout_buf = OutputTail()
@@ -248,7 +241,6 @@ class DebugSession:
         self._ended = False
 
         try:
-            self._check_shutdown()
             self._launch()
             self._connect_dap()
             self._setup_dap()
@@ -256,7 +248,7 @@ class DebugSession:
             # SessionManager registers a session only after construction
             # returns, so nothing else can reach the child process or the
             # DAP socket if startup fails part-way.
-            self.terminate(starting=True)
+            self.terminate()
             raise
 
     # ------------------------------------------------------------------
@@ -294,15 +286,11 @@ class DebugSession:
         """Launch the program under debugpy, waiting for DAP client connection."""
         self._dap_port = _find_free_port()
         command = self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port)
-        self.proc = self._config.start(command, own_group=self._own_group)
+        self.proc = self._config.start(command)
         if self.proc.stdout:
             self.stdout_buf = start_pipe_drain(self.proc.stdout)
         if self.proc.stderr:
             self.stderr_buf = start_pipe_drain(self.proc.stderr)
-
-    def _check_shutdown(self) -> None:
-        if self._shutdown.is_set():
-            raise RuntimeError("create_session: the server is shutting down")
 
     def _connect_dap(self) -> None:
         """Connect to debugpy, retrying until it listens or the connect timeout passes."""
@@ -311,8 +299,7 @@ class DebugSession:
         self.dap = DAPClient(port=self._dap_port)
         deadline = time.monotonic() + self._connect_timeout
         while True:
-            self._check_shutdown()
-            if self.proc and self._poll_process() is not None:
+            if self.proc and self.proc.poll() is not None:
                 # A fast import failure can exit before the drain thread runs.
                 # A grandchild can hold the pipe open, so bound the wait.
                 if self.proc.stderr:
@@ -336,70 +323,34 @@ class DebugSession:
                         "(a first `uv run` builds the environment), pass a larger `connect_timeout`.\n"
                         f"{stderr[-2000:]}",
                     ) from refused
-                self._shutdown.wait(_CONNECT_RETRY_INTERVAL)
+                time.sleep(_CONNECT_RETRY_INTERVAL)
             else:
                 return
 
     def _setup_dap(self) -> None:
         """Initialize DAP, set breakpoints, and signal configuration done."""
-        self._check_shutdown()
         dap = self._require_dap()
         dap.initialize()
-        self._check_shutdown()
         dap.begin_attach()
         # Both the runner and DAP requests can take time. Check the launch
         # sources even when only helpers or exception filters were saved.
         self._check_restore_paths()
         for file_path, lines in self._breakpoints_by_file.items():
-            self._check_shutdown()
             response = dap.set_breakpoints(file_path, lines, breakpoint_options=self._options_by_file.get(file_path) or None)
             self._startup_breakpoint_results += _breakpoint_results(file_path, lines, response)
         if self._exception_filters is not None:
-            self._check_shutdown()
             dap.set_exception_breakpoints(self._exception_filters)
         self._check_restore_paths()
-        self._check_shutdown()
         dap.configuration_done()
         self._inspector = PageInspector(dap)
 
-    def _poll_process(self, *, wait: float = 0) -> int | None:
-        """Collect an exit without reaping the leader before its group is stopped."""
-        if self.proc is None:
-            return None
-        if not self._process_lock.acquire(blocking=False):
-            return self.proc.returncode
-        try:
-            if self._own_group and self.proc.returncode is None:
-                # poll() and wait() both release the PID. Even an ordinary
-                # exit can leave children behind, so observe it first.
-                deadline = time.monotonic() + wait
-                while not process_exited(self.proc):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return None
-                    time.sleep(min(remaining, _STOP_POLL_INTERVAL))
-                if self.proc.returncode is None:
-                    stop_process_group(self.proc)
-            elif wait:
-                return self.proc.wait(timeout=wait)
-            return self.proc.poll()
-        except subprocess.TimeoutExpired:
-            return None
-        finally:
-            self._process_lock.release()
-
-    def terminate(self, *, starting: bool = False) -> None:
+    def terminate(self) -> None:
         """Terminate the debug session and clean up resources."""
         self._ended = True
-        with self._process_lock:
-            if self.dap:
-                with suppress(Exception):
-                    self.dap.disconnect()
-            if self.proc is None:
-                return
-            if self.proc.returncode is None and (self._own_group or (os.name == "nt" and starting and self._shutdown.is_set())):
-                with suppress(OSError):
-                    stop_process_group(self.proc, grace=1 if starting else 10)
+        if self.dap:
+            with suppress(Exception):
+                self.dap.disconnect()
+        if self.proc:
             with suppress(Exception):
                 self.proc.terminate()
                 try:
@@ -452,7 +403,7 @@ class DebugSession:
                 stop = self._poll_stop()
             except ConnectionError:
                 # debugpy closes the connection when the program ends.
-                if self.proc is None or self._poll_process() is None:
+                if self.proc is None or self.proc.poll() is None:
                     raise
                 self._ended = True
                 stop = None
@@ -471,7 +422,7 @@ class DebugSession:
 
     def _poll_stop(self) -> dict[str, Any] | None:
         """Collect one pending stop under the DAP lock, without waiting for a new one."""
-        if self._ended or self._poll_process() is not None:
+        if self._ended or (self.proc is not None and self.proc.poll() is not None):
             self._ended = True
             return None
         dap = self._require_dap()
@@ -515,7 +466,12 @@ class DebugSession:
         process is gone, so wait a short time for it.  None if it is
         still running after that.
         """
-        return self._poll_process(wait=EXIT_CODE_WAIT)
+        if self.proc is None:
+            return None
+        try:
+            return self.proc.wait(timeout=EXIT_CODE_WAIT)
+        except subprocess.TimeoutExpired:
+            return None
 
     def _primary_frame_id(self, frames: list[dict[str, Any]]) -> int:
         """Pick the primary user frame out of a stack trace.
@@ -912,7 +868,7 @@ class DebugSession:
             return {"status": "busy"}
         try:
             dap.poll()
-            if self._ended or self.proc is None or self._poll_process() is not None:
+            if self._ended or self.proc is None or self.proc.poll() is not None:
                 return {"status": "exited"}
             event = dap.current_stop
             if not frames or event is None:
@@ -939,7 +895,7 @@ class DebugSession:
         # An unattended process can finish before anyone reads the DAP
         # process event carrying its PID. Poll even for those results.
         state = self._execution_status(frames=False)["status"]
-        if self._ended or self.proc is None or self._poll_process() is not None:
+        if self._ended or self.proc is None or self.proc.poll() is not None:
             state = "exited"
         if state == "exited" and not include_exited:
             return None
@@ -958,7 +914,7 @@ class DebugSession:
     def get_status(self) -> dict[str, Any]:
         """Get the current execution state, subprocess health and output."""
         status: dict[str, Any] = self._execution_status(frames=True)
-        alive = self.proc is not None and self._poll_process() is None
+        alive = self.proc is not None and self.proc.poll() is None
         if not alive or self._ended:
             status = {"status": "exited"}
         status.update(alive=alive, session_id=self.session_id)
@@ -1186,20 +1142,19 @@ class SessionManager:
 
     def __init__(self) -> None:
         self._sessions: dict[str, DebugSession] = {}
-        # A terminal hangup can interrupt a main-thread session lookup.
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         # Environment checks and sessions being created or terminated.
         # Their program may be running, but they are not in `_sessions`:
         # a new session is registered only when its constructor returns,
         # and `terminate_session` removes a session before it ends it.
         self._in_flight = 0
         self._none_in_flight = threading.Condition(self._lock)
-        self._shutting_down = threading.Event()
+        self._shutting_down = False
         self._probes: set[threading.Event] = set()
 
     def _begin(self, tool: str, probe: threading.Event | None = None) -> None:
         with self._lock:
-            if self._shutting_down.is_set():
+            if self._shutting_down:
                 raise RuntimeError(f"{tool}: the server is shutting down")
             if probe is not None:
                 self._probes.add(probe)
@@ -1323,15 +1278,9 @@ class SessionManager:
             connect_timeout=connect_timeout,
             breakpoint_config=breakpoint_config,
             breakpoint_confirmation=breakpoint_confirmation,
-            shutdown=self._shutting_down,
         )
         with self._lock:
-            cancelled = self._shutting_down.is_set()
-            if not cancelled:
-                self._sessions[session.session_id] = session
-        if cancelled:
-            session.terminate(starting=True)
-            raise RuntimeError("create_session: the server is shutting down")
+            self._sessions[session.session_id] = session
         logger.info(
             "Created session %s for %s",
             session.session_id,
@@ -1372,9 +1321,8 @@ class SessionManager:
     def terminate_all(self) -> None:
         """Terminate all active sessions (used on server shutdown).
 
-        Refuse new launches and checks, and ask the workers to stop their
-        process groups before the server exits. A launch waiting for a
-        connection wakes up even if it has a long connect_timeout.
+        Refuse new launches and checks, and ask probe workers to stop their
+        process groups before the server exits.
 
         A session that another thread is still creating has launched its
         program but is not registered yet, and a session that another
@@ -1386,7 +1334,7 @@ class SessionManager:
         at that point may be left running.
         """
         with self._none_in_flight:
-            self._shutting_down.set()
+            self._shutting_down = True
             for probe in self._probes:
                 probe.set()
             if self._sessions or self._in_flight:

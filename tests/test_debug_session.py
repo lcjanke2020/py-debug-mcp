@@ -5,7 +5,6 @@ what the session does with paths and with the debugger's answers without
 starting debugpy.  tests/test_debugpy_smoke.py covers a real session.
 """
 
-import os
 import subprocess
 import sys
 import threading
@@ -322,45 +321,6 @@ class TestGoto:
 
 
 class TestStatus:
-    def test_zero_timeout_does_not_wait_for_group_cleanup(self, session: DebugSession, child: MagicMock, dap: MagicMock) -> None:
-        cleaning = threading.Event()
-        release = threading.Event()
-        child.returncode = None
-
-        def disconnect() -> None:
-            cleaning.set()
-            release.wait(timeout=3)
-
-        dap.disconnect.side_effect = disconnect
-        with patch("py_debug_mcp.server.session_manager.stop_process_group"):
-            worker = threading.Thread(target=session.terminate)
-            worker.start()
-            try:
-                assert cleaning.wait(timeout=2)
-                start = time.monotonic()
-                result = session.wait_for_stopped(timeout=0)
-                assert time.monotonic() - start < 1
-                assert result == {"status": "exited", "return_code": None}
-            finally:
-                release.set()
-                worker.join(timeout=5)
-
-    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-    def test_status_cannot_reap_the_leader_during_group_cleanup(self, session: DebugSession, child: MagicMock) -> None:
-        child.returncode = None
-        child.poll.reset_mock()
-
-        def during_cleanup(*_args, **_kwargs) -> None:
-            assert session.get_status()["status"] == "exited"
-            child.poll.assert_not_called()
-
-        with patch("py_debug_mcp.server.session_manager.stop_process_group", side_effect=during_cleanup) as stop:
-            session.terminate()
-            stop.assert_called_once()
-            child.returncode = 0
-            session.terminate()
-            stop.assert_called_once()
-
     def test_only_status_reads_the_stack_and_neither_call_evaluates_code(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         dap.execution_state = "stopped"
         dap.current_stop = _stopped_event()

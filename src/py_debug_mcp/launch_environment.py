@@ -2,7 +2,6 @@
 
 import json
 import os
-import select
 import shutil
 import signal
 import subprocess
@@ -77,59 +76,8 @@ def _debugpy_directory() -> str:
     )
 
 
-def process_exited(process: subprocess.Popen[bytes]) -> bool:
-    """Check for exit without releasing a POSIX process group leader's PID."""
-    if process.returncode is None and os.name == "posix":
-        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-        if sys.platform == "darwin":
-            # On macOS builds without waitid, watch for exit without waitpid.
-            event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
-            with select.kqueue() as queue:
-                try:
-                    return bool(queue.control([event], 1, 0))
-                except ProcessLookupError:
-                    return True
-    return process.poll() is not None
-
-
-def _group_is_idle(group: int, timeout: float) -> bool:
-    """killpg(group, 0) can succeed for the zombie leader alone."""
-    listing = subprocess.run(
-        ["ps", "-A", "-o", "pgid=,stat="],
-        env={"PATH": os.defpath, "LC_ALL": "C"},
-        capture_output=True,
-        timeout=timeout,
-        check=True,
-    )
-    group_id = str(group).encode()
-    for row in listing.stdout.splitlines():
-        fields = row.split()
-        if len(fields) == 2 and fields[0] == group_id and not fields[1].startswith(b"Z"):
-            return False
-    return True
-
-
-def _wait_for_group(process: subprocess.Popen[bytes], grace: float) -> None:
-    """Allow descendants to finish even if their leader exits first."""
-    deadline = time.monotonic() + grace
-    if (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")) or sys.platform == "darwin":
-        while (remaining := deadline - time.monotonic()) > 0:
-            if not process_exited(process):
-                time.sleep(min(0.02, remaining))
-                continue
-            try:
-                if _group_is_idle(process.pid, remaining):
-                    return
-            except OSError, subprocess.SubprocessError:
-                break
-            time.sleep(max(0, min(0.1, deadline - time.monotonic())))
-    # Without a reliable liveness check, allow the whole grace period.
-    time.sleep(max(0, deadline - time.monotonic()))
-
-
-def stop_process_group(process: subprocess.Popen[bytes], *, grace: float = 1) -> None:
-    """Stop an unreaped probe or launch, including the runner's children."""
+def _stop_probe(process: subprocess.Popen[bytes]) -> None:
+    """Stop the runner and the interpreter it may have spawned."""
     if os.name == "posix":
         # Give uv time to remove its temporary environment. Keep the leader
         # unreaped so its group ID cannot be reused before the final signal.
@@ -147,7 +95,14 @@ def stop_process_group(process: subprocess.Popen[bytes], *, grace: float = 1) ->
                 if process.returncode is None:
                     raise
                 return
-            _wait_for_group(process, grace)
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                        break
+                    time.sleep(0.02)
+            else:
+                time.sleep(1)
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except PermissionError:
@@ -190,11 +145,11 @@ def _wait_for_probe(process: subprocess.Popen[bytes], stdout: OutputTail, stderr
     deadline = time.monotonic() + timeout
     while True:
         if cancel is not None and cancel.is_set():
-            stop_process_group(process)
+            _stop_probe(process)
             raise RuntimeError("check_environment: the check was cancelled")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            stop_process_group(process)
+            _stop_probe(process)
             raise TimeoutError(f"Environment check exceeded {timeout:g} s. Allow more time for setup with connect_timeout.")
         interval = min(remaining, 0.1) if cancel is not None else remaining
         # Don't reap the leader while a descendant may still hold a pipe.
@@ -278,7 +233,7 @@ class LaunchEnvironment(BaseModel):
             )
         return stderr[-2000:]
 
-    def start(self, command: list[str], *, probe: bool = False, own_group: bool = True) -> subprocess.Popen[bytes]:
+    def start(self, command: list[str], *, probe: bool = False) -> subprocess.Popen[bytes]:
         """Start a probe or session with the same environment and path diagnostics."""
         command, env = self.prepare(command)
         try:
@@ -291,8 +246,7 @@ class LaunchEnvironment(BaseModel):
                 # Allow timeout cleanup to close a probe pipe even if a reader
                 # is blocked on a handle inherited by a detached child.
                 bufsize=0 if probe else -1,
-                # Probes always need an isolated group for timeout cleanup.
-                start_new_session=os.name == "posix" and (probe or own_group),
+                start_new_session=probe and os.name == "posix",
             )
         except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
             raise RuntimeError(f"Cannot start {command[0]!r}: {exc}. Check cwd, PATH and permissions or set python_executable.") from exc

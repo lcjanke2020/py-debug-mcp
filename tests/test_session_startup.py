@@ -4,7 +4,6 @@ The subprocess and the DAP connection are replaced with mocks so these
 tests exercise only the startup path, without starting debugpy.
 """
 
-import os
 import subprocess
 import time
 from unittest.mock import MagicMock, patch
@@ -20,25 +19,6 @@ def _child_without_pipes() -> MagicMock:
     child.stderr = None
     child.poll.return_value = None  # still running
     return child
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-def test_interactive_runner_shares_the_terminal_without_group_signals(monkeypatch: pytest.MonkeyPatch) -> None:
-    child = _child_without_pipes()
-    child.returncode = None
-    monkeypatch.setenv("PY_DEBUG_MCP_INHERIT_TERMINAL", "1")
-    manager = SessionManager()
-    with (
-        patch.object(subprocess, "Popen", return_value=child) as popen,
-        patch("py_debug_mcp.server.session_manager.DAPClient"),
-        patch("py_debug_mcp.server.session_manager.stop_process_group") as stop,
-    ):
-        session = manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
-        assert popen.call_args.kwargs["start_new_session"] is False
-        monkeypatch.delenv("PY_DEBUG_MCP_INHERIT_TERMINAL")
-        manager.terminate_session(session.session_id)
-        stop.assert_not_called()
-        child.terminate.assert_called_once_with()
 
 
 class TestStartupFailureCleanup:

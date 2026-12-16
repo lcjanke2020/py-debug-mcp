@@ -884,23 +884,21 @@ def resolve_port(port: int | None) -> int:
 
 
 def terminate_sessions_undisturbed(manager: SessionManager) -> None:
-    """Terminate all sessions without interruption by another shutdown signal.
+    """Terminate all sessions; a further SIGTERM or SIGINT does not cut that short.
 
     Terminating a session can take seconds.  A signal in that time would
     otherwise end the process, or raise `KeyboardInterrupt`, before the
-    remaining sessions are done. Shutdown signals are therefore ignored from
+    remaining sessions are done.  Both signals are therefore ignored from
     here on; the caller is about to end the process anyway.
     """
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if os.name == "posix":
-            signal.signal(signal.SIGHUP, signal.SIG_IGN)
     manager.terminate_all()
 
 
-def terminate_sessions_on_signal(manager: SessionManager) -> None:
-    """End pending launches and active sessions on SIGTERM, Ctrl+C or hangup.
+def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
+    """Make SIGTERM end the debug sessions before it ends the server.
 
     The web server handles SIGTERM itself: it shuts down, puts back the
     handler that was installed before it started, and raises the signal
@@ -910,8 +908,9 @@ def terminate_sessions_on_signal(manager: SessionManager) -> None:
     terminates the sessions and then lets the signal end the process in
     the default way, so the exit status still shows the signal.
 
-    On Ctrl+C the event loop can wait for a slow launch worker before
-    `atexit` runs. Cancel the launch before that wait, just as for SIGTERM.
+    SIGINT needs no handler: Python turns it into `KeyboardInterrupt`,
+    the interpreter exits normally, and the `atexit` hook that
+    `run_server` registers terminates the sessions.
 
     Signal handlers can only be set from the main thread.  From any other
     thread this function does nothing, as the web server does with its
@@ -928,12 +927,6 @@ def terminate_sessions_on_signal(manager: SessionManager) -> None:
             signal.raise_signal(signum)
 
     signal.signal(signal.SIGTERM, handle)
-    if os.name == "posix":
-        signal.signal(signal.SIGINT, handle)
-        # A launch has its own session and won't receive terminal hangups.
-        # Preserve an inherited ignore disposition (e.g. under nohup).
-        if signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:
-            signal.signal(signal.SIGHUP, handle)
 
 
 def run_server(
@@ -950,7 +943,7 @@ def run_server(
 
     manager = SessionManager()
     atexit.register(terminate_sessions_undisturbed, manager)
-    terminate_sessions_on_signal(manager)
+    terminate_sessions_on_sigterm(manager)
     server = create_mcp_server(host=host, port=port, manager=manager)
 
     logger.info(

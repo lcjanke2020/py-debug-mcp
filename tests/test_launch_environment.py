@@ -253,35 +253,6 @@ def test_missing_direct_interpreter(tmp_path: Path, path: str) -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-def test_child_gets_time_to_flush_after_leader_exits(tmp_path: Path) -> None:
-    child = """\
-import signal, sys, time
-from pathlib import Path
-def finish(*args):
-    time.sleep(0.25)
-    Path("flushed").touch()
-    sys.exit(0)
-signal.signal(signal.SIGTERM, finish)
-Path("ready").touch()
-time.sleep(30)
-"""
-    leader = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(30)"
-    proc = launch_environment.LaunchEnvironment(cwd=str(tmp_path)).start([sys.executable, "-c", leader])
-    try:
-        deadline = time.monotonic() + 5
-        while not (tmp_path / "ready").exists():
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
-        launch_environment.stop_process_group(proc, grace=2)
-        assert (tmp_path / "flushed").exists()
-    finally:
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 @pytest.mark.parametrize("returncode", [None, 0])
 def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: pytest.MonkeyPatch, returncode: int | None) -> None:
     process = Mock(spec=subprocess.Popen, pid=123, returncode=None)
@@ -297,9 +268,9 @@ def test_first_signal_permission_error_requires_an_exited_leader(monkeypatch: py
     monkeypatch.setattr(os, "killpg", killpg)
     if returncode is None:
         with pytest.raises(PermissionError):
-            launch_environment.stop_process_group(process)
+            launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
     else:
-        launch_environment.stop_process_group(process)
+        launch_environment._stop_probe(process)  # noqa: SLF001 - verify the signal-error boundary
     killpg.assert_called_once_with(process.pid, signal.SIGTERM)
     process.wait.assert_called_once_with(timeout=1)
 
