@@ -14,6 +14,7 @@ import time
 import weakref
 from contextlib import ExitStack, contextmanager, suppress
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID, WORD
+from functools import cmp_to_key
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -83,6 +84,7 @@ def _api(name, result, *args):
     return function
 
 
+_compare = _api("CompareStringOrdinal", ct.c_int, LPCWSTR, ct.c_int, LPCWSTR, ct.c_int, BOOL)
 _create_job = _api("CreateJobObjectW", HANDLE, LPVOID, LPCWSTR)
 _set_job = _api("SetInformationJobObject", BOOL, HANDLE, DWORD, LPVOID, DWORD)
 _query_job = _api("QueryInformationJobObject", BOOL, HANDLE, DWORD, LPVOID, DWORD, LPVOID)
@@ -145,13 +147,32 @@ def _attributes(job: int, handles: list[int]) -> Iterator[ct.Array]:
         _delete(attributes)
 
 
+def _compare_keys(left: str, right: str) -> int:
+    # CompareStringOrdinal returns 1, 2 or 3 for less, equal or greater.
+    return _check(_compare(left, -1, right, -1, True)) - 2
+
+
+def _environment_block(env: dict[str, str]) -> ct.Array:
+    if any(not key or "\0" in key + value or "=" in key[1:] for key, value in env.items()):
+        raise ValueError("Invalid environment for Windows process")
+    # Match Popen's stable Windows sort and keep the last spelling of
+    # each name. Python uppercasing can expand a single character.
+    names: list[str] = []
+    for key in sorted(env, key=cmp_to_key(_compare_keys)):
+        if names and _compare_keys(names[-1], key) == 0:
+            names[-1] = key
+        else:
+            names.append(key)
+    # create_unicode_buffer adds the final NUL.
+    return ct.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in names) or "\0")
+
+
 def _start(job: int, command: list[str], cwd: str | None, env: dict[str, str], streams: list[int]) -> _ProcessInfo:
-    # CreateProcessW can modify the command line. The environment block is
-    # sorted, NUL-separated and double-NUL-terminated.
-    if any("\0" in part for part in [*command, cwd or ""]) or any("\0" in key + value or "=" in key[1:] for key, value in env.items()):
-        raise ValueError("Invalid command or environment for Windows process")
+    # CreateProcessW can modify the command line.
+    if any("\0" in part for part in [*command, cwd or ""]):
+        raise ValueError("Invalid command for Windows process")
     argv = ct.create_unicode_buffer(subprocess.list2cmdline(command))
-    block = ct.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in sorted(env, key=str.upper)))
+    block = _environment_block(env)
     info = _ProcessInfo()
     startup = _StartupInfoEx()
     startup.cb = ct.sizeof(startup)

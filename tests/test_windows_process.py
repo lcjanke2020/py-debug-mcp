@@ -285,13 +285,26 @@ def test_unicode_environment_quoting_and_exit_status(tmp_path: Path) -> None:
     project = tmp_path / "project λ"
     project.mkdir()
     arguments = ["", "two words", 'quotes "inside"', "trailing slash\\", "Δ"]
-    code = "import json, os, sys; print(json.dumps([os.getcwd(), os.environ['VALUE'], *sys.argv[1:]])); sys.exit(23)"
-    process = LaunchEnvironment(cwd=str(project), env={"VALUE": "雪"}).start([sys.executable, "-c", code, *arguments])
+    code = """
+import ctypes, json, os, sys
+# Native lookup sees the first matching entry in the environment block.
+path = ctypes.create_unicode_buffer(32768)
+ctypes.windll.kernel32.GetEnvironmentVariableW("PATH", path, len(path))
+print(json.dumps([os.getcwd(), os.environ["VALUE"], path.value, *sys.argv[1:]]))
+sys.exit(23)
+"""
+    env = {"VALUE": "雪", "Path": str(project)}
+    process = LaunchEnvironment(cwd=str(project), env=env).start([sys.executable, "-c", code, *arguments])
     try:
         assert process.wait(timeout=10) == 23
-        assert json.loads(process.stdout.read()) == [str(project), "雪", *arguments]
+        assert json.loads(process.stdout.read()) == [str(project), "雪", str(project), *arguments]
     finally:
         process.terminate()
+
+
+def test_empty_environment_name_is_invalid() -> None:
+    with pytest.raises(ValueError, match="Invalid environment"):
+        LaunchEnvironment(env={"": "value"}).start([sys.executable, "-c", "pass"])
 
 
 @pytest.mark.parametrize("deny", [False, True])
