@@ -206,10 +206,6 @@ class WindowsProcess:
         self._stop_lock = Lock()
         self._pending: dict[int, int] = {}
         with ExitStack() as resources, ExitStack() as child:
-            self._job = _check(_create_job(None, None))
-            job_handles = resources.enter_context(ExitStack())
-            job_handles.callback(_close, self._job)
-            _limits(self._job)
             stdin = child.enter_context(open(os.devnull, "rb"))
             streams = [msvcrt.get_osfhandle(stdin.fileno())]
             pipes = []
@@ -219,6 +215,12 @@ class WindowsProcess:
                 pipes.append(resources.enter_context(os.fdopen(reader, "rb", buffering=0)))
                 streams.append(msvcrt.get_osfhandle(writer))
             self.stdout, self.stderr = pipes
+            # ExitStack unwinds in reverse. Close the job before the readers
+            # so a blocked pipe read cannot wait on a still-running child.
+            self._job = _check(_create_job(None, None))
+            job_handles = resources.enter_context(ExitStack())
+            job_handles.callback(_close, self._job)
+            _limits(self._job)
             for handle in streams:
                 os.set_handle_inheritable(handle, True)  # noqa: FBT003 - positional-only
             info = _start(self._job, command, cwd, env, streams)
@@ -228,7 +230,9 @@ class WindowsProcess:
             self._job_handles = job_handles
             # A concurrent status request may still be waiting on the
             # launcher after termination. Keep its handle until the last user.
-            weakref.finalize(self, resources.pop_all().close)
+            # During interpreter shutdown the manager still needs these
+            # handles. Windows closes any leftovers on process exit.
+            weakref.finalize(self, resources.pop_all().close).atexit = False
 
     def poll(self) -> int | None:
         if self.returncode is None and _signaled(self._process, 0):

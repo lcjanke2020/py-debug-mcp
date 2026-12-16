@@ -194,6 +194,34 @@ def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatc
         tmp_path.rename(tmp_path.with_name("released"))
 
 
+def test_normal_server_exit_cleans_up_before_finalization(tmp_path: Path) -> None:
+    # Register cleanup before the first launch, as run_server does. The
+    # sleeping target keeps the server's pipe readers blocked until stopped.
+    (tmp_path / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
+    driver = """
+import atexit, sys
+from pathlib import Path
+from py_debug_mcp.server.mcp_app import terminate_sessions_undisturbed
+from py_debug_mcp.server.session_manager import SessionManager
+from tests.server_process import wait_until
+manager = SessionManager()
+atexit.register(terminate_sessions_undisturbed, manager)
+manager.create_session(cwd=sys.argv[1], script="app.py", breakpoint_lines=[], python_executable=sys.executable)
+assert wait_until(Path(sys.argv[2]).exists, timeout=30)
+"""
+    stop = tmp_path / "stop"
+    server = LaunchEnvironment().start([sys.executable, "-c", driver, str(tmp_path), str(stop)])
+    try:
+        with _watch(tmp_path / "child.pid") as child, _watch(tmp_path / "parent.pid") as parent:
+            stop.touch()
+            assert server.wait(timeout=10) == 0
+            assert _gone(parent)
+            assert _gone(child)
+            assert b"Failed to stop" not in server.stderr.read()
+    finally:
+        server.terminate()
+
+
 def test_cleanup_failure_is_reported_and_retryable(manager, tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "app.py").write_text(_FAMILY + "time.sleep(60)\n")
     session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
