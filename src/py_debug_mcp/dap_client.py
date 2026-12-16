@@ -10,7 +10,7 @@ import threading
 import time
 from collections import deque
 from contextlib import suppress
-from typing import Any, TYPE_CHECKING
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -59,6 +59,11 @@ EVALUATED_FRAME = (
 _VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
 
 
+class _VariableReference(NamedTuple):
+    thread_id: int | None = None
+    scope: tuple[int, str] | None = None
+
+
 class DAPClient:
     def __init__(self, host: str = LOCAL_HOST, port: int = DEFAULT_PORT, debug: bool = False) -> None:
         self.host = host
@@ -81,7 +86,7 @@ class DAPClient:
         self.current_stop: dict[str, Any] | None = None
         # DAP handles are valid only during a pause. A scope needs its
         # owning frame for setExpression. Nested containers use setVariable.
-        self._variable_refs: dict[int, tuple[int, str] | None] = {}
+        self._variable_refs: dict[int, _VariableReference] = {}
         self.process_id: int | None = None
         self.debug = debug
 
@@ -196,16 +201,26 @@ class DAPClient:
             self.execution_state = "stopped"
         elif event == _CONTINUED_EVENT:
             body = msg.get("body") or {}
-            self._continued(body.get("threadId"), all_threads=body.get("allThreadsContinued", False))
+            thread_id = body.get("threadId")
+            all_threads = body.get("allThreadsContinued", False)
+            self._retire_variable_refs(thread_id, all_threads=all_threads)
+            self._continued(thread_id, all_threads=all_threads)
         elif event in _END_EVENTS:
             self._variable_refs.clear()
             self.current_stop = None
             self.execution_state = "exited"
         return msg
 
+    def _retire_variable_refs(self, thread_id: int | None, *, all_threads: bool) -> None:
+        if all_threads or thread_id is None:
+            self._variable_refs.clear()
+        else:
+            # A partial resume leaves other threads paused. Retire handles
+            # without a known owner too, since they could now be stale.
+            self._variable_refs = {key: ref for key, ref in self._variable_refs.items() if ref.thread_id not in (None, thread_id)}
+
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""
-        self._variable_refs.clear()
         if self.execution_state in ("exited", "disconnected"):
             return
         if all_threads:
@@ -500,7 +515,7 @@ class DAPClient:
     ) -> dict[str, Any]:
         """Assign once, preserving debugpy's evaluation errors for frame variables."""
         try:
-            scope = self._variable_refs[variables_reference]
+            owner, scope = self._variable_refs[variables_reference]
         except KeyError:
             raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.") from None
         if not value.strip():
@@ -532,7 +547,7 @@ class DAPClient:
                 detail = f"Check the expression {value!r} and the selected scope."
             raise RuntimeError(f"set_variable: could not assign {name!r}. {detail}")
         if reference := resp["body"].get("variablesReference"):
-            self._variable_refs[reference] = None
+            self._variable_refs[reference] = _VariableReference(owner)
         return resp
 
     def pause(self, thread_id: int) -> dict[str, Any]:
@@ -575,14 +590,15 @@ class DAPClient:
                 raise RuntimeError("DAP goto failed without a diagnostic. Call get_status to check whether the program exited and read its stderr.")
             label = "next (stepOver)" if command == "next" else command
             raise RuntimeError(f"DAP {label} failed: {resp}")
-        self._variable_refs.clear()
+        thread_id = arguments["threadId"]
+        all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
+        self._retire_variable_refs(thread_id, all_threads=all_threads)
         # Events already read during this request take precedence. A fast
         # step can even have stopped again on the very same line.
         if self.current_stop is not previous or self.execution_state != previous_state:
             return resp
-        thread_id = arguments["threadId"]
         if command == "continue":
-            self._continued(thread_id, all_threads=(resp.get("body") or {}).get("allThreadsContinued", True))
+            self._continued(thread_id, all_threads=all_threads)
         else:
             # A step or goto response only confirms motion on its target.
             # A later continued event may tell us all threads resumed.
@@ -619,6 +635,10 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
+        # debugpy also accepts a frame ID directly as its Locals handle.
+        for frame in resp["body"]["stackFrames"]:
+            frame_id = frame["id"]
+            self._variable_refs[frame_id] = _VariableReference(thread_id, (frame_id, "Locals"))
         return resp
 
     def scopes(self, frame_id: int) -> dict[str, Any]:
@@ -626,9 +646,10 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP scopes failed: {resp}")
+        owner = self._variable_refs.get(frame_id, _VariableReference()).thread_id
         for scope in resp["body"]["scopes"]:
             if scope["name"] in ("Locals", "Globals"):
-                self._variable_refs[scope["variablesReference"]] = (frame_id, scope["name"])
+                self._variable_refs[scope["variablesReference"]] = _VariableReference(owner, (frame_id, scope["name"]))
         return resp
 
     def evaluate(self, expression: str, frame_id: int) -> dict[str, Any]:
@@ -659,10 +680,10 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP variables failed: {resp}")
-        scope = self._variable_refs.get(variables_reference)
+        parent = self._variable_refs.get(variables_reference, _VariableReference())
         for variable in resp["body"]["variables"]:
             if reference := variable.get("variablesReference"):
                 # debugpy groups some names in the UI without introducing
                 # another Python scope. Ordinary children remain containers.
-                self._variable_refs[reference] = scope if variable.get("name") in _VARIABLE_GROUPS else None
+                self._variable_refs[reference] = parent if variable.get("name") in _VARIABLE_GROUPS else _VariableReference(parent.thread_id)
         return resp

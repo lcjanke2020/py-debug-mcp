@@ -420,13 +420,17 @@ def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path
     stop = session.wait_for_stopped(timeout=15)
     main_thread = next(t["id"] for t in session.get_threads()["body"]["threads"] if t["name"] == "MainThread")
     assert main_thread != stop["thread_id"]
+    scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    local = next(s["variablesReference"] for s in scopes if s["name"] == "Locals")
     # debugpy can acknowledge the request without resuming the worker.
     session.step_over(main_thread)
     status = session.get_status()
     assert status.items() >= stop.items()
     assert session.evaluate("n", status["frame_id"]) == "42"
+    session.set_variable(local, "n", "43")
     session.continue_execution(status["thread_id"])
     assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "43"
 
 
 def test_a_second_wait_does_not_hide_a_collected_stop(manager, tmp_path, monkeypatch) -> None:
@@ -504,6 +508,20 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
 
     session.continue_execution(thread_id)
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
+
+
+def test_set_variable_accepts_the_stopped_frame_as_locals(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("def run():\n    n = 42\n    print(n)\nrun()\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame = stop["frame_id"]
+    assert any(v["name"] == "n" for v in session.get_variables(frame)["body"]["variables"])
+    with pytest.raises(RuntimeError, match="no variable"):
+        session.set_variable(frame, "typo", "43")
+    session.set_variable(frame, "n", "43")
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15) == {"status": "exited", "return_code": 0}
+    assert _status_after_exit(session)["stdout"].strip() == "43"
 
 
 def test_set_variable_checks_the_scope_and_evaluates_once(manager, tmp_path) -> None:

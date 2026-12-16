@@ -562,6 +562,34 @@ class TestCurrentStop:
             with pytest.raises(RuntimeError, match="get_scopes"):
                 client.set_variable(reference, "rate", "4")
 
+    def test_partial_resume_only_retires_the_resumed_threads_handles(self, wired) -> None:
+        client, peer = wired
+
+        def response(seq, **body):
+            peer.sendall(_frame({"type": "response", "request_seq": seq, "success": True, "body": body}))
+
+        response(1, stackFrames=[{"id": 11}])
+        client.stack_trace(1)
+        response(2, stackFrames=[{"id": 22}])
+        client.stack_trace(2)
+        response(3, scopes=[{"name": "Locals", "variablesReference": 23}])
+        client.scopes(22)
+        response(4, variables=[{"name": "items", "variablesReference": 24}])
+        client.variables(23)
+        response(5)
+        client.step_over(1)
+        peer.sendall(_continued(all_threads=False))
+        assert client.wait_for_event("continued", timeout=2)
+        with pytest.raises(RuntimeError, match="get_scopes"):
+            client.set_variable(11, "n", "3")
+        response(6, value="[1]", variablesReference=25)
+        client.set_variable(24, "0", "[1]")
+        peer.sendall(_continued())
+        assert client.wait_for_event("continued", timeout=2)
+        for ref in (22, 23, 24, 25):
+            with pytest.raises(RuntimeError, match="get_scopes"):
+                client.set_variable(ref, "n", "3")
+
     def test_a_fast_step_can_stop_before_the_response(self, wired) -> None:
         client, peer = wired
         peer.sendall(_stopped("step"))
