@@ -43,7 +43,7 @@ jobs:
         run: uv run --no-sync python scripts/check_dist.py dist
 
   # Run the full suite on Windows and targeted platform checks on macOS.
-  breakpoint-store:
+  platform-tests:
     strategy:
       fail-fast: false
       matrix:
