@@ -149,7 +149,7 @@ def _attributes(job: int, handles: list[int]) -> Iterator[ct.Array]:
 
 def _compare_keys(left: str, right: str) -> int:
     # CompareStringOrdinal returns 1, 2 or 3 for less, equal or greater.
-    return _check(_compare(left, -1, right, -1, True)) - 2
+    return _check(_compare(left, -1, right, -1, 1)) - 2
 
 
 def _environment_block(env: dict[str, str]) -> ct.Array:

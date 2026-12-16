@@ -314,7 +314,7 @@ def cleanup_after_error(error: BaseException, cleanup: Callable[[], None]) -> No
     """Keep the original failure when the caller has no session ID to retry."""
     try:
         cleanup()
-    except Exception as secondary:
+    except (OSError, RuntimeError) as secondary:
         error.add_note(f"Process cleanup also failed: {secondary!r}")
 
 
