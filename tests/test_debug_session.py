@@ -67,7 +67,7 @@ def child() -> MagicMock:
 def session(project: Path, dap: MagicMock, child: MagicMock) -> Iterator[DebugSession]:
     """A started session for ``app.py`` in *project* with a breakpoint on line 3."""
     with (
-        patch.object(subprocess, "Popen", return_value=child),
+        patch.object(LaunchConfig, "start", return_value=child),
         patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
     ):
         yield DebugSession(LaunchConfig(script="app.py", cwd=str(project), runner=[]), breakpoint_lines=[3])
@@ -372,6 +372,23 @@ class TestStatus:
         dap.poll.side_effect = poll
         assert session.get_status() == {"session_id": session.session_id, "alive": True, "status": "running"}
 
+    @pytest.mark.parametrize(("cleanup", "expected"), [("stopping", "busy"), ("failed", "disconnected")])
+    @pytest.mark.parametrize("summary", [True, False])
+    @pytest.mark.parametrize("closed", [True, False])
+    def test_cleanup_begins_during_status_poll(
+        self, session: DebugSession, dap: MagicMock, child: MagicMock, monkeypatch, cleanup, expected, summary, closed
+    ) -> None:
+        def during_poll():
+            monkeypatch.setattr(session, "_cleanup", cleanup)
+            child.poll.return_value = 0
+            if closed:
+                raise RuntimeError("Not connected — call connect() first")
+
+        dap.poll.side_effect = during_poll
+        result = session.summary() if summary else session.get_status()
+        assert result is not None
+        assert result["status"] == expected
+
     def test_termination_invalidates_the_stop_even_before_process_exit(self, session: DebugSession, dap: MagicMock) -> None:
         dap.current_stop = _stopped_event()
         dap.execution_state = "stopped"
@@ -593,6 +610,23 @@ class TestWaitForStopped:
         child.wait.return_value = 1
 
         assert session.wait_for_stopped(timeout=5) == {"status": "exited", "return_code": 1}
+
+    @pytest.mark.parametrize("error", [RuntimeError("Not connected — call connect() first"), OSError("closed socket")])
+    def test_disconnect_during_wait_observes_cleanup(self, session: DebugSession, dap: MagicMock, monkeypatch, error: Exception) -> None:
+        def disconnect(*_args, **_kwargs):
+            # Termination starts after the initial cleanup check.
+            monkeypatch.setattr(session, "_cleanup", "stopping")
+            raise error
+
+        dap.wait_for_any_event.side_effect = disconnect
+        assert session.wait_for_stopped(timeout=0) == {"status": "timeout"}
+
+        # An unexpected error from a live session must still reach the caller.
+        monkeypatch.setattr(session, "_cleanup", None)
+        dap.wait_for_any_event.side_effect = error
+        with pytest.raises(type(error)) as raised:
+            session.wait_for_stopped(timeout=0)
+        assert raised.value is error
 
     def test_a_closed_connection_after_exit_is_reported_as_exited(self, session: DebugSession, dap: MagicMock, child: MagicMock) -> None:
         dap.wait_for_any_event.side_effect = ConnectionError("DAP connection closed")

@@ -64,6 +64,15 @@ class TestDeadlines:
         assert header.startswith(b"Content-Length: ")
         assert json.loads(body) == {"seq": seq, "type": "request", "command": "threads"}
 
+    def test_nonblocking_disconnect_notifies_a_writable_peer(self, wired) -> None:
+        client, peer = wired
+        peer.settimeout(2)
+        client.disconnect(timeout=0)
+        assert client.sock is None
+        with peer.makefile("rb") as stream:
+            _, _, body = stream.read().partition(b"\r\n\r\n")
+        assert json.loads(body) == {"type": "request", "seq": 1, "command": "disconnect", "arguments": {"terminateDebuggee": True}}
+
 
 class TestFraming:
     def test_partial_message_survives_a_timeout(self, wired) -> None:

@@ -102,13 +102,18 @@ class DAPClient:
         self.sock.settimeout(IO_TIMEOUT)
         self._rx.clear()
 
-    def disconnect(self) -> None:
-        self._connection_lost()
-        if self.sock:
-            with suppress(Exception):
-                self.send_request("disconnect", {"terminateDebuggee": True})
-            self.sock.close()
+    def disconnect(self, *, notify: bool = True, timeout: float = IO_TIMEOUT) -> None:
+        """Close even if the optional disconnect request cannot be sent."""
+        sock = self.sock
+        try:
+            self._connection_lost()
+            if sock is not None and notify:
+                with suppress(Exception):
+                    self.send_request("disconnect", {"terminateDebuggee": True}, timeout=timeout)
+        finally:
             self.sock = None
+            if sock is not None:
+                sock.close()
 
     def _connection_lost(self) -> None:
         self._variable_refs.clear()
@@ -123,7 +128,7 @@ class DAPClient:
             self._seq += 1
             return self._seq
 
-    def send_request(self, command: str, arguments: dict[str, Any] | None = None) -> int:
+    def send_request(self, command: str, arguments: dict[str, Any] | None = None, *, timeout: float = IO_TIMEOUT) -> int:
         seq = self._next_seq()
         msg: dict[str, Any] = {
             "seq": seq,
@@ -132,16 +137,16 @@ class DAPClient:
         }
         if arguments is not None:
             msg["arguments"] = arguments
-        self._send_message(msg)
+        self._send_message(msg, timeout=timeout)
         return seq
 
-    def _send_message(self, msg: dict[str, Any]) -> None:
+    def _send_message(self, msg: dict[str, Any], *, timeout: float) -> None:
         sock = self._require_sock()
         body = json.dumps(msg).encode("utf-8")
         header = f"Content-Length: {len(body)}\r\n\r\n".encode()
         # Reads shorten the socket timeout to the caller's deadline, so set
         # it again before every send.
-        sock.settimeout(IO_TIMEOUT)
+        sock.settimeout(timeout)
         sock.sendall(header + body)
 
     def _read_message(self, deadline: float | None = None) -> dict[str, Any]:

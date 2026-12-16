@@ -10,6 +10,7 @@ import logging
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -19,7 +20,7 @@ from dotenv import dotenv_values
 
 from py_debug_mcp.dap_client import DAPClient, EVALUATOR
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
-from py_debug_mcp.launch_environment import LaunchEnvironment
+from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error, merge_environment
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
 from py_debug_mcp.server.breakpoint_store import BreakpointConfig
@@ -28,6 +29,7 @@ from py_debug_mcp.server.project_identity import directory_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Literal
 
     from py_debug_mcp.server.project_identity import DirectoryIdentity
 
@@ -211,7 +213,7 @@ class DebugSession:
         # debugpy's answers for the breakpoints sent during startup.
         self._startup_breakpoint_results: list[dict[str, Any]] = []
 
-        self.proc: subprocess.Popen[bytes] | None = None
+        self.proc: LaunchProcess | None = None
         self.dap: DAPClient | None = None
         self._inspector: PageInspector | None = None
         self.stdout_buf = OutputTail()
@@ -250,16 +252,19 @@ class DebugSession:
         # waits answer at once instead of listening for a stop that
         # cannot come.
         self._ended = False
+        self._cleanup: Literal["stopping", "failed"] | None = None
 
         try:
             self._launch()
             self._connect_dap()
             self._setup_dap()
-        except BaseException:
+        except BaseException as error:
             # SessionManager registers a session only after construction
             # returns, so nothing else can reach the child process or the
             # DAP socket if startup fails part-way.
-            self.terminate()
+            cleanup_after_error(error, self.terminate)
+            if sys.platform == "win32" and self.proc is not None:
+                cleanup_after_error(error, self.proc.close_job)
             raise
 
     # ------------------------------------------------------------------
@@ -355,12 +360,44 @@ class DebugSession:
         dap.configuration_done()
         self._inspector = PageInspector(dap)
 
+    def _disconnect_dap(self) -> None:
+        if self.dap is None:
+            return
+        with suppress(Exception):
+            if sys.platform != "win32":
+                self.dap.disconnect()
+                return
+            # Don't spend the job's exit deadline on a blocked write.
+            # A concurrent reader can reset the socket timeout, so skip
+            # the request entirely if the connection is already in use.
+            if not self._dap_lock.acquire(blocking=False):
+                self.dap.disconnect(notify=False)
+                return
+            try:
+                self.dap.disconnect(timeout=0)
+            finally:
+                self._dap_lock.release()
+
     def terminate(self) -> None:
         """Terminate the debug session and clean up resources."""
+        if sys.platform == "win32" and self.proc is not None:
+            self._cleanup = "stopping"
+            try:
+                # Disconnect requests debuggee termination. Capture the
+                # job first, while the children are still observable.
+                try:
+                    self.proc.prepare_stop()
+                finally:
+                    self._disconnect_dap()
+                self.proc.terminate()
+            except OSError:
+                self._cleanup = "failed"
+                raise
+            self._ended = True
+            self._cleanup = None
+            return
         self._ended = True
-        if self.dap:
-            with suppress(Exception):
-                self.dap.disconnect()
+        self._disconnect_dap()
         if self.proc:
             with suppress(Exception):
                 self.proc.terminate()
@@ -412,17 +449,11 @@ class DebugSession:
                 if cancel.is_set() or (timeout > 0 and time.monotonic() >= deadline):
                     break
                 stop = self._poll_stop()
-            except ConnectionError:
-                # debugpy closes the connection when the program ends.
-                if self.proc is None or self.proc.poll() is None:
-                    raise
-                self._ended = True
-                stop = None
             finally:
                 self._dap_lock.release()
             if stop is not None:
                 return stop
-            if self._ended:
+            if self._ended and self._cleanup is None:
                 return {"status": "exited", "return_code": self._return_code_after_end()}
             remaining = deadline - time.monotonic()
             # Shorten the last few sleeps so even a short wait can poll
@@ -433,9 +464,26 @@ class DebugSession:
 
     def _poll_stop(self) -> dict[str, Any] | None:
         """Collect one pending stop under the DAP lock, without waiting for a new one."""
+        if self._cleanup == "stopping":
+            return None
+        if self._cleanup == "failed":
+            raise RuntimeError("Session cleanup failed. Retry terminate_session with the same ID.")
         if self._ended or (self.proc is not None and self.proc.poll() is not None):
             self._ended = True
             return None
+        try:
+            return self._poll_dap_stop()
+        except OSError, RuntimeError:
+            # A concurrent disconnect can close the socket (OSError) or
+            # clear it before the read starts (RuntimeError).
+            if self._cleanup is not None:
+                return None
+            if self.proc is None or self.proc.poll() is None:
+                raise
+            self._ended = True
+            return None
+
+    def _poll_dap_stop(self) -> dict[str, Any] | None:
         dap = self._require_dap()
         event = dap.wait_for_any_event((_STOP_EVENT, *_END_EVENTS), timeout=0)
         if dap.execution_state == "disconnected":
@@ -899,15 +947,31 @@ class DebugSession:
         finally:
             self._dap_lock.release()
 
+    def _status_snapshot(self, *, frames: bool) -> tuple[dict[str, Any], bool]:
+        # Poll before checking the launcher so we can still learn its PID.
+        status: dict[str, Any] = {"status": "exited"}
+        if self._cleanup is None:
+            try:
+                status = self._execution_status(frames=frames)
+            except OSError, RuntimeError:
+                if self._cleanup is None and not self._ended:
+                    raise
+        alive = self.proc is not None and self.proc.poll() is None
+        # Cleanup may have started or failed during either poll. Launcher
+        # exit alone cannot establish that the whole job has stopped.
+        cleanup = self._cleanup
+        if cleanup is not None:
+            return {"status": "busy" if cleanup == "stopping" else "disconnected"}, alive
+        if not alive or self._ended:
+            return {"status": "exited"}, alive
+        return status, alive
+
     def summary(self, *, include_exited: bool = False) -> dict[str, Any] | None:
         """Identify a program without exposing launch options or output."""
-        if self._ended and not include_exited:
+        if self._ended and self._cleanup is None and not include_exited:
             return None
-        # An unattended process can finish before anyone reads the DAP
-        # process event carrying its PID. Poll even for those results.
-        state = self._execution_status(frames=False)["status"]
-        if self._ended or self.proc is None or self.proc.poll() is not None:
-            state = "exited"
+        status, _ = self._status_snapshot(frames=False)
+        state = status["status"]
         if state == "exited" and not include_exited:
             return None
         selection = self._selection
@@ -924,10 +988,7 @@ class DebugSession:
 
     def get_status(self) -> dict[str, Any]:
         """Get the current execution state, subprocess health and output."""
-        status: dict[str, Any] = self._execution_status(frames=True)
-        alive = self.proc is not None and self.proc.poll() is None
-        if not alive or self._ended:
-            status = {"status": "exited"}
+        status, alive = self._status_snapshot(frames=True)
         status.update(alive=alive, session_id=self.session_id)
         if not alive and self.proc:
             status["return_code"] = self.proc.returncode
@@ -974,10 +1035,8 @@ def _resolve_env(env: dict[str, str] | None, env_file: str | None, cwd: str | No
     """
     if env_file is None:
         return env
-    merged = _load_env_file(resolve_launch_path(env_file, cwd))
-    if env:
-        merged.update(env)
-    return merged
+    file_env = _load_env_file(resolve_launch_path(env_file, cwd))
+    return merge_environment(file_env, env or {})
 
 
 def check_environment(
@@ -1317,17 +1376,24 @@ class SessionManager:
             sessions = list(self._sessions.values())
         return [summary for session in sessions if (summary := session.summary(include_exited=include_exited)) is not None]
 
-    def terminate_session(self, session_id: str) -> None:
+    def terminate_session(self, session_id: str) -> bool:
+        """Claim the session and stop it. Only the caller that stopped it can report success."""
         with self._lock:
             session = self._sessions.pop(session_id, None)
-            if session:
-                self._in_flight += 1
-        if session:
-            try:
-                session.terminate()
-            finally:
-                self._done()
-            logger.info("Terminated session %s", session_id)
+            if session is None:
+                return False
+            self._in_flight += 1
+        try:
+            session.terminate()
+        except Exception:
+            # Keep ownership of a partially stopped tree for a retry.
+            with self._lock:
+                self._sessions[session_id] = session
+            raise
+        finally:
+            self._done()
+        logger.info("Terminated session %s", session_id)
+        return True
 
     def terminate_all(self) -> None:
         """Terminate all active sessions (used on server shutdown).
@@ -1363,4 +1429,11 @@ class SessionManager:
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for session in sessions:
-            session.terminate()
+            try:
+                session.terminate()
+            except OSError, RuntimeError:
+                if sys.platform != "win32":
+                    raise
+                logger.exception("Failed to stop a session during shutdown")
+                if session.proc is not None:
+                    session.proc.close_job()

@@ -181,6 +181,10 @@ A custom runner may run on another filesystem, so its Python still needs `debugp
 
 ### What is debugged
 
+On Windows each session and environment check runs in its own Job Object. Removing a session with `terminate_session` ends the whole local process tree, including children left by an exited program. Start any service that must outlive a session separately. If cleanup fails, retry with the same session ID. If Windows could not list the job's processes before stopping them, the server cannot verify their exit on retry. In that case, finish other sessions and restart the server. If Windows refuses job assignment, the launch fails. Temporary uv environments can remain in the uv cache after a run.
+
+Windows launches use `NUL` for standard input. A program that calls `input()` gets `EOFError`. Console programs start without a console window, so Ctrl+C in the server terminal does not reach them directly.
+
 Only the launched program is debugged. A Python process that the program starts itself (through `subprocess` or `multiprocessing`, for example) runs without the debugger, and breakpoints in its code are not hit.
 
 ### Optional Playwright inspection
@@ -223,7 +227,7 @@ Use `continue_execution` with `state["thread_id"]` when ready. Discard old frame
 | `"disconnected"` | The server lost its connection to debugpy. Use `terminate_session` to clean up the process. |
 | `"exited"` | Read the output by ID and call `terminate_session` to remove the session. |
 
-If the program finished while you were away, call `list_sessions(include_exited=True)` to recover its ID. By default, the list shows only live programs. Once you call `terminate_session`, the entry and its output are gone.
+If the program finished while you were away, call `list_sessions(include_exited=True)` to recover its ID. By default, the list shows live programs and sessions that still need cleanup after a failed Windows stop. Those sessions appear as `"disconnected"` even if the launcher has exited. Retry `terminate_session` with the same ID. Successful removal discards the entry and its output.
 
 All clients connected to the server can discover and control the same programs. Keep the endpoint private. Reconnecting never starts a second program or resumes one. Stopping the service ends its sessions. After a restart you need a new launch.
 
@@ -463,7 +467,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 ## Tested Platforms
 
 - **Ubuntu Linux** (aarch64): confirmed working (on x86_64, GitHub Actions CI runs the test suite, including a smoke test against a real `debugpy` session)
-- **Windows** CI runs the full suite with platform-specific skips. The project replacement test is temporarily skipped because a session can leave the project directory locked.
+- **Windows** CI runs the full suite with platform-specific skips. The suite includes process tree cleanup and immediate replacement of a project directory after a session ends.
 - **macOS** CI runs the saved breakpoint, project identity, launch probe, shutdown and output tests.
 
 ## License
