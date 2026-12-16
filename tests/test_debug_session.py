@@ -372,6 +372,23 @@ class TestStatus:
         dap.poll.side_effect = poll
         assert session.get_status() == {"session_id": session.session_id, "alive": True, "status": "running"}
 
+    @pytest.mark.parametrize(("cleanup", "expected"), [("stopping", "busy"), ("failed", "disconnected")])
+    @pytest.mark.parametrize("summary", [True, False])
+    @pytest.mark.parametrize("closed", [True, False])
+    def test_cleanup_begins_during_status_poll(
+        self, session: DebugSession, dap: MagicMock, child: MagicMock, monkeypatch, cleanup, expected, summary, closed
+    ) -> None:
+        def during_poll():
+            monkeypatch.setattr(session, "_cleanup", cleanup)
+            child.poll.return_value = 0
+            if closed:
+                raise RuntimeError("Not connected — call connect() first")
+
+        dap.poll.side_effect = during_poll
+        result = session.summary() if summary else session.get_status()
+        assert result is not None
+        assert result["status"] == expected
+
     def test_termination_invalidates_the_stop_even_before_process_exit(self, session: DebugSession, dap: MagicMock) -> None:
         dap.current_stop = _stopped_event()
         dap.execution_state = "stopped"

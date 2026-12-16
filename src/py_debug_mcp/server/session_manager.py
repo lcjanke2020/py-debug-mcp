@@ -930,17 +930,22 @@ class DebugSession:
             self._dap_lock.release()
 
     def _status_snapshot(self, *, frames: bool) -> tuple[dict[str, Any], bool]:
-        # A failed stop has disconnected DAP. Even if the launcher has
-        # exited, its job may still need cleanup by a reconnecting client.
+        # Poll before checking the launcher so we can still learn its PID.
+        status: dict[str, Any] = {"status": "exited"}
+        if self._cleanup is None:
+            try:
+                status = self._execution_status(frames=frames)
+            except OSError, RuntimeError:
+                if self._cleanup is None and not self._ended:
+                    raise
+        alive = self.proc is not None and self.proc.poll() is None
+        # Cleanup may have started or failed during either poll. Launcher
+        # exit alone cannot establish that the whole job has stopped.
         cleanup = self._cleanup
         if cleanup is not None:
-            state = "busy" if cleanup == "stopping" else "disconnected"
-            return {"status": state}, self.proc is not None and self.proc.poll() is None
-        # Poll before checking the launcher so we can still learn its PID.
-        status = self._execution_status(frames=frames)
-        alive = self.proc is not None and self.proc.poll() is None
+            return {"status": "busy" if cleanup == "stopping" else "disconnected"}, alive
         if not alive or self._ended:
-            status = {"status": "exited"}
+            return {"status": "exited"}, alive
         return status, alive
 
     def summary(self, *, include_exited: bool = False) -> dict[str, Any] | None:
