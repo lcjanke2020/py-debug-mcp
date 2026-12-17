@@ -40,11 +40,15 @@ prevents it from launching the target, but a build hook it already started
 can finish writing files after shutdown. A new launch could overlap that
 work. Use a prepared virtual environment to avoid a build at launch.
 
-The debugger itself can leave a listener behind. On POSIX, debugpy starts
-a detached adapter before Python connects back to it. If shutdown stops
-Python in that window, the worker makes one bounded connection to the
-adapter and immediately closes it. That lets the adapter exit without
-starting the target script.
+On POSIX, debugpy starts a detached adapter. Both the launch worker and
+Python connect to it. If shutdown stops Python before either has connected,
+the worker makes one bounded connection and immediately closes it. This
+lets the adapter exit without starting the target script.
+
+Once the worker has connected, cleanup closes that connection. If the
+worker already sent `attach` and the adapter is still waiting for Python
+to connect, the adapter can keep listening until its own timeout expires.
+Server shutdown does not wait for that timeout.
 
 ### B. Isolate selected custom runners
 
