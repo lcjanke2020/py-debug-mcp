@@ -22,9 +22,11 @@ original deadline. The manager uses the same lock for shutdown and registration.
   45-second fallback cannot publish a session.
 
 Closing one client connection leaves the server and its launches alone.
-Cancellation cannot undo code the program ran before shutdown.
+Once the worker sends `configurationDone`, the target program can start
+running during cancellation. On Linux and macOS, subprocesses it launches
+can keep running and writing files after the server exits.
 
-On Linux and macOS the server signals the process it started. A custom
+On these systems the server signals the process it started. A custom
 runner must replace itself with Python (for example, `exec "$@"` in a shell
 wrapper) or forward SIGTERM and wait for Python to exit. A wrapper that
 only waits can leave Python running when the wrapper dies.
