@@ -173,10 +173,11 @@ Select-String -LiteralPath $log -Pattern '^Starting py-debug-mcp PID ' |
 $listener = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $port
 Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" |
     Format-List ProcessId,ExecutablePath,CommandLine
+"http://127.0.0.1:$port/sse"
 ```
 
-Connect your MCP client to `http://127.0.0.1:9718/sse` using your chosen
-port. Call the MCP tool `health_check` and expect `{"ok": true, "status": "running"}`.
+Once you've verified the listener, connect your MCP client to the URL
+printed above. Call the MCP tool `health_check` and expect `{"ok": true, "status": "running"}`.
 There is no HTTP `/health` route.
 
 For a [first session](https://github.com/lcjanke2020/py-debug-mcp#first-session),
