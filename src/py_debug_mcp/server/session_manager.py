@@ -266,6 +266,10 @@ class DebugSession:
     def abort_startup(self, error: BaseException) -> None:
         """The launch worker owns cleanup until the manager accepts the session."""
         unconnected = self.dap is not None and self.dap.sock is None
+        if self.dap is not None and self._shutdown.is_set():
+            # Setup can finish before registration notices shutdown.
+            # Give disconnect the same bounded wait in that case.
+            self.dap.startup_cancel = self._shutdown
         cleanup_after_error(error, self.terminate)
         if sys.platform == "win32" and self.proc is not None:
             cleanup_after_error(error, self.proc.close_job)

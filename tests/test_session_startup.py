@@ -44,6 +44,24 @@ class TestStartupFailureCleanup:
                 stop.result(timeout=5)
         child.terminate.assert_called_once_with()
 
+    def test_shutdown_during_configuration_done_reaches_disconnect(self) -> None:
+        manager = SessionManager()
+        shutdown = manager._shutting_down  # noqa: SLF001
+        dap = MagicMock()
+        # The reply arrives before the next cancellation poll. Registration
+        # is the first place the worker notices shutdown.
+        dap.configuration_done.side_effect = shutdown.set
+        seen = []
+        dap.disconnect.side_effect = lambda **_: seen.append(dap.startup_cancel)
+        with (
+            patch.object(LaunchConfig, "start", return_value=_child_without_pipes()),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+            pytest.raises(RuntimeError, match="shutting down"),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+        assert seen == [shutdown]
+
     def test_child_is_terminated_when_dap_connect_fails(self) -> None:
         child = _child_without_pipes()
         manager = SessionManager()
