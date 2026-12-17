@@ -265,9 +265,16 @@ class DebugSession:
 
     def abort_startup(self, error: BaseException) -> None:
         """The launch worker owns cleanup until the manager accepts the session."""
+        unconnected = self.dap is not None and self.dap.sock is None
         cleanup_after_error(error, self.terminate)
         if sys.platform == "win32" and self.proc is not None:
             cleanup_after_error(error, self.proc.close_job)
+        elif unconnected and self._shutdown.is_set() and self._dap_port is not None:
+            # On POSIX debugpy detaches its adapter. If we stopped Python
+            # before it connected back, the adapter can still be waiting
+            # for its first connection. An immediate EOF lets it exit.
+            with suppress(OSError):
+                socket.create_connection(("127.0.0.1", self._dap_port), timeout=_CONNECT_RETRY_INTERVAL).close()
 
     # ------------------------------------------------------------------
     # Internal helpers

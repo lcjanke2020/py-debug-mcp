@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -208,6 +209,39 @@ async def test_signal_while_a_session_is_starting(
             _kill_leftover(launched)
             call.cancel()
             await asyncio.gather(call, return_exceptions=True)
+
+
+@requires_posix_signals
+def test_shutdown_releases_the_adapter_before_the_first_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Hold Python just before it connects back to the detached adapter.
+    # Only the target uses -m. The adapter runs from its own directory.
+    (tmp_path / "sitecustomize.py").write_text("""\
+import sys, time
+if sys.argv[0] == "-m":
+    sys.addaudithook(lambda event, args: time.sleep(30) if event == "socket.connect" else None)
+""")
+    endpoints = tmp_path / "endpoints.json"
+    env = {"DEBUGPY_ADAPTER_ENDPOINTS": str(endpoints), "PYTHONPATH": str(tmp_path)}
+    (tmp_path / "app.py").write_text("pass")
+    manager = SessionManager()
+    # Keep the worker between connection attempts until shutdown wakes it.
+    monkeypatch.setattr(session_manager, "_CONNECT_RETRY_INTERVAL", 15)
+    with ThreadPoolExecutor() as pool:
+        call = pool.submit(manager.create_session, cwd=str(tmp_path), script="app.py", python_executable=sys.executable, env=env, breakpoint_lines=[])
+        try:
+            assert wait_until(lambda: endpoints.exists() and endpoints.stat().st_size > 0, timeout=10)
+            port = json.loads(endpoints.read_text())["client"]["port"]
+        finally:
+            manager.terminate_all()
+        with pytest.raises(RuntimeError, match="shutting down"):
+            call.result(timeout=5)
+
+    # debugpy removes this file when its listeners close. Release the
+    # adapter ourselves on failure so a regression can't strand it.
+    if not wait_until(lambda: not endpoints.exists(), timeout=5):
+        with suppress(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        pytest.fail("the detached adapter outlived the cancelled launch")
 
 
 @requires_posix_signals
