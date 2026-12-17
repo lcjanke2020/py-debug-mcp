@@ -29,6 +29,12 @@ runner must replace itself with Python (for example, `exec "$@"` in a shell
 wrapper) or forward SIGTERM and wait for Python to exit. A wrapper that
 only waits can leave Python running when the wrapper dies.
 
+Before debugpy attaches, even a successful debugger disconnect cannot be
+relied on to stop Python. If Python startup code ignores SIGTERM, a
+forwarding wrapper or `uv` may still be waiting after the ten-second grace
+period. The server can then kill only the process it started. Pass the
+interpreter as `python_executable` without a wrapper in that case.
+
 This also limits cleanup during environment preparation. Stopping `uv`
 prevents it from launching the target, but a build hook it already started
 can finish writing files after shutdown. A new launch could overlap that

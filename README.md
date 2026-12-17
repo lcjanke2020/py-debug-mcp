@@ -177,6 +177,8 @@ A custom runner may run on another filesystem, so its Python still needs `debugp
 
 On Linux and macOS, a custom runner must replace itself with Python (for example, `exec "$@"` in a shell wrapper) or forward SIGTERM and wait for Python to exit. Otherwise, stopping the server during startup can leave Python running. On Windows the session's Job Object covers both the runner and its local children.
 
+Before debugpy attaches on POSIX, Python started through `uv` or a forwarding wrapper must also respond to SIGTERM. If startup code such as `sitecustomize.py` ignores it, use `python_executable` to launch Python directly so the server can kill it after the grace period.
+
 When `create_session` uses `uv` on POSIX, a build hook that `uv` already started can keep writing to the project after shutdown. To avoid overlapping builds on restart, prepare a virtual environment first and pass its Python as `python_executable`.
 
 - **`connect_timeout`** (default `30`) is how many seconds `create_session` waits for `debugpy` to start listening. A runner can need a while before it starts Python at all: a first `uv run` builds the environment. If the time runs out, the error names the limit and includes the end of the debuggee's stderr; pass a larger value and try again.

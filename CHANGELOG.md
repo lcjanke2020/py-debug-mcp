@@ -19,7 +19,8 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ### Server shutdown
 
-- **Fixed [#9](https://github.com/lcjanke2020/py-debug-mcp/issues/9).** Stopping the server cancels pending launches, even with a long `connect_timeout`. On Linux and macOS, custom runners must replace themselves with Python or forward SIGTERM and wait for Python to exit.
+- **Fixed [#9](https://github.com/lcjanke2020/py-debug-mcp/issues/9).** Stopping the server cancels pending launches, even with a long `connect_timeout`.
+- **Breaking.** On Linux and macOS, a custom runner that only waits for Python can now leave it running if shutdown interrupts startup. Use `exec` to replace the runner with Python, or forward SIGTERM and wait for Python to exit. [Runner requirements and limits](docs/pending-launch-shutdown.md#four-approaches).
 - **Dependency.** The server requires `mcp>=1.27,<2`. With 1.26, shutdown could stall while an environment check was running, even after the SSE stream closed.
 - **Dependency.** The server excludes `sse-starlette` 3.0.x because connected streams could miss the shutdown signal and keep the server running.
 - **Fixed [#8](https://github.com/lcjanke2020/py-debug-mcp/issues/8).** Stopping the server with an SSE client connected no longer sends a second empty HTTP response or logs the resulting ASGI traceback.
