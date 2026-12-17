@@ -2,6 +2,7 @@
 
 import ctypes as ct
 import json
+import shutil
 import signal
 import subprocess
 import sys
@@ -46,6 +47,8 @@ subprocess.Popen([sys.executable, '-S', '-c', {_CHILD!r}])
 
 @pytest.fixture(params=["venv", "uv", "wrapper"])
 def launch(request, tmp_path: Path, forwarding_runner: list[str]) -> dict:
+    if request.param == "uv" and shutil.which("uv") is None:
+        pytest.skip("requires uv")
     project = tmp_path / "test project"
     project.mkdir()
     env = {"UV_OFFLINE": "1", "UV_CACHE_DIR": str(tmp_path / "cache"), "UV_PYTHON": sys.executable}

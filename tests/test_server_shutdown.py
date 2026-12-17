@@ -9,6 +9,7 @@ see the signal handling of the web server.
 import asyncio
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 requires_posix_signals = pytest.mark.skipif(os.name != "posix", reason="server shutdown via POSIX signals")
+requires_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="requires uv")
 
 DEBUGGEE = """\
 import os
@@ -111,6 +113,7 @@ def test_the_server_of_a_test_ends_the_program_of_a_session_that_is_left_open(tm
 
 
 @requires_posix_signals
+@requires_uv
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
@@ -175,7 +178,7 @@ def test_signal_ends_the_program_under_debug(
 @requires_posix_signals
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
-@pytest.mark.parametrize("mode", ["slow-runner", "uv"])
+@pytest.mark.parametrize("mode", ["slow-runner", pytest.param("uv", marks=requires_uv)])
 async def test_signal_while_a_session_is_starting(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
