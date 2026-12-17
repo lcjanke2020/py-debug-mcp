@@ -15,6 +15,7 @@ import atexit
 import logging
 import os
 import signal
+import sys
 import threading
 from typing import Annotated, Any, TYPE_CHECKING
 
@@ -890,34 +891,31 @@ def resolve_port(port: int | None) -> int:
     return int(os.environ.get("PY_DEBUG_MCP_PORT", str(DEFAULT_PORT)))
 
 
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+if sys.platform == "win32":
+    _STOP_SIGNALS += (signal.SIGBREAK,)
+
+
 def terminate_sessions_undisturbed(manager: SessionManager) -> None:
-    """Terminate all sessions; a further SIGTERM or SIGINT does not cut that short.
+    """Terminate all sessions without interruption by a second stop signal.
 
     Terminating a session can take seconds.  A signal in that time would
     otherwise end the process, or raise `KeyboardInterrupt`, before the
-    remaining sessions are done.  Both signals are therefore ignored from
+    remaining sessions are done.  Stop signals are therefore ignored from
     here on; the caller is about to end the process anyway.
     """
     if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        for signum in _STOP_SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
     manager.terminate_all()
 
 
-def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
-    """Make SIGTERM end the debug sessions before it ends the server.
+def terminate_sessions_on_signal(manager: SessionManager) -> None:
+    """Cancel pending launches before the event loop joins its workers.
 
-    The web server handles SIGTERM itself: it shuts down, puts back the
-    handler that was installed before it started, and raises the signal
-    again.  With the default handler the process dies at that point, and
-    `atexit` hooks do not run, so the programs under debug would be left
-    running.  The handler installed here is the one that is put back.  It
-    terminates the sessions and then lets the signal end the process in
-    the default way, so the exit status still shows the signal.
-
-    SIGINT needs no handler: Python turns it into `KeyboardInterrupt`,
-    the interpreter exits normally, and the `atexit` hook that
-    `run_server` registers terminates the sessions.
+    Uvicorn restores these handlers and replays the signal after closing
+    the transport. Waiting for atexit on Ctrl+C would let a slow launch
+    finish first. The default SIGTERM and Ctrl+Break handlers skip atexit.
 
     Signal handlers can only be set from the main thread.  From any other
     thread this function does nothing, as the web server does with its
@@ -930,10 +928,13 @@ def terminate_sessions_on_sigterm(manager: SessionManager) -> None:
         try:
             terminate_sessions_undisturbed(manager)
         finally:
-            signal.signal(signum, signal.SIG_DFL)
-            signal.raise_signal(signum)
+            if sys.platform != "win32":
+                # Preserve the exit status expected by POSIX service managers.
+                signal.signal(signum, signal.SIG_DFL)
+                signal.raise_signal(signum)
 
-    signal.signal(signal.SIGTERM, handle)
+    for signum in _STOP_SIGNALS:
+        signal.signal(signum, handle)
 
 
 def run_server(
@@ -950,7 +951,7 @@ def run_server(
 
     manager = SessionManager()
     atexit.register(terminate_sessions_undisturbed, manager)
-    terminate_sessions_on_sigterm(manager)
+    terminate_sessions_on_signal(manager)
     server = create_mcp_server(host=host, port=port, manager=manager)
 
     logger.info(

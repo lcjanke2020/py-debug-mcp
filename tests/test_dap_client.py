@@ -8,6 +8,7 @@ import json
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -41,6 +42,39 @@ def wired() -> Iterator[tuple[DAPClient, socket.socket]]:
 
 
 class TestDeadlines:
+    @pytest.mark.parametrize("blocked", ["read", "write"])
+    def test_shutdown_interrupts_startup_io(self, wired, blocked) -> None:
+        client, peer = wired
+        cancel = client.startup_cancel = threading.Event()
+        peer.settimeout(5)
+        with ThreadPoolExecutor() as pool:
+            if blocked == "read":
+                request = pool.submit(client.initialize)
+            else:
+                client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                request = pool.submit(client.send_request, "setBreakpoints", {"source": "x" * 4_000_000})
+            assert peer.recv(1024)
+            cancel.set()
+            with pytest.raises(RuntimeError, match="shutting down"):
+                request.result(timeout=5)
+        # The owner still needs to prepare Windows cleanup before disconnect.
+        assert client.sock.fileno() >= 0
+
+    def test_slow_setup_keeps_the_request_deadline_and_partial_frame(self, wired, monkeypatch) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client._STARTUP_POLL", 0.01)
+        client.startup_cancel = threading.Event()
+        response = _frame({"type": "response", "request_seq": 1, "success": True})
+        peer.sendall(response[:-1])
+        with ThreadPoolExecutor() as pool:
+            request = pool.submit(client.initialize)
+            peer.settimeout(5)
+            assert peer.recv(1024)
+            time.sleep(0.1)
+            peer.sendall(response[-1:])
+            assert request.result(timeout=5)["success"]
+
     def test_wait_for_event_returns_none_at_the_deadline_on_a_silent_socket(self, wired) -> None:
         client, _ = wired
         started = time.monotonic()

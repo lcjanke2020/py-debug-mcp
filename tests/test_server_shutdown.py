@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
@@ -22,7 +23,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 
 from py_debug_mcp.server import session_manager
-from py_debug_mcp.server.mcp_app import terminate_sessions_on_sigterm
+from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal
 from py_debug_mcp.server.session_manager import SessionManager
 from tests.server_process import running_server, wait_until
 
@@ -171,37 +172,42 @@ def test_signal_ends_the_program_under_debug(
 
 
 @requires_posix_signals
-def test_sigterm_while_a_session_is_starting(
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("mode", ["slow-runner", "uv"])
+async def test_signal_while_a_session_is_starting(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
+    signum: signal.Signals,
+    mode: str,
 ) -> None:
-    """A program that is launched but not yet a registered session must not be left behind."""
+    """The server must stop the launch before the old 45-second wait expires."""
     proc, port = server
     script = tmp_path / "sleeper.py"
     script.write_text(DEBUGGEE, encoding="utf-8")
-    launched_file = tmp_path / "launched.pid"
-    # The runner records its pid and waits before it becomes the program, so
-    # `create_session` is still in flight when the signal arrives.
-    runner = ["/bin/sh", "-c", f'echo $$ > "{launched_file}"; sleep 3; exec "$@"', "runner"]
+    marker = tmp_path / "debuggee.pid"
+    options = {"script": str(script), "args": [str(marker)], "cwd": str(tmp_path), "breakpoint_lines": [], "connect_timeout": 120}
+    delay = "import os, pathlib, sys, time\npathlib.Path('launched.pid').write_text(str(os.getpid()))\ntime.sleep(50)\n"
+    if mode == "slow-runner":
+        options.update(runner=[sys.executable, "-c", delay + "os.execvp(sys.argv[1], sys.argv[1:])"], python_executable=sys.executable)
+    else:
+        # Delay Python itself so that the default uv runner already has a child.
+        (tmp_path / "sitecustomize.py").write_text(delay)
+        options.update(env={"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", "UV_PYTHON": sys.executable})
 
-    def create() -> None:
-        # The server goes away during the call; how the client sees that is not under test.
-        with suppress(BaseException):
-            asyncio.run(_create_session(port, script, tmp_path / "debuggee.pid", runner))
-
-    client = threading.Thread(target=create, daemon=True)
-    client.start()
-    launched = _read_pid(launched_file, "the launched process")
-
-    try:
-        proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=30)
-
-        assert wait_until(lambda: not _is_running(launched), timeout=15), f"the launched process (pid {launched}) is still running after the server got SIGTERM"
-        assert proc.returncode == -signal.SIGTERM
-    finally:
-        _kill_leftover(launched)
-        client.join(timeout=10)
+    async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        call = asyncio.create_task(client.call_tool("create_session", options))
+        launched = await asyncio.to_thread(_read_pid, tmp_path / "launched.pid", "the launched process")
+        try:
+            proc.send_signal(signum)
+            assert await asyncio.to_thread(proc.wait, timeout=15) == -signum
+            assert not _is_running(launched)
+            assert not marker.exists()
+        finally:
+            _kill_leftover(launched)
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
 
 
 @requires_posix_signals
@@ -241,7 +247,7 @@ def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
     tmp_path: Path,
     second: signal.Signals,
 ) -> None:
-    """After Ctrl+C the cleanup runs in the atexit hook; a further signal must not end the server before it is done."""
+    """After Ctrl+C a further signal must not end the server before cleanup finishes."""
     proc, port = server
     script = tmp_path / "sleeper.py"
     script.write_text(DEBUGGEE, encoding="utf-8")
@@ -274,7 +280,7 @@ class TestWithoutAServerProcess:
 
         def install() -> None:
             try:
-                terminate_sessions_on_sigterm(SessionManager())
+                terminate_sessions_on_signal(SessionManager())
             except BaseException as exc:  # noqa: BLE001 — reported to the test thread
                 errors.append(exc)
 
@@ -297,26 +303,23 @@ class TestWithoutAServerProcess:
                 constructing.set()
                 finish.wait(timeout=10)
 
-            def terminate(self) -> None:
+            def abort_startup(self, error: BaseException) -> None:
+                assert "shutting down" in str(error)
                 terminated.append(self.session_id)
 
         monkeypatch.setattr(session_manager, "DebugSession", SlowSession)
         manager = SessionManager()
-        creator = threading.Thread(
-            target=lambda: manager.create_session(script="program.py", breakpoint_lines=[], runner=[]),
-        )
-        creator.start()
-        assert constructing.wait(timeout=5)
-
-        stopper = threading.Thread(target=manager.terminate_all)
-        stopper.start()
-        stopper.join(timeout=0.5)
-        assert stopper.is_alive(), "terminate_all returned while a session was still starting"
-
-        finish.set()
-        stopper.join(timeout=5)
-        creator.join(timeout=5)
-        assert not stopper.is_alive()
+        with ThreadPoolExecutor() as pool:
+            creator = pool.submit(manager.create_session, script="program.py", breakpoint_lines=[], runner=[])
+            assert constructing.wait(timeout=5)
+            stopper = pool.submit(manager.terminate_all)
+            assert manager._shutting_down.wait(timeout=5)  # noqa: SLF001
+            assert not stopper.done()
+            finish.set()
+            stopper.result(timeout=5)
+            with pytest.raises(RuntimeError, match="shutting down"):
+                creator.result(timeout=5)
+        assert manager.get_session("slow") is None
         assert terminated == ["slow"]
 
     def test_terminate_all_does_not_wait_after_a_failed_start(self, monkeypatch: pytest.MonkeyPatch) -> None:
