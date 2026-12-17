@@ -122,6 +122,7 @@ $action = New-ScheduledTaskAction -Execute $pythonw -WorkingDirectory $serviceDi
 $principal = New-ScheduledTaskPrincipal -UserId $account.Name -LogonType Interactive -RunLevel Limited
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account.Name
 $options = @{
+    Priority = 5
     ExecutionTimeLimit = [TimeSpan]::Zero
     MultipleInstances = 'IgnoreNew'
     AllowStartIfOnBatteries = $true
@@ -134,11 +135,16 @@ $definition = New-ScheduledTask -Action $action -Principal $principal -Trigger $
 $definition.Actions | Format-List Execute,Arguments,WorkingDirectory
 $definition.Principal | Format-List UserId,LogonType,RunLevel
 $definition.Triggers | Format-List UserId,Enabled
-$definition.Settings | Format-List ExecutionTimeLimit,MultipleInstances,RunOnlyIfIdle,DisallowStartIfOnBatteries,StopIfGoingOnBatteries,RestartCount,RestartInterval
+$definition.Settings | Format-List Priority,ExecutionTimeLimit,MultipleInstances,RunOnlyIfIdle,
+    DisallowStartIfOnBatteries,StopIfGoingOnBatteries,RestartCount,RestartInterval
 ```
 
 Confirm the executable, quoted paths, port and account. Look for `Interactive`
-and `Limited`. An [execution time limit](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-executiontimelimit)
+and `Limited`. [Priority 5](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-priority)
+starts the server at normal process priority. At the default of 7, the
+server and the programs it launches can run below normal priority.
+
+An [execution time limit](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-executiontimelimit)
 of `PT0S` removes the default 72-hour cutoff. The
 [other settings](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/new-scheduledtasksettingsset)
 allow starting and continuing on battery without waiting for idle time.
