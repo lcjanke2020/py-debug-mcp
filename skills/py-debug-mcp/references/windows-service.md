@@ -115,7 +115,7 @@ your client.
 ## 3. Preview the task
 
 This builds the task in memory. If a task with this name already exists,
-the preview shows its registered action first. The trigger and principal
+the preview shows its saved action and settings first. The trigger and principal
 use the same account. The [interactive logon type](https://learn.microsoft.com/en-us/windows/win32/taskschd/principal-logontype)
 uses your existing sign-in without storing a password in the launcher.
 
@@ -135,17 +135,19 @@ $options = @{
 }
 $settings = New-ScheduledTaskSettingsSet @options
 $definition = New-ScheduledTask -Action $action -Principal $principal -Trigger $trigger -Settings $settings
+$fields = 'Priority', 'ExecutionTimeLimit', 'MultipleInstances', 'RunOnlyIfIdle',
+    'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'RestartCount', 'RestartInterval'
 $existing = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
 if ($existing) {
-    'Registered action'
+    'Registered task'
     $existing.Actions | Format-List Execute,Arguments,WorkingDirectory
+    $existing.Settings | Format-List -Property $fields
 }
-'Proposed action'
+'Proposed task'
 $definition.Actions | Format-List Execute,Arguments,WorkingDirectory
+$definition.Settings | Format-List -Property $fields
 $definition.Principal | Format-List UserId,LogonType,RunLevel
 $definition.Triggers | Format-List UserId,Enabled
-$definition.Settings | Format-List Priority,ExecutionTimeLimit,MultipleInstances,RunOnlyIfIdle,
-    DisallowStartIfOnBatteries,StopIfGoingOnBatteries,RestartCount,RestartInterval
 ```
 
 Confirm the executable, quoted paths, port and account. Look for `Interactive`
@@ -237,9 +239,11 @@ Stopping leaves the sign-in trigger in place.
   environment rerun `uv sync --dev`. Repeat [step 1](#1-identify-the-account-and-installation)
   with the same port, then [preview the task](#3-preview-the-task).
   Compare `Execute` (the path to `pythonw.exe`), `Arguments` (including
-  the uv directory) and `WorkingDirectory` in both actions. If they match,
-  restart the task. If a path changed, review the launcher at the proposed
-  path, unregister the stopped task below and repeat steps 4–5.
+  the uv directory), `WorkingDirectory` and the task settings in both
+  sections. [Starting a task](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/start-scheduledtask)
+  uses its registered definition. If the action and settings already match,
+  restart the task. To apply a change, **even just a new `Priority`**, review
+  the launcher, unregister the stopped task below and repeat steps 4–5.
 - **Suspend startup** with `Disable-ScheduledTask -TaskPath '\' -TaskName $taskName`.
   Use `Enable-ScheduledTask` with the same arguments to restore it.
 - **Remove startup** by unregistering the stopped task. Review the confirmation.
