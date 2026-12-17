@@ -29,6 +29,17 @@ runner must replace itself with Python (for example, `exec "$@"` in a shell
 wrapper) or forward SIGTERM and wait for Python to exit. A wrapper that
 only waits can leave Python running when the wrapper dies.
 
+This also limits cleanup during environment preparation. Stopping `uv`
+prevents it from launching the target, but a build hook it already started
+can finish writing files after shutdown. A new launch could overlap that
+work. Use a prepared virtual environment to avoid a build at launch.
+
+The debugger itself can leave a listener behind. On POSIX, debugpy starts
+a detached adapter before Python connects back to it. If shutdown stops
+Python in that window, the worker makes one bounded connection to the
+adapter and immediately closes it. That lets the adapter exit without
+starting the target script.
+
 ### B. Isolate selected custom runners
 
 A private POSIX process group lets the server signal a wrapper and its
