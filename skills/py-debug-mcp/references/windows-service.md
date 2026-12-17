@@ -177,23 +177,25 @@ Start-ScheduledTask -TaskPath '\' -TaskName $taskName
 
 ## 5. Verify the listener and the MCP connection
 
-Wait a few seconds. Expect `Running`. Match the listener's process ID to the
-latest `Starting py-debug-mcp PID` line in the log and check its command line
-for your launcher. The virtual environment can start a second `pythonw.exe`,
-so the listener may be a child of the task's action process.
+Wait a few seconds. Expect `Running`. Find the live listener's process ID
+in the log and check its command line for your launcher and port. Each
+launch attempt writes a PID, including `--help`, so the last entry can
+belong to another process. The virtual environment can start a second
+`pythonw.exe`, so the listener may be a child of the task's action process.
 
 ```powershell
 Get-ScheduledTask -TaskName $taskName -TaskPath '\' | Format-List TaskName,State
 Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\' | Format-List LastRunTime,LastTaskResult
-Select-String -LiteralPath $log -Pattern '^Starting py-debug-mcp PID ' |
-    Select-Object -Last 1 -ExpandProperty Line
 $listener = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $port
+Select-String -LiteralPath $log -Pattern "^Starting py-debug-mcp PID $($listener.OwningProcess)$" |
+    Select-Object -Last 1 -ExpandProperty Line
 Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" |
     Format-List ProcessId,ExecutablePath,CommandLine
 "http://127.0.0.1:$port/sse"
 ```
 
-Once you've verified the listener, connect your MCP client to the URL
+If the PID is missing or the command line differs, check the task and log
+before connecting. Once you've verified the listener, connect your MCP client to the URL
 printed above. Call the MCP tool `health_check` and expect `{"ok": true, "status": "running"}`.
 There is no HTTP `/health` route.
 
