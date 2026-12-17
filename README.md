@@ -80,7 +80,7 @@ answer = 6 * 7
 print(answer)
 ```
 
-Ask the client to make these tool calls. Replace `/path/to/example` with the absolute directory containing the file. Each call uses the previous result where indicated.
+Ask the client to make these tool calls. Replace `/path/to/example` with the absolute directory containing the file, for example `C:/work/example` on Windows. Each call uses the previous result where indicated.
 
 ```python
 check_environment(cwd="/path/to/example")
@@ -104,6 +104,7 @@ The repository has an [Agent Skill](https://agentskills.io/) in [`skills/py-debu
 - **Skill**: [`SKILL.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/SKILL.md) (quick start, launch modes, debugging workflow, and client configuration)
 - **macOS persistent service (`launchd`)**: [`references/launchd-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/launchd-service.md)
 - **Linux persistent service (`systemd --user`)**: [`references/systemd-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/systemd-service.md)
+- **Windows 11 sign-in (Task Scheduler)**: [`references/windows-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/windows-service.md) (requires a build with Windows Job Object cleanup)
 - **Troubleshooting**: [`references/troubleshooting.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/troubleshooting.md) (port conflicts, MCP config errors, breakpoints, handshakes after a restart, and Playwright display setup)
 - **Demos**: [`references/demos.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/demos.md) (the demo targets in this repository)
 
@@ -325,6 +326,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │           ├── demos.md            Checked-in demo catalog
 │           ├── launchd-service.md  macOS Launch Agent setup
 │           ├── systemd-service.md  Linux systemd user service setup
+│           ├── windows-service.md  Windows Task Scheduler setup at sign-in
 │           └── troubleshooting.md  Common issues and cleanup
 ├── scripts/
 │   └── check_dist.py           Release-artifact content check
@@ -459,7 +461,8 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 - By default, the MCP server binds to `127.0.0.1` (configurable via `--host`), and `debugpy`/DAP listeners always bind to `127.0.0.1` on an ephemeral port.
 - **Localhost is not an authentication boundary.** `py-debug-mcp` does not implement authentication. Any local process or client that can reach the SSE endpoint can execute arbitrary Python code under the OS user account running `py-debug-mcp`.
 - **Do not bind `--host` to a non-loopback interface** (such as `0.0.0.0`) or expose the port to a network without strong authentication and network isolation.
-- The server cannot attach to an existing process. Each `create_session` call starts a new one. On `Ctrl+C` (SIGINT) or SIGTERM, the server stops active environment checks and ends the debug sessions it manages. A server killed with SIGKILL cannot clean up.
+- The server cannot attach to an existing process. Each `create_session` call starts a new one. On POSIX, `Ctrl+C` (SIGINT) or SIGTERM stops active environment checks and ends the debug sessions the server manages. A server killed with SIGKILL cannot clean up.
+- Windows ends the remaining processes in each session's Job Object when the server exits, even if it exits abruptly. Save your work and call `terminate_session` for each session before pressing `Ctrl+C` in the server terminal or stopping the scheduled task.
 
 ### High-Privilege Tools
 
