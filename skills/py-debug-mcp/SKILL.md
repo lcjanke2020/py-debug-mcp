@@ -7,7 +7,8 @@ description: >
   through code, inspect variables, and evaluate expressions over MCP.
   The server handles all subprocess and debugpy lifecycle management,
   so you never start debugpy manually. Use this skill for setup,
-  persistent service installation (macOS launchd and Linux systemd),
+  persistent service installation (macOS launchd, Linux systemd and
+  Windows Task Scheduler),
   launch mode selection, workflow guidance, SSE transport configuration,
   and troubleshooting. Playwright page-state inspection is available when
   the debuggee happens to be a Playwright test, but is not required.
@@ -59,7 +60,7 @@ Use this skill when you need to:
 - install or verify `py-debug-mcp` locally
 - wire the MCP server into Copilot CLI, Gemini CLI, Claude Code, or another MCP client
 - understand the usual debug session flow
-- run the SSE server manually or as a persistent service (launchd on macOS, systemd on Linux)
+- run the SSE server manually or as a persistent service (launchd on macOS, systemd on Linux, Task Scheduler on Windows)
 - troubleshoot session startup, breakpoint, or Playwright display issues
 - run the checked-in demos
 
@@ -348,7 +349,7 @@ Point your MCP client at `http://127.0.0.1:<port>/sse`:
 To stop a server that you started by hand, call `terminate_session`
 for every active session first, then press `Ctrl+C`.
 
-> **Stopping with open sessions:** `Ctrl+C` (SIGINT) and `kill <PID>`
+> **Stopping with open sessions on POSIX:** `Ctrl+C` (SIGINT) and `kill <PID>`
 > (SIGTERM) also end the `debugpy` subprocesses of sessions that are
 > still open. In 0.1.0, SIGTERM stopped the server and left those
 > programs running. `kill -9` (SIGKILL) gives no version a chance to
@@ -381,6 +382,19 @@ for full setup instructions covering:
 - Upgrading to a new version
 - Quick reference command table
 - systemd-specific troubleshooting
+
+### Windows 11: Start at sign-in (Task Scheduler)
+
+Follow [references/windows-service.md](references/windows-service.md) to
+check for Windows Job Object cleanup, prepare a windowless launcher and
+preview a task for the signed-in user. Register it only if the user wants
+automatic startup. Keep it at normal privileges on `127.0.0.1`. Any local
+client that can reach the server can run code as that user.
+
+Verify the listener's process ID against the log before connecting. Pass
+the project's absolute `cwd` to `check_environment` and `create_session`.
+End sessions with `terminate_session` before stopping the task. A scheduled
+stop can be abrupt and ends the remaining processes in each session's job.
 
 ---
 

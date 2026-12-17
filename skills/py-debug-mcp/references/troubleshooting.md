@@ -2,13 +2,21 @@
 
 General troubleshooting for the `py-debug-mcp` MCP debug server. For
 platform-specific service issues, see
-[launchd-service.md](launchd-service.md#troubleshooting) (macOS) or
-[systemd-service.md](systemd-service.md#troubleshooting) (Linux).
+[launchd-service.md](launchd-service.md#troubleshooting) (macOS),
+[systemd-service.md](systemd-service.md#troubleshooting) (Linux) or
+[windows-service.md](windows-service.md#troubleshooting) (Windows).
 
 ## Port already in use
 
-The server log shows a bind error. On macOS it is `[Errno 48]`, on
-Linux `[Errno 98]`:
+On Windows, run `Get-NetTCPConnection -State Listen -LocalPort 9718` in
+PowerShell, substituting the configured port. Compare `OwningProcess` with
+the PID in the [task log](windows-service.md#5-verify-the-listener-and-the-mcp-connection).
+If another program owns the port, leave it running. For a registered
+task, [rebuild the action with a free port](windows-service.md#change-the-port)
+and update your MCP client with the new URL.
+
+On **macOS and Linux**, look for a bind error in the server log. macOS
+reports `[Errno 48]` and Linux reports `[Errno 98]`.
 
 ```text
 ERROR:    [Errno 98] error while attempting to bind on address ('127.0.0.1', 9718): [errno 98] address already in use
@@ -46,7 +54,7 @@ Common causes:
 
 1. **`uv` not found**: A target without a local `.venv` uses `uv run --isolated`. Put `uv` on the service PATH or set `python_executable` to a prepared interpreter.
 2. **Target file not found**: Set `cwd` and pass a `script`, `test_file`, or `primary_file` that resolves from that directory. Relative `env_file` paths also resolve against `cwd`. Absolute paths are safest when troubleshooting.
-3. **Missing debugger**. Run `check_environment` with the same launch options. Local sessions use the server's debugger. Repair a missing server dependency with `uv tool install --reinstall py-debug-mcp` and restart the service. For a custom runner, omit it or install debugpy with `uv pip install --python /path/to/python debugpy` in the wrapper's environment.
+3. **Missing debugger**. Run `check_environment` with the same launch options. Local sessions use the server's debugger. To repair a missing server dependency, stop the server, reinstall it from the same source and restart it. For PyPI, use `uv tool install --reinstall py-debug-mcp`. For a Windows task, follow the [upgrade instructions](windows-service.md#6-stop-update-or-remove). For a custom runner, omit it or install debugpy with `uv pip install --python /path/to/python debugpy` in the wrapper's environment.
 4. **Slow runner startup (`connect_timeout`)**: The default `connect_timeout` is 30 seconds. A first `uv run` that builds a virtualenv can take longer; check the debuggee stderr tail in the error message and retry with a larger `connect_timeout`.
 5. **Blank string argument**: Empty or whitespace-only values for `test_file`, `primary_file`, `module`, `script`, `python_executable`, `cwd`, or `env_file` are rejected. Omit any optional argument you do not want to set.
 6. **Target exits immediately**: Check `get_status` for `stdout` and `stderr` output.
@@ -116,9 +124,8 @@ server. A restart ends all sessions.
 
 ## MCP tools fail after server restart
 
-After the `py-debug-mcp` service restarts (`launchd` respawn,
-`systemctl --user restart`, or manual stop/start), MCP tool calls may
-fail. The client receives a JSON-RPC error:
+After the `py-debug-mcp` service restarts, MCP tool calls may fail.
+The client receives a JSON-RPC error:
 
 ```text
 {"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"Invalid request parameters","data":""}}
@@ -202,6 +209,17 @@ When invoking pytest, prefer `module="pytest"` with `args=[...]` over
 the deprecated `pytest_args=` shorthand.
 
 ## Full cleanup
+
+On Windows, use `list_sessions(include_exited=True)` and call
+`terminate_session` for each session you want to remove. Ending a session
+also ends its local child processes and releases the project's working
+directory. If cleanup fails, [retry with the same session ID](#stale-sessions).
+Before stopping the server, check with anyone else using it. Press `Ctrl+C`
+in its terminal or [stop the scheduled task](windows-service.md#6-stop-update-or-remove)
+and check that the listener is gone. Avoid stopping all Python processes
+by name.
+
+### macOS and Linux
 
 Work through these steps in order. Each one is needed only when the one
 before it was not possible or left something behind.
