@@ -214,11 +214,15 @@ async def test_signal_while_a_session_is_starting(
 @requires_posix_signals
 def test_shutdown_releases_the_adapter_before_the_first_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Hold Python just before it connects back to the detached adapter.
-    # Only the target uses -m. The adapter runs from its own directory.
     (tmp_path / "sitecustomize.py").write_text("""\
 import sys, time
-if sys.argv[0] == "-m":
-    sys.addaudithook(lambda event, args: time.sleep(30) if event == "socket.connect" else None)
+from pathlib import Path
+def pause_connect(event, args):
+    if event == "socket.connect":
+        Path("connecting").touch()
+        time.sleep(30)
+if "--listen" in sys.argv:
+    sys.addaudithook(pause_connect)
 """)
     endpoints = tmp_path / "endpoints.json"
     env = {"DEBUGPY_ADAPTER_ENDPOINTS": str(endpoints), "PYTHONPATH": str(tmp_path)}
@@ -229,7 +233,7 @@ if sys.argv[0] == "-m":
     with ThreadPoolExecutor() as pool:
         call = pool.submit(manager.create_session, cwd=str(tmp_path), script="app.py", python_executable=sys.executable, env=env, breakpoint_lines=[])
         try:
-            assert wait_until(lambda: endpoints.exists() and endpoints.stat().st_size > 0, timeout=10)
+            assert wait_until(lambda: (tmp_path / "connecting").exists() and endpoints.exists() and endpoints.stat().st_size > 0, timeout=10)
             port = json.loads(endpoints.read_text())["client"]["port"]
         finally:
             manager.terminate_all()
