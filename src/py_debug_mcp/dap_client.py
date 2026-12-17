@@ -106,19 +106,26 @@ class DAPClient:
         self._partial_write = False
 
     def disconnect(self, *, notify: bool = True, timeout: float = IO_TIMEOUT) -> None:
-        """Close even if the optional disconnect request cannot be sent."""
+        """Close even if the optional disconnect request fails.
+
+        A cancelled launch sends without blocking and allows one startup
+        poll for the reply. A zero timeout skips that wait as well.
+        """
         sock = self.sock
         try:
-            self._connection_lost()
             # After a short write the peer would read the disconnect as
             # part of the unfinished request.
             if sock is not None and notify and not self._partial_write:
-                # During setup, try once even if shutdown cancelled the
-                # request. A stalled adapter must not hold up cleanup.
-                if self.startup_cancel is not None:
-                    timeout = 0
+                cancel = self.startup_cancel
+                send_timeout = 0 if cancel is not None else timeout
                 with suppress(Exception):
-                    self.send_request("disconnect", {"terminateDebuggee": True}, timeout=timeout)
+                    seq = self.send_request("disconnect", {"terminateDebuggee": True}, timeout=send_timeout)
+                    if cancel is not None and cancel.is_set() and timeout > 0:
+                        # Closing immediately can break debugpy's pending
+                        # configurationDone reply before it handles disconnect.
+                        self.startup_cancel = None
+                        self.wait_for_response(seq, timeout=min(timeout, _STARTUP_POLL))
+            self._connection_lost()
         finally:
             self.sock = None
             if sock is not None:

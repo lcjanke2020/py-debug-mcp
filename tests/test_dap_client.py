@@ -88,6 +88,30 @@ class TestDeadlines:
             with pytest.raises(TimeoutError, match="Timed out sending a DAP message"):
                 client.send_request("initialize", timeout=1)
 
+    @pytest.mark.parametrize("timeout", [IO_TIMEOUT, 0])
+    def test_shutdown_while_configuration_done_is_pending(self, timeout: float) -> None:
+        client = DAPClient()
+        cancel = client.startup_cancel = threading.Event()
+        sock = client.sock = Mock(spec=socket.socket)
+
+        def send(data: memoryview) -> int:
+            cancel.set()
+            return len(data)
+
+        sock.send.side_effect = send
+        # debugpy answers configurationDone before it acts on disconnect.
+        sock.recv.side_effect = [_frame({"type": "response", "request_seq": seq, "success": True}) for seq in (1, 2)]
+        with pytest.raises(RuntimeError, match="shutting down"):
+            client.configuration_done()
+        client.disconnect(timeout=timeout)
+        sock.sendall.assert_called_once()
+        if timeout:
+            assert sock.recv.call_count == 2
+            assert 0 < sock.settimeout.call_args.args[0] <= 0.25
+        else:
+            sock.recv.assert_not_called()
+        sock.close.assert_called_once()
+
     def test_slow_setup_keeps_the_request_deadline_and_partial_frame(self, wired, monkeypatch) -> None:
         client, peer = wired
         monkeypatch.setattr("py_debug_mcp.dap_client._STARTUP_POLL", 0.01)
@@ -126,7 +150,7 @@ class TestDeadlines:
         assert json.loads(body) == {"seq": seq, "type": "request", "command": "threads"}
 
     @pytest.mark.parametrize("cancelled", [True, False])
-    def test_nonblocking_disconnect_notifies_a_writable_peer(self, wired, cancelled: bool) -> None:
+    def test_disconnect_notifies_a_writable_peer_even_without_a_reply(self, wired, cancelled: bool) -> None:
         client, peer = wired
         peer.settimeout(2)
         if cancelled:
