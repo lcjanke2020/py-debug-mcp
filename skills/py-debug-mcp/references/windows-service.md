@@ -64,9 +64,12 @@ For development with `uv sync --dev`, replace the last assignment with
 root. The task will run that checkout's code. Stop it before switching branches.
 
 Check the interpreter and cleanup implementation. If either import fails,
-stop here. To replace an older tool, stop any running server, follow the
-[upgrade instructions](#6-stop-update-or-remove) for your installation
-and repeat these checks.
+stop here. If you already registered a task, follow the
+[upgrade instructions](#6-stop-update-or-remove). Otherwise, stop any
+running server before replacing an older tool. For PyPI, run
+`uv tool install --python 3.14 "py-debug-mcp>=0.1.3"`. This also replaces
+an older pin. For a source install, run `uv tool install --reinstall --python 3.14 .`
+in the updated checkout. Then repeat the checks below.
 
 ```powershell
 $pythonw = (Get-Item -LiteralPath (Join-Path $serverEnv 'Scripts\pythonw.exe')).FullName
@@ -238,8 +241,11 @@ Stopping leaves the sign-in trigger in place.
   paths and connection identifiers. Keep only what you need.
 - **Upgrade** while stopped. For a tool installed from source, run
   `uv tool install --reinstall --python 3.14 .` in the updated checkout.
-  For a released package use `uv tool upgrade py-debug-mcp`. For a development
-  environment rerun `uv sync --dev`. Repeat [step 1](#1-identify-the-account-and-installation)
+  For PyPI, `uv tool upgrade py-debug-mcp` respects the original version
+  constraints. To replace a pin below 0.1.3, run
+  `uv tool install --python 3.14 "py-debug-mcp>=0.1.3"` instead.
+  For a development environment rerun `uv sync --dev`.
+  Repeat [step 1](#1-identify-the-account-and-installation)
   with the same port, then [preview the task](#3-preview-the-task).
   Compare `Execute` (the path to `pythonw.exe`), `Arguments` (including
   the uv directory), `WorkingDirectory` and the task settings in both

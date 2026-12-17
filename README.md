@@ -26,14 +26,16 @@ The server requires Python 3.14+. [uv](https://docs.astral.sh/uv/) can install i
 
 ### From PyPI
 
-On Windows 11 x64, run these commands in PowerShell. Use 0.1.3 or later for Windows process tree cleanup.
+On Windows 11 x64, run these commands in PowerShell. Windows process tree cleanup requires 0.1.3 or later.
+
+Stop any running server before upgrading. The install command replaces an older version pin.
 
 ```bash
-uv tool install --python 3.14 py-debug-mcp
+uv tool install --python 3.14 "py-debug-mcp>=0.1.3"
 py-debug-mcp
 ```
 
-`uvx py-debug-mcp` runs the server without installing it, and `pip install py-debug-mcp` works in any environment with Python 3.14 or later.
+To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.3" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.3"`.
 
 ### From a local checkout
 
