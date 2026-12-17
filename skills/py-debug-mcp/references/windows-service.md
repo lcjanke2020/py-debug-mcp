@@ -113,8 +113,9 @@ your client.
 
 ## 3. Preview the task
 
-This builds the task in memory. Its trigger and principal use the same
-account. The [interactive logon type](https://learn.microsoft.com/en-us/windows/win32/taskschd/principal-logontype)
+This builds the task in memory. If a task with this name already exists,
+the preview shows its registered action first. The trigger and principal
+use the same account. The [interactive logon type](https://learn.microsoft.com/en-us/windows/win32/taskschd/principal-logontype)
 uses your existing sign-in without storing a password in the launcher.
 
 ```powershell
@@ -133,6 +134,12 @@ $options = @{
 }
 $settings = New-ScheduledTaskSettingsSet @options
 $definition = New-ScheduledTask -Action $action -Principal $principal -Trigger $trigger -Settings $settings
+$existing = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+if ($existing) {
+    'Registered action'
+    $existing.Actions | Format-List Execute,Arguments,WorkingDirectory
+}
+'Proposed action'
 $definition.Actions | Format-List Execute,Arguments,WorkingDirectory
 $definition.Principal | Format-List UserId,LogonType,RunLevel
 $definition.Triggers | Format-List UserId,Enabled
@@ -226,9 +233,12 @@ Stopping leaves the sign-in trigger in place.
 - **Upgrade** while stopped. For a tool installed from source, run
   `uv tool install --reinstall --python 3.14 .` in the updated checkout.
   For a released package use `uv tool upgrade py-debug-mcp`. For a development
-  environment rerun `uv sync --dev`. Repeat step 1. If the interpreter or uv
-  moved, unregister the old task, review the existing launcher and repeat
-  steps 3–5. Otherwise restart the task.
+  environment rerun `uv sync --dev`. Repeat [step 1](#1-identify-the-account-and-installation)
+  with the same port, then [preview the task](#3-preview-the-task).
+  Compare `Execute` (the path to `pythonw.exe`), `Arguments` (including
+  the uv directory) and `WorkingDirectory` in both actions. If they match,
+  restart the task. If a path changed, review the launcher at the proposed
+  path, unregister the stopped task below and repeat steps 4–5.
 - **Suspend startup** with `Disable-ScheduledTask -TaskPath '\' -TaskName $taskName`.
   Use `Enable-ScheduledTask` with the same arguments to restore it.
 - **Remove startup** by unregistering the stopped task. Review the confirmation.
