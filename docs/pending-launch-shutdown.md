@@ -52,6 +52,11 @@ worker already sent `attach` and the adapter is still waiting for Python
 to connect, the adapter can keep listening until its own timeout expires.
 Server shutdown does not wait for that timeout.
 
+The server releases the port it selects before debugpy binds it. In the
+rare case that two launches pick the same port, a worker can connect to
+the other launch's adapter. Even the brief connection during POSIX
+cleanup can interrupt that launch.
+
 ### B. Isolate selected custom runners
 
 A private POSIX process group lets the server signal a wrapper and its
