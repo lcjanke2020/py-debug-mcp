@@ -40,10 +40,9 @@ logger = logging.getLogger(__name__)
 # runner can need a while before it starts Python at all: a first `uv run`
 # builds the environment.
 DEFAULT_CONNECT_TIMEOUT = 30.0
-# How long `SessionManager.terminate_all` waits for sessions that are still
-# being created or terminated: the default time to connect, plus room for the
-# setup after it.
-SHUTDOWN_WAIT = DEFAULT_CONNECT_TIMEOUT + 15.0
+# Backstop for a stuck worker. Launches don't have to finish connecting
+# before shutdown can stop their programs.
+SHUTDOWN_WAIT = 45.0
 _CONNECT_RETRY_INTERVAL = 0.25
 # After debugpy reports the end of the program, how long to wait for the
 # process itself to finish so that its exit code can be reported.
@@ -189,6 +188,7 @@ class DebugSession:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         breakpoint_config: str | None = None,
         breakpoint_confirmation: str | None = None,
+        shutdown: threading.Event | None = None,
     ) -> None:
         if connect_timeout <= 0:
             raise ValueError("create_session: `connect_timeout` must be greater than 0")
@@ -202,6 +202,7 @@ class DebugSession:
             with suppress(OSError):
                 self._launch_directory = directory_id(config.cwd)
         self._connect_timeout = connect_timeout
+        self._shutdown = shutdown or threading.Event()
         # *test_file* holds the session's *primary file*; the attribute
         # is named after the pytest shorthand.  In script mode this is
         # the script itself; in module mode it is the source file the
@@ -259,13 +260,25 @@ class DebugSession:
             self._connect_dap()
             self._setup_dap()
         except BaseException as error:
-            # SessionManager registers a session only after construction
-            # returns, so nothing else can reach the child process or the
-            # DAP socket if startup fails part-way.
-            cleanup_after_error(error, self.terminate)
-            if sys.platform == "win32" and self.proc is not None:
-                cleanup_after_error(error, self.proc.close_job)
+            self.abort_startup(error)
             raise
+
+    def abort_startup(self, error: BaseException) -> None:
+        """The launch worker owns cleanup until the manager accepts the session."""
+        unconnected = self.dap is not None and self.dap.sock is None
+        if self.dap is not None and self._shutdown.is_set():
+            # Setup can finish before registration notices shutdown.
+            # Give disconnect the same bounded wait in that case.
+            self.dap.startup_cancel = self._shutdown
+        cleanup_after_error(error, self.terminate)
+        if sys.platform == "win32" and self.proc is not None:
+            cleanup_after_error(error, self.proc.close_job)
+        elif unconnected and self._shutdown.is_set() and self._dap_port is not None:
+            # On POSIX debugpy detaches its adapter. If we stopped Python
+            # before it connected back, the adapter can still be waiting
+            # for its first connection. An immediate EOF lets it exit.
+            with suppress(OSError):
+                socket.create_connection(("127.0.0.1", self._dap_port), timeout=_CONNECT_RETRY_INTERVAL).close()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -302,11 +315,16 @@ class DebugSession:
         """Launch the program under debugpy, waiting for DAP client connection."""
         self._dap_port = _find_free_port()
         command = self._config.build_argv(dap_host="127.0.0.1", dap_port=self._dap_port)
+        self._check_shutdown()
         self.proc = self._config.start(command)
         if self.proc.stdout:
             self.stdout_buf = start_pipe_drain(self.proc.stdout)
         if self.proc.stderr:
             self.stderr_buf = start_pipe_drain(self.proc.stderr)
+
+    def _check_shutdown(self) -> None:
+        if self._shutdown.is_set():
+            raise RuntimeError("create_session: the server is shutting down")
 
     def _connect_dap(self) -> None:
         """Connect to debugpy, retrying until it listens or the connect timeout passes."""
@@ -315,6 +333,7 @@ class DebugSession:
         self.dap = DAPClient(port=self._dap_port)
         deadline = time.monotonic() + self._connect_timeout
         while True:
+            self._check_shutdown()
             if self.proc and self.proc.poll() is not None:
                 # A fast import failure can exit before the drain thread runs.
                 # A grandchild can hold the pipe open, so bound the wait.
@@ -329,8 +348,8 @@ class DebugSession:
                     f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{detail}",
                 )
             try:
-                self.dap.connect()
-            except ConnectionRefusedError as refused:
+                self.dap.connect(timeout=_CONNECT_RETRY_INTERVAL)
+            except (ConnectionRefusedError, TimeoutError) as refused:
                 if time.monotonic() >= deadline:
                     stderr = self.stderr_buf.text()
                     raise TimeoutError(
@@ -339,13 +358,16 @@ class DebugSession:
                         "(a first `uv run` builds the environment), pass a larger `connect_timeout`.\n"
                         f"{stderr[-2000:]}",
                     ) from refused
-                time.sleep(_CONNECT_RETRY_INTERVAL)
+                self._shutdown.wait(_CONNECT_RETRY_INTERVAL)
             else:
                 return
 
     def _setup_dap(self) -> None:
         """Initialize DAP, set breakpoints, and signal configuration done."""
         dap = self._require_dap()
+        # Let the worker notice shutdown without closing the socket from
+        # another thread. Windows must capture job members before disconnect.
+        dap.startup_cancel = self._shutdown
         dap.initialize()
         dap.begin_attach()
         # Both the runner and DAP requests can take time. Check the launch
@@ -357,7 +379,9 @@ class DebugSession:
         if self._exception_filters is not None:
             dap.set_exception_breakpoints(self._exception_filters)
         self._check_restore_paths()
+        self._check_shutdown()
         dap.configuration_done()
+        dap.startup_cancel = None
         self._inspector = PageInspector(dap)
 
     def _disconnect_dap(self) -> None:
@@ -1219,12 +1243,12 @@ class SessionManager:
         # and `terminate_session` removes a session before it ends it.
         self._in_flight = 0
         self._none_in_flight = threading.Condition(self._lock)
-        self._shutting_down = False
+        self._shutting_down = threading.Event()
         self._probes: set[threading.Event] = set()
 
     def _begin(self, tool: str, probe: threading.Event | None = None) -> None:
         with self._lock:
-            if self._shutting_down:
+            if self._shutting_down.is_set():
                 raise RuntimeError(f"{tool}: the server is shutting down")
             if probe is not None:
                 self._probes.add(probe)
@@ -1348,9 +1372,16 @@ class SessionManager:
             connect_timeout=connect_timeout,
             breakpoint_config=breakpoint_config,
             breakpoint_confirmation=breakpoint_confirmation,
+            shutdown=self._shutting_down,
         )
         with self._lock:
-            self._sessions[session.session_id] = session
+            cancelled = self._shutting_down.is_set()
+            if not cancelled:
+                self._sessions[session.session_id] = session
+        if cancelled:
+            error = RuntimeError("create_session: the server is shutting down")
+            session.abort_startup(error)
+            raise error
         logger.info(
             "Created session %s for %s",
             session.session_id,
@@ -1398,20 +1429,13 @@ class SessionManager:
     def terminate_all(self) -> None:
         """Terminate all active sessions (used on server shutdown).
 
-        Refuse new launches and checks, and ask probe workers to stop their
-        process groups before the server exits.
-
-        A session that another thread is still creating has launched its
-        program but is not registered yet, and a session that another
-        thread is terminating is no longer registered.  Wait for both
-        first, so that no program is left behind.  A constructor that
-        fails terminates its own program.  The wait is limited to
-        `SHUTDOWN_WAIT` seconds, so that a launch that hangs cannot keep
-        the server from stopping; a program that is still being launched
-        at that point may be left running.
+        Refuse new work and wake pending launch and probe workers. Wait
+        for them to stop their own processes and for any explicit stops
+        to finish before draining registered sessions. Bound the wait in
+        case a worker is stuck outside the cancellable operations.
         """
         with self._none_in_flight:
-            self._shutting_down = True
+            self._shutting_down.set()
             for probe in self._probes:
                 probe.set()
             if self._sessions or self._in_flight:

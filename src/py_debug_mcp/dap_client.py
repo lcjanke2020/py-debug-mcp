@@ -20,9 +20,9 @@ logger = logging.getLogger(__name__)
 
 LOCAL_HOST = "127.0.0.1"
 DEFAULT_PORT = 5678
-# Upper bound for a single blocking send, and for a read when the caller
-# gives no deadline.
+# Upper bound for a single blocking send.
 IO_TIMEOUT = 30.0
+_STARTUP_POLL = 0.25
 _HEADER_END = b"\r\n\r\n"
 _RECV_SIZE = 65536
 # How many reads one check for already-arrived data may make.  The bound
@@ -70,6 +70,8 @@ class DAPClient:
         self.host = host
         self.port = port
         self.sock: socket.socket | None = None
+        self.startup_cancel: threading.Event | None = None
+        self._partial_write = False
         self._seq = 0
         self._lock = threading.Lock()
         self._event_queue: deque[dict[str, Any]] = deque()
@@ -101,15 +103,29 @@ class DAPClient:
         self.sock = socket.create_connection((self.host, self.port), timeout=timeout)
         self.sock.settimeout(IO_TIMEOUT)
         self._rx.clear()
+        self._partial_write = False
 
     def disconnect(self, *, notify: bool = True, timeout: float = IO_TIMEOUT) -> None:
-        """Close even if the optional disconnect request cannot be sent."""
+        """Close even if the optional disconnect request fails.
+
+        A cancelled launch sends without blocking and allows one startup
+        poll for the reply. A zero timeout skips that wait as well.
+        """
         sock = self.sock
         try:
-            self._connection_lost()
-            if sock is not None and notify:
+            # After a short write the peer would read the disconnect as
+            # part of the unfinished request.
+            if sock is not None and notify and not self._partial_write:
+                cancel = self.startup_cancel
+                send_timeout = 0 if cancel is not None else timeout
                 with suppress(Exception):
-                    self.send_request("disconnect", {"terminateDebuggee": True}, timeout=timeout)
+                    seq = self.send_request("disconnect", {"terminateDebuggee": True}, timeout=send_timeout)
+                    if cancel is not None and cancel.is_set() and timeout > 0:
+                        # Closing immediately can break debugpy's pending
+                        # configurationDone reply before it handles disconnect.
+                        self.startup_cancel = None
+                        self.wait_for_response(seq, timeout=min(timeout, _STARTUP_POLL))
+            self._connection_lost()
         finally:
             self.sock = None
             if sock is not None:
@@ -144,35 +160,55 @@ class DAPClient:
         sock = self._require_sock()
         body = json.dumps(msg).encode("utf-8")
         header = f"Content-Length: {len(body)}\r\n\r\n".encode()
+        if self.startup_cancel is not None and timeout > 0:
+            # A large breakpoint request can fill the send buffer. sendall
+            # cannot tell us how much to resume after a short timeout.
+            remaining = memoryview(header + body)
+            deadline = time.monotonic() + timeout
+            while remaining:
+                sock.settimeout(self._io_timeout(deadline, "sending"))
+                try:
+                    sent = sock.send(remaining)
+                except TimeoutError:
+                    continue
+                if not sent:
+                    raise ConnectionError("DAP connection closed")
+                remaining = remaining[sent:]
+                self._partial_write = bool(remaining)
+            return
         # Reads shorten the socket timeout to the caller's deadline, so set
         # it again before every send.
         sock.settimeout(timeout)
         sock.sendall(header + body)
 
-    def _read_message(self, deadline: float | None = None) -> dict[str, Any]:
+    def _io_timeout(self, deadline: float, operation: str) -> float:
+        """Keep the request deadline across short waits for shutdown during startup."""
+        if self.startup_cancel is not None and self.startup_cancel.is_set():
+            raise RuntimeError("create_session: the server is shutting down")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out {operation} a DAP message")
+        return min(remaining, _STARTUP_POLL) if self.startup_cancel is not None else remaining
+
+    def _read_message(self, deadline: float) -> dict[str, Any]:
         """Read one DAP message from the socket.
 
         Blocks until a complete message has arrived or *deadline* (a
         ``time.monotonic()`` value) has passed, in which case it raises
         ``TimeoutError``.  Bytes of an incomplete message stay buffered for
-        the next call.  Without a deadline each read waits up to
-        ``IO_TIMEOUT`` seconds.
+        the next call.
         """
         sock = self._require_sock()
         while True:
             msg = self._next_buffered_message()
             if msg is not None:
                 return msg
-            if deadline is None:
-                wait = IO_TIMEOUT
-            else:
-                wait = deadline - time.monotonic()
-                if wait <= 0:
-                    raise TimeoutError("Timed out waiting for a DAP message")
-            sock.settimeout(wait)
+            sock.settimeout(self._io_timeout(deadline, "waiting for"))
             try:
                 chunk = sock.recv(_RECV_SIZE)
             except TimeoutError:
+                if self.startup_cancel is not None:
+                    continue
                 raise
             except OSError:
                 self._connection_lost()

@@ -1,10 +1,12 @@
 """Unit tests for DebugSession startup: the connect timeout and failure cleanup.
 
-The subprocess and the DAP connection are replaced with mocks so these
-tests exercise only the startup path, without starting debugpy.
+The subprocess is mocked. A loopback socket or a mock stands in for
+debugpy so these tests exercise only the startup path.
 """
 
+import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -22,6 +24,44 @@ def _child_without_pipes() -> MagicMock:
 
 
 class TestStartupFailureCleanup:
+    def test_shutdown_interrupts_a_session_waiting_for_initialize(self) -> None:
+        child = _child_without_pipes()
+        manager = SessionManager()
+        with (
+            socket.create_server(("127.0.0.1", 0)) as adapter,
+            patch("py_debug_mcp.server.session_manager._find_free_port", return_value=adapter.getsockname()[1]),
+            patch.object(LaunchConfig, "start", return_value=child),
+            ThreadPoolExecutor() as pool,
+        ):
+            adapter.settimeout(5)
+            launch = pool.submit(manager.create_session, script="demo.py", breakpoint_lines=[], runner=[])
+            with adapter.accept()[0] as peer:
+                peer.settimeout(5)
+                assert peer.recv(4096)  # The session has begun setup. Withhold the response.
+                stop = pool.submit(manager.terminate_all)
+                with pytest.raises(RuntimeError, match="shutting down"):
+                    launch.result(timeout=5)
+                stop.result(timeout=5)
+        child.terminate.assert_called_once_with()
+
+    def test_shutdown_during_configuration_done_reaches_disconnect(self) -> None:
+        manager = SessionManager()
+        shutdown = manager._shutting_down  # noqa: SLF001
+        dap = MagicMock()
+        # The reply arrives before the next cancellation poll. Registration
+        # is the first place the worker notices shutdown.
+        dap.configuration_done.side_effect = shutdown.set
+        seen = []
+        dap.disconnect.side_effect = lambda **_: seen.append(dap.startup_cancel)
+        with (
+            patch.object(LaunchConfig, "start", return_value=_child_without_pipes()),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+            pytest.raises(RuntimeError, match="shutting down"),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+        assert seen == [shutdown]
+
     def test_child_is_terminated_when_dap_connect_fails(self) -> None:
         child = _child_without_pipes()
         manager = SessionManager()
@@ -97,6 +137,7 @@ class TestConnectTimeout:
 
         assert dap.connect.call_count == 3
         assert manager.get_session(session.session_id) is session
+        assert dap.startup_cancel is None
 
     def test_default_allows_for_a_slow_runner(self) -> None:
         assert DEFAULT_CONNECT_TIMEOUT >= 30

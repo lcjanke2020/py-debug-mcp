@@ -44,8 +44,8 @@ async def health_check() -> dict[str, Any]:
 
 async def check_environment(manager: SessionManager, **options: Any) -> dict[str, Any]:
     """Report the chosen Python and debugger without opening a session."""
-    # Cancelling an asyncio task does not stop its thread. On Ctrl+C the
-    # event loop waits for that thread before the atexit handler can run.
+    # Cancelling the asyncio task leaves its worker running. Wake it even
+    # when only this request is cancelled and the server keeps running.
     cancel = threading.Event()
     try:
         data = await asyncio.to_thread(manager.check_environment, cancel=cancel, **options)

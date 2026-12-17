@@ -2,6 +2,8 @@
 
 import ctypes as ct
 import json
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -14,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from py_debug_mcp.launch_environment import LaunchEnvironment
+from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal
 from py_debug_mcp.server.session_manager import _resolve_env, DebugSession, SessionManager
 from tests.server_process import wait_until
 
@@ -44,6 +47,8 @@ subprocess.Popen([sys.executable, '-S', '-c', {_CHILD!r}])
 
 @pytest.fixture(params=["venv", "uv", "wrapper"])
 def launch(request, tmp_path: Path, forwarding_runner: list[str]) -> dict:
+    if request.param == "uv" and shutil.which("uv") is None:
+        pytest.skip("requires uv")
     project = tmp_path / "test project"
     project.mkdir()
     env = {"UV_OFFLINE": "1", "UV_CACHE_DIR": str(tmp_path / "cache"), "UV_PYTHON": sys.executable}
@@ -120,17 +125,44 @@ def test_failed_start_ends_children(manager, launch, monkeypatch) -> None:
         project.rename(project.with_name("moved"))
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_probe_stops_its_tree(manager, launch, cancel) -> None:
+@pytest.fixture
+def slow_launch(launch) -> dict:
     project = Path(launch["cwd"])
     (project / "sitecustomize.py").write_text(_FAMILY + "time.sleep(60)\n")
     launch["env"]["PYTHONPATH"] = str(project)
     if "runner" in launch:
         # Load sitecustomize in the target interpreter only.
         launch["runner"].insert(1, "-S")
+    return launch
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGBREAK])
+def test_shutdown_stops_a_pending_launch(manager, slow_launch, signum, monkeypatch) -> None:
+    project = Path(slow_launch["cwd"])
+    (project / "app.py").write_text("raise AssertionError('late start')\n")
+    # Exercise the installed handlers without sending events to the test console.
+    handlers = {}
+    monkeypatch.setattr(signal, "signal", handlers.__setitem__)
+    terminate_sessions_on_signal(manager)
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(manager.create_session, script="app.py", breakpoint_lines=[], connect_timeout=120, **slow_launch)
+        with _watch(project / "child.pid") as child, _watch(project / "parent.pid") as parent:
+            with pytest.raises(SystemExit) as stopped:
+                handlers[signum](signum, None)
+            assert stopped.value.code == 0
+            with pytest.raises(RuntimeError, match="shutting down"):
+                pending.result(timeout=5)
+            assert _gone(parent)
+            assert _gone(child)
+            project.rename(project.with_name("moved"))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_probe_stops_its_tree(manager, slow_launch, cancel) -> None:
+    project = Path(slow_launch["cwd"])
     event = threading.Event()
     with ThreadPoolExecutor() as pool:
-        probe = pool.submit(manager.check_environment, **launch, cancel=event, connect_timeout=30 if cancel else 3)
+        probe = pool.submit(manager.check_environment, **slow_launch, cancel=event, connect_timeout=30 if cancel else 3)
         with _watch(project / "child.pid") as child, _watch(project / "parent.pid") as parent:
             if cancel:
                 event.set()

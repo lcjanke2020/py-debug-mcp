@@ -8,8 +8,9 @@ import json
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -41,6 +42,90 @@ def wired() -> Iterator[tuple[DAPClient, socket.socket]]:
 
 
 class TestDeadlines:
+    def test_shutdown_interrupts_startup_read(self, wired) -> None:
+        client, peer = wired
+        cancel = client.startup_cancel = threading.Event()
+        peer.settimeout(5)
+        with ThreadPoolExecutor() as pool:
+            request = pool.submit(client.initialize)
+            assert peer.recv(1024)
+            cancel.set()
+            with pytest.raises(RuntimeError, match="shutting down"):
+                request.result(timeout=5)
+        # The owner still needs to prepare Windows cleanup before disconnect.
+        assert client.sock.fileno() >= 0
+
+    def test_shutdown_interrupts_a_partial_startup_write(self) -> None:
+        client = DAPClient()
+        cancel = client.startup_cancel = threading.Event()
+        # Windows loopback can accept the entire request despite SO_SNDBUF.
+        # Send a prefix, then simulate shutdown while the next send times out.
+        sock = client.sock = Mock(spec=socket.socket)
+
+        def send(data: memoryview) -> int:
+            if sock.send.call_count == 1:
+                return len(b"Content-")
+            assert bytes(data).startswith(b"Length:")
+            cancel.set()
+            raise TimeoutError
+
+        sock.send.side_effect = send
+        with pytest.raises(RuntimeError, match="shutting down"):
+            client.send_request("setBreakpoints")
+        # The peer is still expecting the rest of the request.
+        client.disconnect()
+        assert sock.send.call_count == 2
+        sock.sendall.assert_not_called()
+        sock.close.assert_called_once()
+
+    def test_stalled_startup_send_reports_a_write_timeout(self) -> None:
+        client = DAPClient()
+        client.startup_cancel = threading.Event()
+        sock = client.sock = Mock(spec=socket.socket)
+        sock.send.side_effect = TimeoutError
+        with patch("py_debug_mcp.dap_client.time") as clock:
+            clock.monotonic.side_effect = [0, 0, 1]
+            with pytest.raises(TimeoutError, match="Timed out sending a DAP message"):
+                client.send_request("initialize", timeout=1)
+
+    @pytest.mark.parametrize("timeout", [IO_TIMEOUT, 0])
+    def test_shutdown_while_configuration_done_is_pending(self, timeout: float) -> None:
+        client = DAPClient()
+        cancel = client.startup_cancel = threading.Event()
+        sock = client.sock = Mock(spec=socket.socket)
+
+        def send(data: memoryview) -> int:
+            cancel.set()
+            return len(data)
+
+        sock.send.side_effect = send
+        # debugpy answers configurationDone before it acts on disconnect.
+        sock.recv.side_effect = [_frame({"type": "response", "request_seq": seq, "success": True}) for seq in (1, 2)]
+        with pytest.raises(RuntimeError, match="shutting down"):
+            client.configuration_done()
+        client.disconnect(timeout=timeout)
+        sock.sendall.assert_called_once()
+        if timeout:
+            assert sock.recv.call_count == 2
+            assert 0 < sock.settimeout.call_args.args[0] <= 0.25
+        else:
+            sock.recv.assert_not_called()
+        sock.close.assert_called_once()
+
+    def test_slow_setup_keeps_the_request_deadline_and_partial_frame(self, wired, monkeypatch) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client._STARTUP_POLL", 0.01)
+        client.startup_cancel = threading.Event()
+        response = _frame({"type": "response", "request_seq": 1, "success": True})
+        peer.sendall(response[:-1])
+        with ThreadPoolExecutor() as pool:
+            request = pool.submit(client.initialize)
+            peer.settimeout(5)
+            assert peer.recv(1024)
+            time.sleep(0.1)
+            peer.sendall(response[-1:])
+            assert request.result(timeout=5)["success"]
+
     def test_wait_for_event_returns_none_at_the_deadline_on_a_silent_socket(self, wired) -> None:
         client, _ = wired
         started = time.monotonic()
@@ -64,10 +149,16 @@ class TestDeadlines:
         assert header.startswith(b"Content-Length: ")
         assert json.loads(body) == {"seq": seq, "type": "request", "command": "threads"}
 
-    def test_nonblocking_disconnect_notifies_a_writable_peer(self, wired) -> None:
+    @pytest.mark.parametrize("cancelled", [True, False])
+    def test_disconnect_notifies_a_writable_peer_even_without_a_reply(self, wired, cancelled: bool) -> None:
         client, peer = wired
         peer.settimeout(2)
-        client.disconnect(timeout=0)
+        if cancelled:
+            client.startup_cancel = threading.Event()
+            client.startup_cancel.set()
+            client.disconnect()
+        else:
+            client.disconnect(timeout=0)
         assert client.sock is None
         with peer.makefile("rb") as stream:
             _, _, body = stream.read().partition(b"\r\n\r\n")
