@@ -456,7 +456,7 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 - **Localhost is not an authentication boundary.** `py-debug-mcp` does not implement authentication. Any local process or client that can reach the SSE endpoint can execute arbitrary Python code under the OS user account running `py-debug-mcp`.
 - **Do not bind `--host` to a non-loopback interface** (such as `0.0.0.0`) or expose the port to a network without strong authentication and network isolation.
 - The server cannot attach to an existing process. Each `create_session` call starts a new one. On POSIX, `Ctrl+C` (SIGINT) or SIGTERM stops active environment checks and ends the debug sessions the server manages. A server killed with SIGKILL cannot clean up.
-- On Windows, end sessions with `terminate_session` before stopping the scheduled task. Task Scheduler can stop the server abruptly. Windows then ends the processes in its Job Objects, and programs can lose unsaved work.
+- Windows ends the remaining processes in each session's Job Object when the server exits, even if it exits abruptly. Save your work and call `terminate_session` for each session before pressing `Ctrl+C` in the server terminal or stopping the scheduled task.
 
 ### High-Privilege Tools
 

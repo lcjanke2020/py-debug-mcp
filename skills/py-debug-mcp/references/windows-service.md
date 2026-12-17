@@ -1,9 +1,10 @@
 # Run py-debug-mcp at Windows 11 sign-in
 
 Task Scheduler can start the SSE server in the background when you sign in.
-After a reboot, sign in again to start it. You can close PowerShell or
-disconnect your MCP client and reconnect to the same paused program.
-Restarting the server ends live sessions.
+While you stay signed in, you can close PowerShell or disconnect your MCP
+client and reconnect to the same paused program. Save your work and end
+sessions before signing out or restarting the server. After a reboot,
+sign in again to start a fresh server.
 
 > **Use only on a trusted computer.** The server has no authentication.
 > Any local user or process that can reach it can run Python as your account
@@ -12,8 +13,8 @@ Restarting the server ends live sessions.
 > change is needed.
 
 The on-demand start, stop and restart checks below were tested on Windows 11
-x64 with PowerShell 7, Python 3.14 and uv 0.11.16. Verify the automatic
-trigger separately at your next sign-in.
+x64 with PowerShell 7, Python 3.14 and uv 0.11.16. Sign-in and sign-out
+were not tested. Verify the trigger at your next sign-in.
 
 [Setup](#1-identify-the-account-and-installation) ·
 [Verify](#5-verify-the-listener-and-the-mcp-connection) ·
