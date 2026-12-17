@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -77,6 +77,16 @@ class TestDeadlines:
         assert sock.send.call_count == 2
         sock.sendall.assert_not_called()
         sock.close.assert_called_once()
+
+    def test_stalled_startup_send_reports_a_write_timeout(self) -> None:
+        client = DAPClient()
+        client.startup_cancel = threading.Event()
+        sock = client.sock = Mock(spec=socket.socket)
+        sock.send.side_effect = TimeoutError
+        with patch("py_debug_mcp.dap_client.time") as clock:
+            clock.monotonic.side_effect = [0, 0, 1]
+            with pytest.raises(TimeoutError, match="Timed out sending a DAP message"):
+                client.send_request("initialize", timeout=1)
 
     def test_slow_setup_keeps_the_request_deadline_and_partial_frame(self, wired, monkeypatch) -> None:
         client, peer = wired

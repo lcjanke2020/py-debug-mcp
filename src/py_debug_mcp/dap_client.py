@@ -159,7 +159,7 @@ class DAPClient:
             remaining = memoryview(header + body)
             deadline = time.monotonic() + timeout
             while remaining:
-                sock.settimeout(self._io_timeout(deadline))
+                sock.settimeout(self._io_timeout(deadline, "sending"))
                 try:
                     sent = sock.send(remaining)
                 except TimeoutError:
@@ -174,13 +174,13 @@ class DAPClient:
         sock.settimeout(timeout)
         sock.sendall(header + body)
 
-    def _io_timeout(self, deadline: float) -> float:
+    def _io_timeout(self, deadline: float, operation: str) -> float:
         """Keep the request deadline across short waits for shutdown during startup."""
         if self.startup_cancel is not None and self.startup_cancel.is_set():
             raise RuntimeError("create_session: the server is shutting down")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("Timed out waiting for a DAP message")
+            raise TimeoutError(f"Timed out {operation} a DAP message")
         return min(remaining, _STARTUP_POLL) if self.startup_cancel is not None else remaining
 
     def _read_message(self, deadline: float) -> dict[str, Any]:
@@ -196,7 +196,7 @@ class DAPClient:
             msg = self._next_buffered_message()
             if msg is not None:
                 return msg
-            sock.settimeout(self._io_timeout(deadline))
+            sock.settimeout(self._io_timeout(deadline, "waiting for"))
             try:
                 chunk = sock.recv(_RECV_SIZE)
             except TimeoutError:
