@@ -24,7 +24,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 
 from py_debug_mcp.server import session_manager
-from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal
+from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal, terminate_sessions_undisturbed
 from py_debug_mcp.server.session_manager import SessionManager
 from tests.server_process import running_server, wait_until
 
@@ -307,6 +307,17 @@ def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
 
 class TestWithoutAServerProcess:
     """The parts of the shutdown handling that can be tested in process."""
+
+    @requires_posix_signals
+    def test_a_runner_started_during_cleanup_can_trap_sigterm(self) -> None:
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            terminate_sessions_undisturbed(SessionManager())
+            runner = subprocess.run(["/bin/sh", "-c", "trap 'exit 42' TERM; kill -TERM $$; exit 1"], check=False, timeout=5)
+            assert runner.returncode == 42
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
 
     def test_handler_setup_is_skipped_off_the_main_thread(self) -> None:
         errors: list[BaseException] = []

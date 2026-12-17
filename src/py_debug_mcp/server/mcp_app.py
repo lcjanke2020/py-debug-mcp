@@ -905,8 +905,10 @@ def terminate_sessions_undisturbed(manager: SessionManager) -> None:
     here on; the caller is about to end the process anyway.
     """
     if threading.current_thread() is threading.main_thread():
+        # A worker may still be spawning a runner. exec resets a caught
+        # signal, but an inherited SIG_IGN can disable the runner's traps.
         for signum in _STOP_SIGNALS:
-            signal.signal(signum, signal.SIG_IGN)
+            signal.signal(signum, lambda _signum, _frame: None)
     manager.terminate_all()
 
 
