@@ -59,6 +59,18 @@ Common causes:
 5. **Blank string argument**: Empty or whitespace-only values for `test_file`, `primary_file`, `module`, `script`, `python_executable`, `cwd`, or `env_file` are rejected. Omit any optional argument you do not want to set.
 6. **Target exits immediately**: Check `get_status` for `stdout` and `stderr` output.
 
+### “Could not identify Python” on Windows
+
+With `runner=[]`, the first match on PATH might be the App Installer
+shortcut in `WindowsApps` or a batch file. The shortcut
+[returns an error when given arguments](https://learn.microsoft.com/en-us/windows/dev-environment/python#frequently-asked-questions).
+A batch wrapper can fail `check_environment` even with exit code 0.
+
+Omit `runner` and use the project's `.venv` or isolated
+uv environment. To select Python explicitly, pass the same absolute
+`python_executable` (for example, `C:/work/example/.venv/Scripts/python.exe`)
+to both `check_environment` and `create_session`.
+
 ## MCP config rejected by Copilot CLI
 
 If Copilot CLI reports an `invalid_union` error while reading

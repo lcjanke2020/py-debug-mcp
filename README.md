@@ -26,12 +26,16 @@ The server requires Python 3.14+. [uv](https://docs.astral.sh/uv/) can install i
 
 ### From PyPI
 
+On Windows 11 x64, run these commands in PowerShell. Windows process tree cleanup requires 0.1.3 or later.
+
+Stop any running server before upgrading. The install command replaces an older version pin.
+
 ```bash
-uv tool install --python 3.14 py-debug-mcp
+uv tool install --python 3.14 "py-debug-mcp>=0.1.3"
 py-debug-mcp
 ```
 
-`uvx py-debug-mcp` runs the server without installing it, and `pip install py-debug-mcp` works in any environment with Python 3.14 or later.
+To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.3" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.3"`.
 
 ### From a local checkout
 
@@ -104,7 +108,7 @@ The repository has an [Agent Skill](https://agentskills.io/) in [`skills/py-debu
 - **Skill**: [`SKILL.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/SKILL.md) (quick start, launch modes, debugging workflow, and client configuration)
 - **macOS persistent service (`launchd`)**: [`references/launchd-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/launchd-service.md)
 - **Linux persistent service (`systemd --user`)**: [`references/systemd-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/systemd-service.md)
-- **Windows 11 sign-in (Task Scheduler)**: [`references/windows-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/windows-service.md) (requires a build with Windows Job Object cleanup)
+- **Windows 11 sign-in (Task Scheduler)**: [`references/windows-service.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/windows-service.md) (0.1.3 or later)
 - **Troubleshooting**: [`references/troubleshooting.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/troubleshooting.md) (port conflicts, MCP config errors, breakpoints, handshakes after a restart, and Playwright display setup)
 - **Demos**: [`references/demos.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/skills/py-debug-mcp/references/demos.md) (the demo targets in this repository)
 
@@ -476,8 +480,14 @@ A plain non-Playwright smoke target also lives at [`src/py_debug_mcp/demo/demo_p
 ## Tested Platforms
 
 - **Ubuntu Linux** (aarch64): confirmed working (on x86_64, GitHub Actions CI runs the test suite, including a smoke test against a real `debugpy` session)
-- **Windows** CI runs the full suite with platform-specific skips. The suite includes process tree cleanup and immediate replacement of a project directory after a session ends.
+- **Windows 11 x64** has initial support for local debugging with a project's `.venv` or an isolated uv environment. We tested breakpoints, inspection, reconnecting to a paused program, process tree cleanup and Task Scheduler startup after reboot and sign-in. Windows CI runs the full suite with platform-specific skips.
 - **macOS** CI runs the saved breakpoint, project identity, launch probe, shutdown and output tests.
+
+### Windows 11 limitations
+
+- Prefer the default launch or set `python_executable` to the full path of a working `python.exe`. With `runner=[]`, PATH lookup can select a Store alias or a batch file. Avoid batch wrappers.
+- Use the same local path and capitalization for the project and source files throughout a session. Different spellings or junctions can interfere with frame and breakpoint matching. Windows on ARM, network shares and extended-length paths are untested.
+- Keep `%LOCALAPPDATA%\py-debug-mcp` private. The server does not check Windows access permissions before restoring saved breakpoints. If others can write there, use session-only breakpoints.
 
 ## License
 

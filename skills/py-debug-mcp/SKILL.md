@@ -24,7 +24,7 @@ evaluation, watch expressions, conditional breakpoints, logpoints,
 exception breakpoints, goto, and optional Playwright page-state
 inspection.
 
-> **Install note:** Prefer `uv tool install py-debug-mcp` for normal use.
+> **Install note:** Follow the [quick start](#quick-start) for normal use.
 > A local repository checkout is only needed for running the checked-in
 > demos or developing `py-debug-mcp` from source. For arbitrary Python
 > targets, pass an explicit `cwd`. Call `check_environment` to verify the
@@ -71,7 +71,7 @@ Use this skill when you need to:
 ### 1. Install `py-debug-mcp`
 
 ```bash
-uv tool install py-debug-mcp
+uv tool install --python 3.14 "py-debug-mcp>=0.1.3"
 ```
 
 > The server supplies debugpy for local launches. Set `cwd` to the target
@@ -167,7 +167,7 @@ flowchart LR
 ### Install via `uv tool install` (recommended)
 
 ```bash
-uv tool install py-debug-mcp
+uv tool install --python 3.14 "py-debug-mcp>=0.1.3"
 ```
 
 This installs `py-debug-mcp` as a globally available command in an
@@ -179,9 +179,11 @@ Verify the installation:
 py-debug-mcp --help
 ```
 
-> **Version management:** Use `uv tool upgrade py-debug-mcp` to upgrade,
-> `uv tool install py-debug-mcp==<version> --force` to pin or roll back,
-> and `uv tool uninstall py-debug-mcp` to remove.
+> **Version management.** Stop the server before upgrading.
+> `uv tool upgrade py-debug-mcp` respects the original version constraints.
+> To replace an older pin, rerun the install command above. To pin a
+> specific version, use `uv tool install "py-debug-mcp==<version>"`.
+> To remove the tool, use `uv tool uninstall py-debug-mcp`.
 
 ### Alternative: Install from a local source checkout
 
@@ -200,6 +202,11 @@ checkout as a global tool).
 ---
 
 ## Launch Modes
+
+On Windows 11 x64, prefer a local project with a `.venv` or the default
+isolated uv launch. Keep source paths consistent and
+[check the Windows limitations](https://github.com/lcjanke2020/py-debug-mcp/blob/master/README.md#windows-11-limitations)
+before restoring saved breakpoints.
 
 The MCP `create_session` tool accepts JSON-serializable launch fields
 that map to `LaunchConfig` in `src/py_debug_mcp/launch_config.py`. MCP
@@ -385,6 +392,8 @@ for full setup instructions covering:
 - systemd-specific troubleshooting
 
 ### Windows 11: Start at sign-in (Task Scheduler)
+
+Use 0.1.3 or later on Windows 11 x64.
 
 Follow [references/windows-service.md](references/windows-service.md) to
 check for Windows Job Object cleanup, prepare a windowless launcher and
