@@ -12,10 +12,11 @@ sign in again to start a fresh server.
 > privileges and keep the installation, launcher and log private. No firewall
 > change is needed.
 
-We tested on-demand start, stop and restart on Windows 11 x64 with
-PowerShell 7, Python 3.14 and uv 0.11.16. Sign-in, sign-out, reboot and
-switching to battery power remain untested. Verify the trigger at your
-next sign-in.
+On Windows 11 x64 with PowerShell 7, Python 3.14 and uv 0.11.16, we
+verified on-demand start, stop and restart, then automatic startup at
+sign-in after a reboot. We haven't tested signing out and back in without
+rebooting or switching to battery power. Verify the trigger at your next
+sign-in.
 
 [Setup](#1-identify-the-account-and-installation) ·
 [Verify](#5-verify-the-listener-and-the-mcp-connection) ·
@@ -40,12 +41,12 @@ $launcher = Join-Path $serviceDir 'serve.py'
 $log = Join-Path $serviceDir 'server.log'
 ```
 
-Use [uv](https://docs.astral.sh/uv/) and a build with
+Use [uv](https://docs.astral.sh/uv/) and py-debug-mcp 0.1.3 or later.
+Older releases can leave child processes running when the task stops.
+For a fresh install, run `uv tool install --python 3.14 "py-debug-mcp>=0.1.3"`
+or run `uv tool install --python 3.14 .` from a trusted checkout with
 [Windows Job Object cleanup](https://github.com/lcjanke2020/py-debug-mcp/pull/21).
-Older builds can leave child processes running when the task stops. For a
-fresh install, run `uv tool install --python 3.14 .` from the root of a
-trusted checkout containing that change. If you already have the tool
-installed, check it below before replacing anything.
+If you already have the tool installed, check it below before replacing anything.
 
 Locate uv and the server environment. The task needs stable, absolute paths.
 It won't run your PowerShell profile or activate the terminal's environment.
@@ -63,8 +64,8 @@ For development with `uv sync --dev`, replace the last assignment with
 root. The task will run that checkout's code. Stop it before switching branches.
 
 Check the interpreter and cleanup implementation. If either import fails,
-stop here. To replace an older tool, stop any running server, then run
-`uv tool install --reinstall --python 3.14 .` from the updated checkout
+stop here. To replace an older tool, stop any running server, follow the
+[upgrade instructions](#6-stop-update-or-remove) for your installation
 and repeat these checks.
 
 ```powershell

@@ -386,6 +386,11 @@ for full setup instructions covering:
 
 ### Windows 11: Start at sign-in (Task Scheduler)
 
+Use 0.1.3 or later on Windows 11 x64. Prefer a local project with a
+`.venv` or the default isolated uv launch. Keep source paths consistent
+and [check the Windows limitations](https://github.com/lcjanke2020/py-debug-mcp/blob/master/README.md#windows-11-limitations)
+before restoring saved breakpoints.
+
 Follow [references/windows-service.md](references/windows-service.md) to
 check for Windows Job Object cleanup, prepare a windowless launcher and
 preview a task for the signed-in user. Register it only if the user wants
