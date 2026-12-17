@@ -203,6 +203,11 @@ checkout as a global tool).
 
 ## Launch Modes
 
+On Windows 11 x64, prefer a local project with a `.venv` or the default
+isolated uv launch. Keep source paths consistent and
+[check the Windows limitations](https://github.com/lcjanke2020/py-debug-mcp/blob/master/README.md#windows-11-limitations)
+before restoring saved breakpoints.
+
 The MCP `create_session` tool accepts JSON-serializable launch fields
 that map to `LaunchConfig` in `src/py_debug_mcp/launch_config.py`. MCP
 clients pass flat keyword arguments; Python callers of `SessionManager`
@@ -388,10 +393,7 @@ for full setup instructions covering:
 
 ### Windows 11: Start at sign-in (Task Scheduler)
 
-Use 0.1.3 or later on Windows 11 x64. Prefer a local project with a
-`.venv` or the default isolated uv launch. Keep source paths consistent
-and [check the Windows limitations](https://github.com/lcjanke2020/py-debug-mcp/blob/master/README.md#windows-11-limitations)
-before restoring saved breakpoints.
+Use 0.1.3 or later on Windows 11 x64.
 
 Follow [references/windows-service.md](references/windows-service.md) to
 check for Windows Job Object cleanup, prepare a windowless launcher and

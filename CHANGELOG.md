@@ -8,7 +8,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ### Windows 11 x64
 
-- **Initial support.** Debug local projects with a project `.venv` or an isolated uv environment. Start the server in a terminal or [at sign-in with Task Scheduler](skills/py-debug-mcp/references/windows-service.md). See [tested platforms](README.md#tested-platforms) for limitations.
+- **Initial support.** Debug local projects with a project `.venv` or an isolated uv environment. Start the server in a terminal or [at sign-in with Task Scheduler](skills/py-debug-mcp/references/windows-service.md). See [Windows 11 limitations](README.md#windows-11-limitations).
 - **Shutdown.** Ctrl+C and Ctrl+Break in the server console cancel pending launches and end open sessions. If the server exits abruptly, Windows ends the processes in each session's Job Object.
 - **Changed.** `terminate_session` now ends the entire local process tree on Windows, including children of a program that has exited. Start long-lived services separately. A failed cleanup leaves the session available for another attempt. Environment checks also clean up their descendants.
 - **Changed.** On Windows the server connects the program's standard input to `NUL`, so reads return EOF. Console programs start without a console window and do not receive Ctrl+C directly from the server's terminal. POSIX launches still inherit standard input.
