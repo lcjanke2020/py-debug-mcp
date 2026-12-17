@@ -42,24 +42,37 @@ def wired() -> Iterator[tuple[DAPClient, socket.socket]]:
 
 
 class TestDeadlines:
-    @pytest.mark.parametrize("blocked", ["read", "write"])
-    def test_shutdown_interrupts_startup_io(self, wired, blocked) -> None:
+    def test_shutdown_interrupts_startup_read(self, wired) -> None:
         client, peer = wired
         cancel = client.startup_cancel = threading.Event()
         peer.settimeout(5)
         with ThreadPoolExecutor() as pool:
-            if blocked == "read":
-                request = pool.submit(client.initialize)
-            else:
-                client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-                peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                request = pool.submit(client.send_request, "setBreakpoints", {"source": "x" * 4_000_000})
+            request = pool.submit(client.initialize)
             assert peer.recv(1024)
             cancel.set()
             with pytest.raises(RuntimeError, match="shutting down"):
                 request.result(timeout=5)
         # The owner still needs to prepare Windows cleanup before disconnect.
         assert client.sock.fileno() >= 0
+
+    def test_shutdown_interrupts_a_partial_startup_write(self) -> None:
+        client = DAPClient()
+        cancel = client.startup_cancel = threading.Event()
+        # Windows loopback can accept the entire request despite SO_SNDBUF.
+        # Send a prefix, then simulate shutdown while the next send times out.
+        sock = client.sock = Mock(spec=socket.socket)
+
+        def send(data: memoryview) -> int:
+            if sock.send.call_count == 1:
+                return len(b"Content-")
+            assert bytes(data).startswith(b"Length:")
+            cancel.set()
+            raise TimeoutError
+
+        sock.send.side_effect = send
+        with pytest.raises(RuntimeError, match="shutting down"):
+            client.send_request("setBreakpoints")
+        assert sock.send.call_count == 2
 
     def test_slow_setup_keeps_the_request_deadline_and_partial_frame(self, wired, monkeypatch) -> None:
         client, peer = wired
