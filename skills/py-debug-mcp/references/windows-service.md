@@ -12,9 +12,10 @@ sign in again to start a fresh server.
 > privileges and keep the installation, launcher and log private. No firewall
 > change is needed.
 
-The on-demand start, stop and restart checks below were tested on Windows 11
-x64 with PowerShell 7, Python 3.14 and uv 0.11.16. Sign-in and sign-out
-were not tested. Verify the trigger at your next sign-in.
+We tested on-demand start, stop and restart on Windows 11 x64 with
+PowerShell 7, Python 3.14 and uv 0.11.16. Sign-in, sign-out, reboot and
+switching to battery power remain untested. Verify the trigger at your
+next sign-in.
 
 [Setup](#1-identify-the-account-and-installation) ·
 [Verify](#5-verify-the-listener-and-the-mcp-connection) ·
