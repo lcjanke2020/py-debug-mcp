@@ -71,6 +71,7 @@ class DAPClient:
         self.port = port
         self.sock: socket.socket | None = None
         self.startup_cancel: threading.Event | None = None
+        self._partial_write = False
         self._seq = 0
         self._lock = threading.Lock()
         self._event_queue: deque[dict[str, Any]] = deque()
@@ -102,13 +103,16 @@ class DAPClient:
         self.sock = socket.create_connection((self.host, self.port), timeout=timeout)
         self.sock.settimeout(IO_TIMEOUT)
         self._rx.clear()
+        self._partial_write = False
 
     def disconnect(self, *, notify: bool = True, timeout: float = IO_TIMEOUT) -> None:
         """Close even if the optional disconnect request cannot be sent."""
         sock = self.sock
         try:
             self._connection_lost()
-            if sock is not None and notify:
+            # After a short write the peer would read the disconnect as
+            # part of the unfinished request.
+            if sock is not None and notify and not self._partial_write:
                 # During setup, try once even if shutdown cancelled the
                 # request. A stalled adapter must not hold up cleanup.
                 if self.startup_cancel is not None:
@@ -163,6 +167,7 @@ class DAPClient:
                 if not sent:
                     raise ConnectionError("DAP connection closed")
                 remaining = remaining[sent:]
+                self._partial_write = bool(remaining)
             return
         # Reads shorten the socket timeout to the caller's deadline, so set
         # it again before every send.

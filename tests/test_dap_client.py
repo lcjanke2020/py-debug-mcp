@@ -72,7 +72,11 @@ class TestDeadlines:
         sock.send.side_effect = send
         with pytest.raises(RuntimeError, match="shutting down"):
             client.send_request("setBreakpoints")
+        # The peer is still expecting the rest of the request.
+        client.disconnect()
         assert sock.send.call_count == 2
+        sock.sendall.assert_not_called()
+        sock.close.assert_called_once()
 
     def test_slow_setup_keeps_the_request_deadline_and_partial_frame(self, wired, monkeypatch) -> None:
         client, peer = wired
