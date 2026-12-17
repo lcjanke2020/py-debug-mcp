@@ -109,6 +109,10 @@ class DAPClient:
         try:
             self._connection_lost()
             if sock is not None and notify:
+                # During setup, try once even if shutdown cancelled the
+                # request. A stalled adapter must not hold up cleanup.
+                if self.startup_cancel is not None:
+                    timeout = 0
                 with suppress(Exception):
                     self.send_request("disconnect", {"terminateDebuggee": True}, timeout=timeout)
         finally:

@@ -111,10 +111,16 @@ class TestDeadlines:
         assert header.startswith(b"Content-Length: ")
         assert json.loads(body) == {"seq": seq, "type": "request", "command": "threads"}
 
-    def test_nonblocking_disconnect_notifies_a_writable_peer(self, wired) -> None:
+    @pytest.mark.parametrize("cancelled", [True, False])
+    def test_nonblocking_disconnect_notifies_a_writable_peer(self, wired, cancelled: bool) -> None:
         client, peer = wired
         peer.settimeout(2)
-        client.disconnect(timeout=0)
+        if cancelled:
+            client.startup_cancel = threading.Event()
+            client.startup_cancel.set()
+            client.disconnect()
+        else:
+            client.disconnect(timeout=0)
         assert client.sock is None
         with peer.makefile("rb") as stream:
             _, _, body = stream.read().partition(b"\r\n\r\n")
