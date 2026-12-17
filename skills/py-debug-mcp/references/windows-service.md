@@ -206,8 +206,10 @@ Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port |
     Format-Table LocalAddress,LocalPort,OwningProcess
 ```
 
-Wait for the task to leave `Running` and the listener to disappear. Repeat
-the last two commands as needed. Stopping leaves the sign-in trigger in place.
+Wait for the task to leave `Running` and for **its own** listener to
+disappear. Repeat the last two commands as needed. If another program owns
+the port, leave it running and [change the task's port](#change-the-port).
+Stopping leaves the sign-in trigger in place.
 
 - **Restart** with `Start-ScheduledTask -TaskPath '\' -TaskName $taskName`.
   Repeat step 5 and reconnect the client. Launch new sessions.
@@ -239,7 +241,22 @@ service directory before deleting files. Keep
 | The task exits before writing a log | Inspect the action path, working directory and last task result. While stopped, run `& $python -I $launcher $uvDir --help` with the step 1 variables and check the log. |
 | The task stays stopped after a failure | Correct the cause, run `Start-ScheduledTask -TaskPath '\' -TaskName $taskName` and repeat step 5. |
 | The task starts but no listener appears | Run `Get-Content -LiteralPath $log -Tail 30`. Check for an import error or a port conflict. |
-| The task runs but the client connects to the wrong process | Compare the process ID, launch arguments, port and log in step 5. Leave unrelated processes alone. |
+| The port is busy or the client connects to the wrong process | Check the listener against the log in step 5. If another program owns the port, [change the port](#change-the-port). |
 | A project with no virtual environment fails | Recheck the directory containing `uv.exe` in the task arguments. Pass the target `cwd` explicitly. |
 | Tools fail after a server restart | Verify the listener again, then [restart your MCP client](troubleshooting.md#mcp-tools-fail-after-server-restart). |
 | A project remains locked | Check the server build and the remaining processes for that project. Avoid stopping all Python processes by name. |
+
+### Change the port
+
+Task Scheduler stores the port in the action's arguments. Changing `$port`
+in PowerShell alone leaves a registered task on its old port.
+
+1. Confirm the other listener's identity using its PID and command line.
+   Leave it running. Stop the debugger task if running and unregister it
+   using [step 6](#6-stop-update-or-remove). Keep `serve.py`.
+2. Repeat [step 1](#1-identify-the-account-and-installation) with a free
+   port. Check that the existing `serve.py` matches the launcher in
+   [step 2](#2-prepare-the-windowless-launcher) and reuse it without rewriting it.
+3. Repeat [steps 3–5](#3-preview-the-task) to build the new action, register
+   it and verify the listener. Update the MCP client with the printed URL
+   and reconnect.

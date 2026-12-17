@@ -11,8 +11,9 @@ platform-specific service issues, see
 On Windows, run `Get-NetTCPConnection -State Listen -LocalPort 9718` in
 PowerShell, substituting the configured port. Compare `OwningProcess` with
 the PID in the [task log](windows-service.md#5-verify-the-listener-and-the-mcp-connection).
-If another program owns the port, leave it running and change the port in
-both the task and your MCP client.
+If another program owns the port, leave it running. For a registered
+task, [rebuild the action with a free port](windows-service.md#change-the-port)
+and update your MCP client with the new URL.
 
 On **macOS and Linux**, look for a bind error in the server log. macOS
 reports `[Errno 48]` and Linux reports `[Errno 98]`.
