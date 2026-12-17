@@ -218,7 +218,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             uv run --isolated prepare the target in cwd. Pass [] to use
             PATH (python or python3). Both use the server's debugpy.
             A custom prefix runs Python with -m debugpy and requires
-            debugpy in that environment.
+            debugpy in that environment. On Linux and macOS a custom
+            runner must exec Python or forward SIGTERM and wait for it
+            to exit.
           - `python_executable`: select an interpreter directly, e.g.
             "/path/to/.venv/bin/python". With a custom runner this is
             the interpreter inside the runner (default "python").

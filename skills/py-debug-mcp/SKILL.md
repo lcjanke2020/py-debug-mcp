@@ -219,6 +219,7 @@ Common optional launch fields:
 - Omit `runner` and `python_executable` to use the existing project `.venv` as installed or let `uv run --isolated` prepare a temporary environment.
 - `python_executable`: choose an interpreter directly, e.g. `"/path/to/.venv/bin/python"`. With a nonempty runner, this is the Python command inside the wrapper.
 - `runner=[]`: bypass uv. Without an explicit interpreter, search each PATH directory for `python` then `python3`. A nonempty runner includes its own options and separators.
+- On Linux and macOS a custom runner must use `exec` to replace itself with Python or forward SIGTERM and wait for Python to exit.
 - `args`: extra arguments appended after the target (preferred over `pytest_args` when using `module="pytest"`).
 - `env`: extra environment variables for the subprocess (merged on top of the server's environment).
 - `env_file`: path to a dotenv-format (`KEY=VALUE` per line) file whose entries are loaded into the subprocess environment. **Precedence:** the file is loaded first, then `env=` overrides matching keys so callers can layer per-call overrides on top of a shared base. A missing path raises `FileNotFoundError`; blank entries (`KEY=` or bare `KEY`) are skipped so they do not shadow inherited variables with empty strings. Prefer `env_file` over `env=` for secret-bearing values so secrets do not land in MCP tool-call logs.
