@@ -927,13 +927,17 @@ def terminate_sessions_on_signal(manager: SessionManager) -> None:
         return
 
     def handle(signum: int, _frame: FrameType | None) -> None:
+        if sys.platform == "win32":
+            # A console event can arrive before Uvicorn takes over. Don't
+            # continue startup with a manager that has stopped accepting work.
+            terminate_sessions_undisturbed(manager)
+            raise SystemExit(0)
         try:
             terminate_sessions_undisturbed(manager)
         finally:
-            if sys.platform != "win32":
-                # Preserve the exit status expected by POSIX service managers.
-                signal.signal(signum, signal.SIG_DFL)
-                signal.raise_signal(signum)
+            # Preserve the exit status expected by POSIX service managers.
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
 
     for signum in _STOP_SIGNALS:
         signal.signal(signum, handle)

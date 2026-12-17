@@ -144,7 +144,9 @@ def test_shutdown_stops_a_pending_launch(manager, slow_launch, signum, monkeypat
     with ThreadPoolExecutor() as pool:
         pending = pool.submit(manager.create_session, script="app.py", breakpoint_lines=[], connect_timeout=120, **slow_launch)
         with _watch(project / "child.pid") as child, _watch(project / "parent.pid") as parent:
-            handlers[signum](signum, None)
+            with pytest.raises(SystemExit) as stopped:
+                handlers[signum](signum, None)
+            assert stopped.value.code == 0
             with pytest.raises(RuntimeError, match="shutting down"):
                 pending.result(timeout=5)
             assert _gone(parent)
