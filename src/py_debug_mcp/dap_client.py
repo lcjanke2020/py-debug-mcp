@@ -22,6 +22,8 @@ LOCAL_HOST = "127.0.0.1"
 DEFAULT_PORT = 5678
 # Upper bound for a single blocking send.
 IO_TIMEOUT = 30.0
+# Give debugpy time to report which threads resumed after a successful request.
+RESUME_CONFIRM_WAIT = 2.0
 _STARTUP_POLL = 0.25
 _HEADER_END = b"\r\n\r\n"
 _RECV_SIZE = 65536
@@ -672,10 +674,19 @@ class DAPClient:
             raise RuntimeError(f"DAP configurationDone failed: {resp}")
         return resp
 
-    def _resume(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
-        previous = self.current_stop
-        previous_state = self.execution_state
-        exceptions = self._exception_stops.copy()
+    def _step_confirmed(self, thread_id: int) -> bool:
+        """Honor explicit resume scope on either side of the step response."""
+        deadline = time.monotonic() + RESUME_CONFIRM_WAIT
+        while True:
+            event = self.wait_for_event(_CONTINUED_EVENT, timeout=max(0, deadline - time.monotonic()))
+            if event is None:
+                return False
+            body = event["body"]
+            if body.get("allThreadsContinued", True) or body.get("threadId") == thread_id:
+                # The event already retired exactly the threads that moved.
+                return True
+
+    def _request_motion(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
         seq = self.send_request(command, arguments)
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
@@ -683,23 +694,43 @@ class DAPClient:
                 raise RuntimeError("DAP goto failed without a diagnostic. Call get_status to check whether the program exited and read its stderr.")
             label = "next (stepOver)" if command == "next" else command
             raise RuntimeError(f"DAP {label} failed: {resp}")
+        return resp
+
+    def _resume(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
+        stepping = command in ("next", "stepIn", "stepOut")
+        if stepping:
+            self._drop_queued_events((_CONTINUED_EVENT,))
+        previous = self.current_stop
+        previous_state = self.execution_state
+        pending = {id(msg): msg for msg in self._event_queue if msg.get("event") == _STOPPED_EVENT}
+        exceptions = self._exception_stops.copy()
+        resp = self._request_motion(command, arguments)
         thread_id = arguments["threadId"]
-        all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
+        if stepping:
+            with suppress(ConnectionError):
+                if self._step_confirmed(thread_id):
+                    return resp
+            # DAP steps resume all threads by default, even when the adapter
+            # sends no continued event. A goto only moves the selected thread.
+            all_threads = not arguments.get("singleThread")
+        else:
+            all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
         self._retire_variable_refs(thread_id, all_threads=all_threads)
         # A resume can be acknowledged without a continued event. Retire
         # only old pauses, even if a fresh stop arrived before the reply.
         for tid, stop in exceptions.items():
             if (all_threads or tid == thread_id) and self._exception_stops.get(tid) is stop:
                 del self._exception_stops[tid]
+        if all_threads:
+            # A fresh stop can look identical to the one it replaced.
+            self._event_queue = deque(msg for msg in self._event_queue if id(msg) not in pending)
         # Events already read during this request take precedence. A fast
         # step can even have stopped again on the very same line.
         if self.current_stop is not previous or self.execution_state != previous_state:
             return resp
-        if command == "continue":
+        if all_threads or command == "continue":
             self._continued(thread_id, all_threads=all_threads)
         else:
-            # A step or goto response only confirms motion on its target.
-            # A later continued event may tell us all threads resumed.
             self._drop_thread_stops(thread_id)
             if previous is not None and previous["body"].get("threadId") == thread_id:
                 self.current_stop = None

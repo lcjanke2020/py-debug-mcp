@@ -18,7 +18,7 @@ from typing import Any, TYPE_CHECKING
 
 from dotenv import dotenv_values
 
-from py_debug_mcp.dap_client import DAPClient, EVALUATOR
+from py_debug_mcp.dap_client import DAPClient, EVALUATOR, RESUME_CONFIRM_WAIT
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error, merge_environment
 from py_debug_mcp.page_inspector import PageInspector
@@ -58,8 +58,6 @@ _EXCEPTION_SUMMARY_LIMIT = 2000
 _EXCEPTION_INFO_LIMIT = 32_000
 # debugpy sends this event after it has set the program running again.
 _RESUMED_EVENT = "continued"
-# How long a resume request waits for that event after its response.
-RESUME_CONFIRM_WAIT = 2.0
 # Sleep outside the DAP lock between checks so a second client can inspect
 # the session or interrupt the program during a long wait.
 _STOP_POLL_INTERVAL = 0.05
@@ -647,7 +645,7 @@ class DebugSession:
         with self._dap_lock:
             return inspector.inspect(frame_id)
 
-    def _resume(self, request: Callable[[DAPClient], dict[str, Any]]) -> dict[str, Any]:
+    def _resume(self, request: Callable[[DAPClient], dict[str, Any]], *, step: bool = False) -> dict[str, Any]:
         """Send a request that sets a paused program running again.
 
         The request is refused while the program is not paused; see
@@ -665,10 +663,10 @@ class DebugSession:
             # An earlier `continued` must not pass for the one this request causes.
             dap.discard_events(_RESUMED_EVENT)
             response = request(dap)
-            # The request has succeeded.  If the connection ends first,
-            # the next wait reports what happened to the program.
-            with suppress(ConnectionError):
-                dap.wait_for_event(_RESUMED_EVENT, timeout=RESUME_CONFIRM_WAIT)
+            # Steps already wait for the event to determine which threads resumed.
+            if not step:
+                with suppress(ConnectionError):
+                    dap.wait_for_event(_RESUMED_EVENT, timeout=RESUME_CONFIRM_WAIT)
             return response
 
     @staticmethod
@@ -698,15 +696,15 @@ class DebugSession:
 
     def step_over(self, thread_id: int) -> dict[str, Any]:
         """Step over the current line (DAP 'next')."""
-        return self._resume(lambda dap: dap.step_over(thread_id))
+        return self._resume(lambda dap: dap.step_over(thread_id), step=True)
 
     def step_in(self, thread_id: int) -> dict[str, Any]:
         """Step into the function call on the current line."""
-        return self._resume(lambda dap: dap.step_in(thread_id))
+        return self._resume(lambda dap: dap.step_in(thread_id), step=True)
 
     def step_out(self, thread_id: int) -> dict[str, Any]:
         """Step out of the current function."""
-        return self._resume(lambda dap: dap.step_out(thread_id))
+        return self._resume(lambda dap: dap.step_out(thread_id), step=True)
 
     def evaluate(self, expression: str, frame_id: int) -> str:
         """Evaluate a Python expression in the debug frame context."""

@@ -255,14 +255,17 @@ class TestResume:
 
         getattr(session, method)(1)
 
-        assert [name for name, _args, _kwargs in dap.mock_calls] == ["wait_until_paused", "discard_events", method, "wait_for_event"]
+        expected = ["wait_until_paused", "discard_events", method]
+        if method == "continue_execution":
+            expected.append("wait_for_event")
+            dap.wait_for_event.assert_called_once_with("continued", timeout=2.0)
+        assert [name for name, _args, _kwargs in dap.mock_calls] == expected
         dap.wait_until_paused.assert_called_once_with(0.5)
         # Only an earlier confirmation is discarded.  A stop that was never
         # collected goes when the client reads the confirmation of this
         # request, so it stays when debugpy rejects the request.
         dap.discard_events.assert_called_once_with("continued")
         getattr(dap, method).assert_called_once_with(1)
-        dap.wait_for_event.assert_called_once_with("continued", timeout=2.0)
 
     @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out"])
     def test_a_resume_is_refused_while_the_program_is_not_paused(self, session: DebugSession, dap: MagicMock, method: str) -> None:
