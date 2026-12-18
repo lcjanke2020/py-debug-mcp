@@ -360,11 +360,17 @@ class TestStatus:
             assert message.endswith("… [truncated from 200000 characters]")
 
         # A short input can exceed the limit after escaping lone surrogates.
+        # Only 327 complete escapes fit alongside the notice.
         event["body"]["text"] = "\udcff" * 400
-        name = session.get_status()["exception_text"]
-        assert len(name) <= 2000
-        assert name.startswith(r"\udcff")
-        assert name.endswith("… [truncated from 400 characters]")
+        assert session.get_status()["exception_text"] == r"\udcff" * 327 + "… [truncated from 400 characters]"
+
+        # Two characters remain. Keep a literal backslash and u, but never
+        # the first two characters of a generated escape.
+        event["body"].update(text="a" * 1964 + "\ud800" + "z" * 5000, description="a" * 1964 + r"\u" + "z" * 4999)
+        stop = session.wait_for_stopped(timeout=0)
+        notice = "… [truncated from 6965 characters]"
+        assert stop["exception_text"] == "a" * 1964 + notice
+        assert stop["exception_description"] == "a" * 1964 + r"\u" + notice
 
     @pytest.mark.parametrize(
         ("reason", "fields", "expected"),

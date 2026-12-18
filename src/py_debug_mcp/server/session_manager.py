@@ -156,11 +156,23 @@ def _exception_summary(value: str) -> str:
     """Keep each stop readable even for a large message or a filename with lone surrogates."""
     # Slice before encoding so repeated status calls never copy the entire
     # message. Escaping surrogates can expand even a short input.
-    text = value[:_EXCEPTION_SUMMARY_LIMIT].encode("utf-8", "backslashreplace").decode("utf-8")
+    prefix = value[:_EXCEPTION_SUMMARY_LIMIT]
+    text = prefix.encode("utf-8", "backslashreplace").decode("utf-8")
     if len(value) <= _EXCEPTION_SUMMARY_LIMIT and len(text) <= _EXCEPTION_SUMMARY_LIMIT:
         return text
     notice = f"… [truncated from {len(value)} characters]"
-    return text[: _EXCEPTION_SUMMARY_LIMIT - len(notice)] + notice
+    limit = _EXCEPTION_SUMMARY_LIMIT - len(notice)
+    if len(text) != len(prefix):
+        # Count from the source so generated \uXXXX escapes stay whole and
+        # literal backslashes in the message are left alone.
+        used = 0
+        for char in prefix:
+            width = 6 if "\ud800" <= char <= "\udfff" else 1
+            if used + width > limit:
+                break
+            used += width
+        limit = used
+    return text[:limit] + notice
 
 
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
