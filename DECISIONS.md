@@ -38,6 +38,15 @@ we keep both ends because debugpy prints causes first and the reported
 exception last. A long trace can lose intermediate frames. Other long
 fields keep the beginning.
 
+## 2026-12-18 · Check message size before requesting exception details
+
+debugpy 1.8.22 can stop answering requests when a reply exceeds its
+16 MiB packet limit. It can include the same message three times, before
+we get to truncate any fields. For debugpy, skip the request when the
+stop description exceeds 5 MiB in ASCII-escaped JSON. Keep only a flag
+per pause. This leaves space for frames and metadata, but it cannot
+predict the size of chained causes or changes to the message.
+
 ## 2026-12-18 · Recover breakpoint IDs after a client reconnects
 
 `list_breakpoints(include_results=True)` reads the last answers for each

@@ -500,6 +500,25 @@ class TestExceptionInfo:
         peer.sendall(_reply(2, exceptionId="KeyError", breakMode="always"))
         assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
 
+    @pytest.mark.parametrize("message", ["x" * 61, "é" * 11, "\udcff" * 11, "🐍" * 6])
+    def test_large_debugpy_message_refuses_lookup_without_losing_the_stop(self, wired, monkeypatch, message) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client._DEBUGPY_MESSAGE_BYTES", 60)
+        peer.sendall(_reply(1, supportsExceptionInfoRequest=True) + _frame({"type": "event", "event": "debugpyWaitingForServer"}))
+        client.initialize()
+        body = {"reason": "exception", "threadId": 1, "description": message}
+        peer.sendall(_frame({"type": "event", "event": "stopped", "body": body}))
+        assert client.wait_until_paused(2)
+        with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match=r"too large.*get_stack_trace"):
+            client.exception_info(1)
+        send.assert_not_called()
+        assert client.wait_for_event("stopped", timeout=0)["body"] == body
+
+        # A later exception on this thread fits exactly after JSON escaping.
+        body["description"] = "é" * 10
+        peer.sendall(_continued() + _frame({"type": "event", "event": "stopped", "body": body}) + _reply(2, exceptionId="OSError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "OSError"
+
     @pytest.mark.parametrize("collected", [True, False])
     def test_redundant_pause_preserves_exception_until_the_thread_moves(self, paused, collected) -> None:
         client, peer = paused

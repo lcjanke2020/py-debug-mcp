@@ -61,6 +61,31 @@ EVALUATOR = (
 )
 _VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
 
+# debugpy 1.8.22 rejects packets over 0xFFFFFF bytes. The exception
+# message can appear three times. Leave about 1 MiB for frames and metadata.
+_DEBUGPY_MESSAGE_BYTES = 5 * 1024 * 1024
+
+
+def _oversized_exception(description: str) -> bool:
+    """Estimate the message's size in debugpy's ASCII-escaped JSON."""
+    # One code point takes at most twelve bytes (a pair of Unicode escapes).
+    if len(description) * 12 <= _DEBUGPY_MESSAGE_BYTES:
+        return False
+    if len(description) > _DEBUGPY_MESSAGE_BYTES:
+        return True
+    # Avoid allocating a second multi-megabyte string for a large stop.
+    size = 0
+    chunk = 64 * 1024
+    for start in range(0, len(description), chunk):
+        size += len(json.dumps(description[start : start + chunk], ensure_ascii=True)) - 2  # exclude quotes
+        if size > _DEBUGPY_MESSAGE_BYTES:
+            return True
+    return False
+
+
+class _ExceptionStop(NamedTuple):
+    oversized: bool
+
 
 class _VariableReference(NamedTuple):
     thread_id: int | None = None
@@ -93,7 +118,7 @@ class DAPClient:
         self._supports_exception_info = False
         # A second thread can stop without resuming the first. Keep the
         # identity of each exception pause without retaining its message.
-        self._exception_stops: dict[int, object] = {}
+        self._exception_stops: dict[int, _ExceptionStop] = {}
         # DAP handles are valid only during a pause. A scope needs its
         # owning frame for setExpression. Nested containers use setVariable.
         self._variable_refs: dict[int, _VariableReference] = {}
@@ -281,7 +306,9 @@ class DAPClient:
         if thread_id is None:
             return
         if body.get("reason") == "exception":
-            self._exception_stops[thread_id] = object()
+            description = body.get("description")
+            oversized = self._debugpy and isinstance(description, str) and _oversized_exception(description)
+            self._exception_stops[thread_id] = _ExceptionStop(oversized)
         elif body.get("reason") != "pause":
             # debugpy can report a redundant pause at the same exception.
             # Actual motion retires the record even without a continued event.
@@ -581,6 +608,8 @@ class DAPClient:
         stop = self._exception_stops.get(thread_id)
         if stop is None:
             raise RuntimeError(f"Thread {thread_id} is not paused on an exception. Check the thread_id and reason with get_status.")
+        if stop.oversized:
+            raise RuntimeError("The exception message is too large for a safe debugpy exceptionInfo reply. Use get_stack_trace for the frames.")
         seq = self.send_request("exceptionInfo", {"threadId": thread_id})
         resp = self.wait_for_response(seq)
         self.poll()

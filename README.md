@@ -317,7 +317,9 @@ Read `data.body.exceptionId` and `data.body.breakMode`. The adapter may also sup
 
 In debugpy 1.8.22, look for chained causes at the start of the traceback. The reported exception comes last, with its frames listed from the failing frame out toward the caller. For an `ExceptionGroup`, debugpy may show only the group's own frames.
 
-If you only need the message as first reported, use `exception_description` on the stop. The server sends no DAP `evaluate` request for details, but debugpy can call the exception's `__str__` again to format the description and traceback. A custom `__str__` can change program state or return different text on each call.
+If you only need the message as first reported, use `exception_description` on the stop. The server sends no DAP `evaluate` request for details, but debugpy can call the exception's `__str__` again to format the description and traceback. A custom `__str__` can change program state or return different text on each call. If formatting fails, `details.stackTrace` may be empty. Use `get_stack_trace` for the frames.
+
+Very large messages can exceed debugpy's packet limit before the server can shorten the reply. The server skips the request if the stop description exceeds 5 MiB in ASCII-escaped JSON. For a large chain of exceptions, prefer `get_stack_trace` even if the final message is short. To inspect part of a long message, you can pass `str(__exception__[1])[32000:32500]` to `evaluate_expression` in the failing frame. This runs code in the target, including any custom `__str__`.
 
 A thread ID identifies a thread across stops. Once the thread resumes, its previous traceback is no longer available. If the adapter lacks `exceptionInfo` support, use the stop summary and `get_stack_trace`.
 
