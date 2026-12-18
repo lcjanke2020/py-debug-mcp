@@ -299,6 +299,8 @@ Both `wait_for_stopped` and a paused `get_status` include these optional fields 
 - `hit_breakpoint_ids` lists the breakpoints that fired. For example, `[0]` matches a [breakpoint result](#what-the-breakpoint-tools-return) with `breakpoint_id=0`. Some debuggers assign IDs but omit them at a stop. In that case, use the file and bound line.
 - For `reason="exception"`, `exception_text` usually gives the exception type, such as `"ValueError"`, and `exception_description` gives the message, such as `"caught me"`. Either field can be absent. Reading the summary requires no expression evaluation or traceback request.
 
+Each exception field is limited to 2,000 characters, including a notice with the original length if truncated. The server escapes lone Unicode surrogates (for example, `\udcff` from a filename) so the rest of the stop remains readable. To inspect a longer message, you can evaluate `str(__exception__[1])[1900:3800]` in the stopped frame. This runs code in the target and may call a custom `__str__`.
+
 A `timeout` of `0` checks for a pending stop or an exit without waiting. If another call is using the debugger connection, the check returns `"timeout"` and leaves any pending stop available. Retry after that call finishes. Each stop is reported once. Use `get_status` to read a pause that another client already collected.
 
 Call `wait_for_stopped` after every request that sets the program running again. When a thread resumes, the debugger discards that thread’s uncollected stop. If another thread stays paused, you can still collect its stop. After a `goto` the thread stays paused, and `wait_for_stopped` reports the new position with `reason` `goto`.

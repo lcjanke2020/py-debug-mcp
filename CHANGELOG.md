@@ -7,7 +7,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 ## Unreleased
 
 - **Additive.** `create_session`, `add_breakpoints` and `remove_breakpoints` include `breakpoint_id` in each result when available. Match it to `hit_breakpoint_ids` from `wait_for_stopped` or paused `get_status`. Use `list_breakpoints(include_results=True)` to recover current IDs after reconnecting.
-- **Additive.** On exception stops, `wait_for_stopped` and `get_status` include the debugger's `exception_text` (usually the type) and `exception_description` (usually the message) when supplied.
+- **Additive.** On exception stops, `wait_for_stopped` and `get_status` include the debugger's `exception_text` (usually the type) and `exception_description` (usually the message) when supplied. Each field escapes lone surrogates and includes a truncation notice if it exceeds 2,000 characters.
 
 ## 0.1.3
 

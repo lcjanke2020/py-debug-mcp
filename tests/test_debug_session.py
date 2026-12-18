@@ -346,6 +346,26 @@ class TestGoto:
 
 
 class TestStatus:
+    def test_exception_summary_limits_include_escapes_and_the_truncation_notice(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        event = _stopped_event("exception")
+        event["body"].update(text="é" * 2000, description="x" * 200_000)
+        dap.current_stop = dap.wait_for_any_event.return_value = event
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(2, "main", 3, project / "app.py")]}}
+
+        for stop in (session.get_status(), session.wait_for_stopped(timeout=0)):
+            assert stop["exception_text"] == "é" * 2000
+            message = stop["exception_description"]
+            assert len(message) == 2000
+            assert message.startswith("x" * 1900)
+            assert message.endswith("… [truncated from 200000 characters]")
+
+        # A short input can exceed the limit after escaping lone surrogates.
+        event["body"]["text"] = "\udcff" * 400
+        name = session.get_status()["exception_text"]
+        assert len(name) <= 2000
+        assert name.startswith(r"\udcff")
+        assert name.endswith("… [truncated from 400 characters]")
+
     @pytest.mark.parametrize(
         ("reason", "fields", "expected"),
         [

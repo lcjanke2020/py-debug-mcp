@@ -51,6 +51,8 @@ EXIT_CODE_WAIT = 5.0
 # `terminated` when the program ends.
 _STOP_EVENT = "stopped"
 _END_EVENTS = ("terminated", "exited")
+# Maximum characters per exception field, including any truncation notice.
+_EXCEPTION_SUMMARY_LIMIT = 2000
 # debugpy sends this event after it has set the program running again.
 _RESUMED_EVENT = "continued"
 # How long a resume request waits for that event after its response.
@@ -151,8 +153,14 @@ def _find_free_port() -> int:
 
 
 def _exception_summary(value: str) -> str:
-    """Escape lone surrogates, such as bytes from a filename, before MCP serializes the stop."""
-    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    """Keep each stop readable even for a large message or a filename with lone surrogates."""
+    # Slice before encoding so repeated status calls never copy the entire
+    # message. Escaping surrogates can expand even a short input.
+    text = value[:_EXCEPTION_SUMMARY_LIMIT].encode("utf-8", "backslashreplace").decode("utf-8")
+    if len(value) <= _EXCEPTION_SUMMARY_LIMIT and len(text) <= _EXCEPTION_SUMMARY_LIMIT:
+        return text
+    notice = f"… [truncated from {len(value)} characters]"
+    return text[: _EXCEPTION_SUMMARY_LIMIT - len(notice)] + notice
 
 
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:

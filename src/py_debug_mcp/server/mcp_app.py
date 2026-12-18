@@ -308,7 +308,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         Only "stopped" includes reason, file, line, function, thread_id,
         frame_id and primary_frame_id as in wait_for_stopped. It also
         includes hit_breakpoint_ids, exception_text and exception_description
-        when available. Reading status leaves any pending stop available.
+        when available. Each exception field is at most 2,000 characters.
+        Reading status leaves any pending stop available.
         It does not evaluate watches or disable Playwright timeouts.
 
         "busy" means another operation is in progress. Retry get_status.
@@ -347,7 +348,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
           `get_page_state`. When present, match `hit_breakpoint_ids`
           to the `breakpoint_id` values in the latest breakpoint results.
           For exceptions, `exception_text` and `exception_description`
-          give the type and message when the debugger supplies them.
+          usually give the type and message. Each is limited to 2,000
+          characters including a notice with the original length if cut.
         - `"exited"`: the program has ended.  `return_code` is its exit
           code, or null if the process had not finished yet; `get_status`
           has the output.  Every later call returns this at once.
