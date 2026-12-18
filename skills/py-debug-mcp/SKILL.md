@@ -303,6 +303,8 @@ A normal debugging session looks like this:
 2. **Create a session** with `create_session` (pick the right launch mode from [Launch Modes](#launch-modes)). Check `data.results` to confirm each requested breakpoint has `verified: true` and note its `bound_line` (debugpy moves breakpoints on blank or comment lines to nearby executable code).
 3. **Wait for a stop** with `wait_for_stopped`. `data.status` is always one of `"stopped"`, `"exited"`, or `"timeout"`:
    - On `"stopped"`, `frame_id` is the frame where execution paused and `primary_frame_id` is the frame in the session's primary file.
+   - Match `hit_breakpoint_ids` to `breakpoint_id` in the results for each file when available. Zero is valid. Refresh all IDs for a file after editing its breakpoints. After reconnecting, use `list_breakpoints(session_id, include_results=True)` to recover current IDs.
+   - On an exception, check `exception_text` and `exception_description` for the type and message. Both are optional and also available from `get_status` while paused.
    - Pass `frame_id` to `get_scopes`, `evaluate_expression`, and `evaluate_watches` to inspect the stopped frame.
    - If the debuggee is a Playwright test with a `page` object in scope, pass `primary_frame_id` to `get_page_state` (for non-Playwright targets it returns `available: false`).
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.

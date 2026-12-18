@@ -13,6 +13,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
+from unittest.mock import ANY
 
 import pytest
 
@@ -78,13 +79,14 @@ def test_plain_script_session_from_breakpoint_to_exit(manager) -> None:
         python_executable=sys.executable,
     )
 
-    assert session.startup_breakpoints() == {
+    startup = session.startup_breakpoints()
+    assert startup == {
         "breakpoints": {str(SCRIPT): [line]},
-        "results": [{"file": str(SCRIPT), "line": line, "verified": True, "bound_line": line}],
+        "results": [{"file": str(SCRIPT), "line": line, "verified": True, "bound_line": line, "breakpoint_id": ANY}],
     }
 
     stopped = session.wait_for_stopped(timeout=30)
-    assert stopped == {
+    expected = {
         "status": "stopped",
         "reason": "breakpoint",
         "thread_id": stopped["thread_id"],
@@ -94,6 +96,10 @@ def test_plain_script_session_from_breakpoint_to_exit(manager) -> None:
         "line": line,
         "function": "main",
     }
+    # Older adapters can assign an ID without reporting it at a stop.
+    if "hitBreakpointIds" in session.dap.current_stop["body"]:
+        expected["hit_breakpoint_ids"] = [startup["results"][0]["breakpoint_id"]]
+    assert stopped == expected
     frame_id = stopped["frame_id"]
     # First pass through the loop, stopped before `total += i` has run.
     assert session.evaluate("i", frame_id) == "1"
@@ -247,7 +253,7 @@ def test_stop_in_a_helper_file_and_a_failing_exit(manager, tmp_path) -> None:
 
     # A relative breakpoint file is taken from the session's cwd.
     assert session.add_breakpoints([2], file="helper.py")["results"] == [
-        {"file": str(tmp_path / "helper.py"), "line": 2, "verified": True, "bound_line": 2},
+        {"file": str(tmp_path / "helper.py"), "line": 2, "verified": True, "bound_line": 2, "breakpoint_id": ANY},
     ]
     session.continue_execution(first["thread_id"])
     inner = session.wait_for_stopped(timeout=30)

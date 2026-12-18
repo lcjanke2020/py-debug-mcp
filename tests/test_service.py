@@ -814,14 +814,15 @@ class TestListBreakpoints:
         mock_session: MagicMock,
     ) -> None:
         mock_manager.get_session.return_value = mock_session
-        mock_session.list_breakpoints.return_value = {"/path/to/test.py": [5, 10, 15]}
+        mock_session.breakpoint_snapshot.return_value = {"breakpoints": {"/path/to/test.py": [5, 10, 15]}}
 
         result = await list_breakpoints(
             manager=mock_manager,
             session_id="abc123",
         )
         assert result["ok"] is True
-        assert result["data"]["breakpoints"] == {"/path/to/test.py": [5, 10, 15]}
+        mock_session.breakpoint_snapshot.assert_called_once_with(include_results=False)
+        assert result["data"] == {"breakpoints": {"/path/to/test.py": [5, 10, 15]}}
 
     @pytest.mark.asyncio
     async def test_list_breakpoints_session_not_found(

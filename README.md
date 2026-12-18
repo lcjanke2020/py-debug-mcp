@@ -294,6 +294,11 @@ Review the relative paths, lines and expressions against the current project. On
 | `"exited"` | The program has ended | `return_code` (null if the process had not finished yet); `get_status` has the output |
 | `"timeout"` | The wait did not collect a stop or observe an exit before its deadline | none |
 
+Both `wait_for_stopped` and a paused `get_status` include these optional fields from the debugger's stop event.
+
+- `hit_breakpoint_ids` lists the breakpoints that fired. For example, `[0]` matches a [breakpoint result](#what-the-breakpoint-tools-return) with `breakpoint_id=0`. Some debuggers assign IDs but omit them at a stop. In that case, use the file and bound line.
+- For `reason="exception"`, `exception_text` usually gives the exception type, such as `"ValueError"`, and `exception_description` gives the message, such as `"caught me"`. Either field can be absent. Reading the summary requires no expression evaluation or traceback request.
+
 A `timeout` of `0` checks for a pending stop or an exit without waiting. If another call is using the debugger connection, the check returns `"timeout"` and leaves any pending stop available. Retry after that call finishes. Each stop is reported once. Use `get_status` to read a pause that another client already collected.
 
 Call `wait_for_stopped` after every request that sets the program running again. When a thread resumes, the debugger discards that thread’s uncollected stop. If another thread stays paused, you can still collect its stop. After a `goto` the thread stays paused, and `wait_for_stopped` reports the new position with `reason` `goto`.
@@ -310,7 +315,11 @@ Check `data.body.value` for the value the debugger reports. Refresh references a
 
 ### What the breakpoint tools return
 
-`create_session`, `add_breakpoints` and `remove_breakpoints` return `breakpoints` (the requested lines of every file) and `results`, with `debugpy`'s answer for each line: `verified`, `bound_line` and sometimes `message`. `debugpy` moves a breakpoint on a blank or comment line to code nearby, so compare `bound_line` with the line you asked for. `verified: false` means the breakpoint will not stop anything, for example because the file does not exist.
+`create_session`, `add_breakpoints` and `remove_breakpoints` return `data.breakpoints` (the requested lines of every file) and `data.results` (the debugger's answers). Each result pairs the requested `file` and `line` with `verified`, `bound_line` and optional `message` and `breakpoint_id`. `debugpy` moves a breakpoint on a blank or comment line to code nearby, so compare `bound_line` with the line you asked for. `verified: false` means the breakpoint will not stop anything, for example because the file does not exist.
+
+An edit returns fresh results for every remaining line in the changed file. Replace the whole file's ID mapping, even for lines you kept. If you edit during a pause, the stop still reports the IDs that fired before the edit. Saved configurations store only the requests. Use the new IDs returned on restore.
+
+After reconnecting, `list_breakpoints(session_id=session, include_results=True)` returns the latest results for all files without resetting hit counts. Omit `include_results` to get just the requested lines.
 
 ### Where logpoint messages go
 

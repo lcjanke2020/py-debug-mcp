@@ -4,6 +4,11 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
+## Unreleased
+
+- **Additive.** `create_session`, `add_breakpoints` and `remove_breakpoints` include `breakpoint_id` in each result when available. Match it to `hit_breakpoint_ids` from `wait_for_stopped` or paused `get_status`. Use `list_breakpoints(include_results=True)` to recover current IDs after reconnecting.
+- **Additive.** On exception stops, `wait_for_stopped` and `get_status` include the debugger's `exception_text` (usually the type) and `exception_description` (usually the message) when supplied.
+
 ## 0.1.3
 
 ### Windows 11 x64

@@ -726,7 +726,7 @@ class TestListBreakpointsTool:
         mock_session: MagicMock,
     ) -> None:
         mock_manager.get_session.return_value = mock_session
-        mock_session.list_breakpoints.return_value = {"/path/to/test.py": [5, 10, 15]}
+        mock_session.breakpoint_snapshot.return_value = {"breakpoints": {"/path/to/test.py": [5, 10, 15]}}
 
         server = create_mcp_server(manager=mock_manager)
         async with create_connected_server_and_client_session(server) as client:
@@ -736,7 +736,7 @@ class TestListBreakpointsTool:
             )
             data = _parse_tool_result(result)
             assert data["ok"] is True
-            assert data["data"]["breakpoints"] == {"/path/to/test.py": [5, 10, 15]}
+            assert data["data"] == {"breakpoints": {"/path/to/test.py": [5, 10, 15]}}
 
 
 # ---------------------------------------------------------------------------

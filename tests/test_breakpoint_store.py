@@ -34,7 +34,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def dap(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     client = MagicMock()
-    client.set_breakpoints.return_value = {"body": {"breakpoints": [{"line": 2, "verified": True}]}}
+    client.set_breakpoints.return_value = {"body": {"breakpoints": [{"line": 2, "verified": True, "id": 0}]}}
     monkeypatch.setattr(DebugSession, "_launch", lambda self: None)
     monkeypatch.setattr(DebugSession, "_connect_dap", lambda self: setattr(self, "dap", client))
     return client
@@ -85,7 +85,8 @@ def test_restore_order_and_options(session: DebugSession, project: Path, dap: Ma
 
 def test_only_breakpoint_requests_reach_storage(session: DebugSession, project: Path, tmp_path: Path) -> None:
     session.add_watch("private expression")
-    session.add_breakpoints([4], {4: {"condition": "flag"}})
+    edited = session.add_breakpoints([4], {4: {"condition": "flag"}})
+    assert edited["results"][0]["breakpoint_id"] == 0
     assert not (tmp_path / "state").exists()
     session.save_breakpoint_config("example")
     database = tmp_path / "state/breakpoints.sqlite3"
