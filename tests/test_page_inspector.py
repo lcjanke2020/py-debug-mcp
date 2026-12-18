@@ -108,7 +108,7 @@ class TestDisableTimeouts:
         inspector.disable_timeouts(frame_id=1)
         inspector.disable_timeouts(frame_id=7)
 
-        assert dap.evaluate.call_args_list == [call(self._OVERRIDES, 1), call(self._OVERRIDES, 7)]
+        assert dap.evaluate.call_args_list == [call(self._OVERRIDES, 1, track_reference=False), call(self._OVERRIDES, 7, track_reference=False)]
 
     def test_a_failure_is_ignored(self) -> None:
         inspector = _make_inspector(RuntimeError("NameError: name 'page' is not defined"))

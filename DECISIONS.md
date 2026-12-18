@@ -7,7 +7,9 @@ Return the debugger's reference as `data.variables_reference`, matching the
 Track the value and its children with the frame's thread and check reads
 against the same references used for writes. This also works across client
 reconnects. The debugger can reuse a number at a later stop, so callers
-must refresh references whenever the thread moves.
+must refresh references whenever the thread moves. Text-only watches
+and internal evaluations never register a number that a client could
+mistake for an earlier result.
 
 Existing clients sometimes read Locals through its previous number when
 the same frame stops again. For a known scope on a current frame, ask the

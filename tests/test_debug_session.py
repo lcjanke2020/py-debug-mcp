@@ -96,7 +96,7 @@ class TestEvaluate:
     def test_optional_metadata(self, session: DebugSession, dap: MagicMock, metadata, expected) -> None:
         dap.evaluate.return_value = {"body": {"result": "value", **metadata}}
         assert session.evaluate_expression("f()", 2) == {"result": "value", **expected}
-        dap.evaluate.assert_called_once_with("f()", 2)
+        dap.evaluate.assert_called_once_with("f()", 2, track_reference=True)
 
     def test_watches_keep_string_results_and_errors(self, session: DebugSession, dap: MagicMock) -> None:
         dap.evaluate.side_effect = [{"body": {"result": "[1]", "type": "list", "variablesReference": 7}}, RuntimeError("missing")]
@@ -106,7 +106,7 @@ class TestEvaluate:
             {"expression": "items", "result": "[1]"},
             {"expression": "x", "result": "<error: missing>"},
         ]
-        assert dap.evaluate.call_args_list == [call("items", 2), call("x", 2)]
+        assert dap.evaluate.call_args_list == [call("items", 2, track_reference=False), call("x", 2, track_reference=False)]
 
 
 class TestBreakpointFilePaths:
@@ -352,7 +352,7 @@ class TestGoto:
         assert dap.mock_calls == [
             call.wait_until_paused(0.5),
             call.stack_trace(1),
-            call.evaluate(ANY, 2),
+            call.evaluate(ANY, 2, track_reference=False),
             call.discard_events("continued"),
             call.goto(1, 4),
             call.wait_for_event("continued", timeout=2.0),

@@ -673,7 +673,11 @@ class DAPClient:
             # Listing variables renders every sibling and hides callables
             # and classes behind synthetic groups. Test membership directly.
             bindings = f"{EVALUATOR}.f_locals['frame'].f_{kind.lower()}"
-            if not name.isidentifier() or keyword.iskeyword(name) or self.evaluate(f"{name!r} in {bindings}", frame_id)["body"]["result"] != "True":
+            if (
+                not name.isidentifier()
+                or keyword.iskeyword(name)
+                or self.evaluate(f"{name!r} in {bindings}", frame_id, track_reference=False)["body"]["result"] != "True"
+            ):
                 raise RuntimeError(f"set_variable: no variable {name!r} in {kind}. Check get_variables for the exact name.")
             target = f"{bindings}[{name!r}]" if kind == "Globals" else name
             # setExpression wraps the value in parentheses. Parse the
@@ -850,7 +854,8 @@ class DAPClient:
             self._variable_refs[scope["variablesReference"]] = _VariableReference(frame.thread_id if frame else None, binding)
         return resp
 
-    def evaluate(self, expression: str, frame_id: int) -> dict[str, Any]:
+    def evaluate(self, expression: str, frame_id: int, *, track_reference: bool = True) -> dict[str, Any]:
+        """Only register references exposed to the caller. A watch can reuse an expired ID."""
         frame = self._variable_refs.get(frame_id)
         seq = self.send_request(
             "evaluate",
@@ -865,7 +870,7 @@ class DAPClient:
             raise RuntimeError(f"DAP evaluate failed: {resp}")
         body = resp.get("body", {})
         reference = body.get("variablesReference")
-        if type(reference) is int and reference > 0:
+        if track_reference and type(reference) is int and reference > 0:
             if self._reference_expired(frame_id, frame):
                 # The frame resumed during evaluation. Keep the result text
                 # so the caller need not repeat a side effect.

@@ -179,9 +179,14 @@ async def test_expand_an_evaluated_value_after_reconnect_without_running_the_exp
         assert failed["data"]["result"].startswith("<error:")
         assert "variables_reference" not in failed["data"]
 
+        # debugpy can reuse the same number for items at the next stop.
+        # A text-only watch must not silently make that number usable again.
+        await _call(second, "add_watch", session_id=session_id, expression="items")
         await _call(second, "continue_execution", session_id=session_id, thread_id=stop["thread_id"])
-        assert (await _call(second, "wait_for_stopped", session_id=session_id, timeout=15))["data"]["line"] == 3
-        for old in (reference, nested):
+        later = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        assert later["line"] == 3
+        assert later["watches"] == [{"expression": "items", "result": "[[1, 2]]"}]
+        for old in (reference, remaining["data"]["variables_reference"], nested):
             stale = await second.call_tool("get_variables", {"session_id": session_id, "variables_reference": old})
             assert stale.isError
             assert "variables_reference" in getattr(stale.content[0], "text", "")

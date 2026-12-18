@@ -136,7 +136,7 @@ def _check_goto(dap: DAPClient, thread_id: int) -> None:
         f"(lambda ns: (ns['__builtins__']['exec']({_GOTO_CHECK!r}, ns), ns['blocked'])[1])"
         f"((lambda p: {{'frame': p.f_locals['frame'], '__builtins__': p.f_builtins}})({EVALUATOR}))"
     )
-    blocked = dap.evaluate(probe, top["id"])["body"]["result"]
+    blocked = dap.evaluate(probe, top["id"], track_reference=False)["body"]["result"]
     if blocked == "True":
         raise RuntimeError(
             "goto: the program treats RuntimeWarning as an error. Jumping with unbound locals could end it. "
@@ -717,17 +717,19 @@ class DebugSession:
 
     def evaluate(self, expression: str, frame_id: int) -> str:
         """Keep the string interface used by watches and Python callers."""
-        return self.evaluate_expression(expression, frame_id)["result"]
+        return self.evaluate_expression(expression, frame_id, include_metadata=False)["result"]
 
-    def evaluate_expression(self, expression: str, frame_id: int) -> dict[str, Any]:
+    def evaluate_expression(self, expression: str, frame_id: int, *, include_metadata: bool = True) -> dict[str, Any]:
         """Return the display text and optional metadata from a single evaluation."""
         dap = self._require_dap()
         with self._dap_lock:
             try:
-                body = dap.evaluate(expression, frame_id)["body"]
+                body = dap.evaluate(expression, frame_id, track_reference=include_metadata)["body"]
                 data: dict[str, Any] = {"result": str(body["result"])}
             except (RuntimeError, ConnectionError, TimeoutError, KeyError) as e:
                 return {"result": f"<error: {e}>"}
+            if not include_metadata:
+                return data
             if isinstance(body.get("type"), str):
                 data["type"] = body["type"]
             reference = body.get("variablesReference")
