@@ -32,6 +32,13 @@ moving the thread, so it preserves the exception. This lets a reconnected
 client request details even after another thread stops. A client can
 inspect only exceptions the server observed.
 
+Keep the usual limit of 16 socket reads per poll around `exceptionInfo`.
+The session lock prevents another client from resuming the thread during
+the lookup. If the adapter queues a `continued` event behind a large
+burst of output, we can still accept a stale reply. Draining without a
+limit could stall the session, and rejecting every full poll could
+discard valid replies.
+
 The server fetches a traceback only on request. A long exception message
 can appear in the description, message and traceback. Each text field
 allows 32,000 characters including a truncation notice. For `stackTrace`
