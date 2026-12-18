@@ -438,8 +438,8 @@ class TestStaleStops:
         assert event["body"]["reason"] == "step"
 
 
-def _stopped(reason: str = "breakpoint") -> bytes:
-    return _frame({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": 1, "allThreadsStopped": True}})
+def _stopped(reason: str = "breakpoint", *, thread_id: int = 1) -> bytes:
+    return _frame({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": thread_id, "allThreadsStopped": True}})
 
 
 def _continued(*, thread_id: int = 1, all_threads: bool | None = True) -> bytes:
@@ -669,9 +669,23 @@ class TestExceptionInfo:
         with pytest.raises(RuntimeError, match="not paused on an exception"):
             client.exception_info(1)
 
+    def test_blocked_debugpy_step_preserves_a_partially_paused_worker(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + _stopped(thread_id=2) + _continued(thread_id=2, all_threads=False))
+        client.poll()
+        assert client.current_stop is None
+        assert client.execution_state == "partial"
+
+        peer.sendall(_reply(2))
+        client.step_over(2)
+        assert client.wait_until_paused(0)
+        peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+        assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "exception"
+
     def test_a_delayed_worker_pause_cannot_hide_a_completed_step(self, paused) -> None:
         client, peer = paused
-        stepped = _frame({"type": "event", "event": "stopped", "body": {"reason": "step", "threadId": 2}})
+        stepped = _stopped("step", thread_id=2)
         peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + stepped + _reply(2) + _stopped("pause"))
         client.step_over(2)
         with pytest.raises(RuntimeError, match="not paused on an exception"):

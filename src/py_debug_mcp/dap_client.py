@@ -738,8 +738,12 @@ class DAPClient:
 
     def _worker_still_paused(self, thread_id: int, previous: dict[str, Any] | None, pending: Collection[int]) -> bool:
         """debugpy can acknowledge a step in join() while its worker remains paused."""
-        if not self._debugpy or previous is None or self.current_stop is None:
+        if not self._debugpy:
             return False
+        if previous is None or self.current_stop is None:
+            # A partial resume can clear the latest stop while leaving
+            # another thread paused, with its own exception and handles.
+            return self.execution_state == "partial"
         worker = previous["body"].get("threadId")
         if worker is None or worker == thread_id:
             return False
