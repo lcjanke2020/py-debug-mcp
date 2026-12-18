@@ -574,6 +574,17 @@ class TestExceptionInfo:
         peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
         assert client.exception_info(2)["body"]["exceptionId"] == "KeyError"
 
+    def test_partial_continue_keeps_new_stop_and_other_threads_stop(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_stopped(thread_id=2))
+        client.poll()
+        # Thread 1 stops again before the reply, without a continued event.
+        peer.sendall(_stopped("exception") + _reply(2, allThreadsContinued=False))
+        client.continue_execution(1)
+        assert client.wait_for_event("stopped", timeout=0)["body"]["threadId"] == 2
+        assert client.wait_for_event("stopped", timeout=0) is client.current_stop
+        assert client.wait_for_event("stopped", timeout=0) is None
+
     @pytest.mark.parametrize("all_threads", [None, True, False])
     def test_continued_event_on_another_thread(self, paused, all_threads) -> None:
         client, peer = paused
