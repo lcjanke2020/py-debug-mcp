@@ -605,6 +605,17 @@ class TestExceptionInfo:
         assert client.execution_state == "running"
         assert client.wait_for_event("stopped", timeout=0) is None
 
+    def test_debugpy_acknowledging_a_blocked_step_leaves_the_worker_inspectable(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + _reply(2))
+        client.step_over(2)
+        peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+        assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+        peer.sendall(_continued(thread_id=2))
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
     @pytest.mark.parametrize("response_first", [True, False])
     def test_explicit_partial_step_keeps_the_other_exception(self, paused, response_first) -> None:
         client, peer = paused

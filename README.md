@@ -321,7 +321,7 @@ If you only need the message as first reported, use `exception_description` on t
 
 A thread ID identifies a thread across stops. Once the thread resumes, its previous traceback is no longer available. If the adapter lacks `exceptionInfo` support, use the stop summary and `get_stack_trace`.
 
-Read the traceback before stepping any thread. A step normally resumes all threads. If you step a thread blocked in `join()`, debugpy can delay its confirmation and another thread's traceback may become unavailable. If the program appears to be running but makes no progress, use `pause` and `wait_for_stopped` to recover a frame.
+Read the traceback before stepping any thread. A step normally resumes all threads. If you step a thread blocked in `join()`, debugpy can acknowledge the request while a worker remains paused. Check `get_status` and continue the worker so the join can finish.
 
 To inspect an exception your program catches, run this script with debugpy 1.8.22 or later in the target environment.
 

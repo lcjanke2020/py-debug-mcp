@@ -89,6 +89,7 @@ class DAPClient:
         # current stop even after another client collected the event.
         self.execution_state = "running"
         self.current_stop: dict[str, Any] | None = None
+        self._debugpy = False
         self._supports_exception_info = False
         # A second thread can stop without resuming the first. Keep the
         # identity of each exception pause without retaining its message.
@@ -239,9 +240,16 @@ class DAPClient:
             return None
         if self.debug:
             self._log_debug_message(msg)
-        event = msg.get("event") if msg.get("type") == "event" else None
+        if msg.get("type") == "event":
+            self._record_event(msg)
+        return msg
+
+    def _record_event(self, msg: dict[str, Any]) -> None:
+        event = msg.get("event")
         body = msg.get("body") or {}
-        if event == "process":
+        if event == "debugpyWaitingForServer":
+            self._debugpy = True
+        elif event == "process":
             # The launched process may be a wrapper such as uv.
             pid = body.get("systemProcessId")
             if isinstance(pid, int):
@@ -265,7 +273,6 @@ class DAPClient:
             self._exception_stops.clear()
             self.current_stop = None
             self.execution_state = "exited"
-        return msg
 
     def _record_exception_stop(self, body: dict[str, Any]) -> None:
         thread_id = body.get("threadId")
@@ -712,9 +719,11 @@ class DAPClient:
             with suppress(ConnectionError):
                 if self._step_confirmed(thread_id):
                     return resp
-            # DAP steps resume all threads by default, even when the adapter
-            # sends no continued event. A goto only moves the selected thread.
-            all_threads = not arguments.get("singleThread")
+            # debugpy acknowledges a step on a blocked thread before it
+            # moves. A worker stopped in another thread can still be the
+            # only way to release a join(). See DECISIONS.md.
+            pending_step = self._debugpy and previous is not None and self.current_stop is previous and previous["body"].get("threadId") != thread_id
+            all_threads = not (arguments.get("singleThread") or pending_step)
         else:
             all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
         self._retire_variable_refs(thread_id, all_threads=all_threads)

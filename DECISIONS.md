@@ -13,10 +13,14 @@ For steps, use the existing two-second confirmation window to honor a
 `continued` event before or after the reply. Without one, apply the
 [DAP step default](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L1745-L1749)
 and retire all pre-step pauses unless single-thread stepping was requested.
-Keep any new stop that arrived during the request. A step on a thread
-blocked in `join()` can delay debugpy's notification past the deadline.
-We can then lose access to another thread's traceback while it is still
-paused, but we avoid reporting a traceback for a thread that has resumed.
+Keep any new stop that arrived during the request.
+
+One debugpy case needs special handling. It can acknowledge a step on
+a thread blocked in `join()` while the worker it needs is still paused.
+After the `debugpyWaitingForServer` handshake, if another thread's stop
+is unchanged and no confirmation arrives, keep that worker resumable.
+Otherwise the join can wait forever. This depends on debugpy reporting
+actual movement with a later `continued` event or a new stop.
 
 ## 2026-12-18 · Request exception details only for a live exception stop
 
