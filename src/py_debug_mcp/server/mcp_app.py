@@ -345,10 +345,16 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
           and the other frame tools.  `primary_frame_id` is the frame in
           the session's primary file; it equals `frame_id` unless
           execution stopped in another file, and is the one to pass to
-          `get_page_state`. When present, match `hit_breakpoint_ids`
-          to the `breakpoint_id` values in the latest breakpoint results.
+          `get_page_state`. Match `hit_breakpoint_ids` to the
+          `breakpoint_id` values in effect when execution stopped.
+          A queued stop keeps its original IDs across edits. If IDs
+          are missing or no longer match, compare `file` and `line`
+          with the results' `file` and `bound_line`. When several lines
+          bind to one location, debugpy can omit the IDs and the exact
+          request may be ambiguous.
           For exceptions, `exception_text` and `exception_description`
-          usually give the type and message. Each is limited to 2,000
+          usually give the type and message. An empty message can appear
+          as `exception: no description`. Each field is limited to 2,000
           characters including a notice with the original length if cut.
         - `"exited"`: the program has ended.  `return_code` is its exit
           code, or null if the process had not finished yet; `get_status`
@@ -656,7 +662,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         `data.breakpoints` lists requested lines by absolute file path.
         Pass `include_results=True` after reconnecting to recover the
         latest `data.results` for all files, including `breakpoint_id`
-        when available. This leaves hit counts unchanged.
+        when available. This leaves hit counts unchanged. Edits made
+        during a pause can replace the IDs that triggered that stop.
         """
         return await service.list_breakpoints(
             manager=mgr,

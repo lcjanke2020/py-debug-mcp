@@ -296,8 +296,8 @@ Review the relative paths, lines and expressions against the current project. On
 
 Both `wait_for_stopped` and a paused `get_status` include these optional fields from the debugger's stop event.
 
-- `hit_breakpoint_ids` lists the breakpoints that fired. For example, `[0]` matches a [breakpoint result](#what-the-breakpoint-tools-return) with `breakpoint_id=0`. Some debuggers assign IDs but omit them at a stop. In that case, use the file and bound line.
-- For `reason="exception"`, `exception_text` usually gives the exception type, such as `"ValueError"`, and `exception_description` gives the message, such as `"caught me"`. Either field can be absent. Reading the summary requires no expression evaluation or traceback request.
+- `hit_breakpoint_ids` lists the breakpoints that fired. For example, `[0]` matches a [breakpoint result](#what-the-breakpoint-tools-return) with `breakpoint_id=0` **at the time of the stop**. If IDs are missing or a later edit replaced them, compare the stop's `file` and `line` with each result's `file` and `bound_line`. This can narrow the possibilities without identifying a unique request. For example, when a blank line and the statement above it bind to the same line, `debugpy` can omit the hit IDs and both requests match the location.
+- For `reason="exception"`, `exception_text` usually gives the type, such as `"ValueError"`, and `exception_description` usually gives the message, such as `"caught me"`. Either field can be absent. The server preserves debugger placeholders such as `exception: type unknown` and `exception: no description`. You may see the latter for `raise ValueError()`. Reading the summary requires no expression evaluation or traceback request.
 
 Each exception field is limited to 2,000 characters, including a notice with the original length if truncated. The server escapes lone Unicode surrogates (for example, `\udcff` from a filename) so the rest of the stop remains readable. To inspect a longer message, you can evaluate `str(__exception__[1])[1900:3800]` in the stopped frame. This runs code in the target and may call a custom `__str__`.
 
@@ -319,7 +319,7 @@ Check `data.body.value` for the value the debugger reports. Refresh references a
 
 `create_session`, `add_breakpoints` and `remove_breakpoints` return `data.breakpoints` (the requested lines of every file) and `data.results` (the debugger's answers). Each result pairs the requested `file` and `line` with `verified`, `bound_line` and optional `message` and `breakpoint_id`. `debugpy` moves a breakpoint on a blank or comment line to code nearby, so compare `bound_line` with the line you asked for. `verified: false` means the breakpoint will not stop anything, for example because the file does not exist.
 
-An edit returns fresh results for every remaining line in the changed file. Replace the whole file's ID mapping, even for lines you kept. If you edit during a pause, the stop still reports the IDs that fired before the edit. Saved configurations store only the requests. Use the new IDs returned on restore.
+An edit returns fresh results for every remaining line in the changed file. Replace the whole file's ID mapping for future stops, even for lines you kept. If you edit during a pause, keep the previous results to interpret that stop. Even a queued stop collected after the edit reports the IDs that fired before it. Saved configurations store only the requests. Use the new IDs returned on restore.
 
 After reconnecting, `list_breakpoints(session_id=session, include_results=True)` returns the latest results for all files without resetting hit counts. Omit `include_results` to get just the requested lines.
 

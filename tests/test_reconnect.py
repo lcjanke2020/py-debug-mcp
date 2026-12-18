@@ -248,11 +248,14 @@ async def test_reconnect_to_an_exception_then_hit_an_edited_breakpoint(server, t
     async with asyncio.timeout(60), _connect(port) as first:
         created = await _call(first, "create_session", script=str(script), breakpoint_lines=[1], python_executable=sys.executable)
         session_id = created["session_id"]
-        initial = (await _call(first, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        initial = await _paused_status(first, session_id)
         await _call(first, "add_breakpoints", session_id=session_id, lines=[6])
         edited = (await _call(first, "remove_breakpoints", session_id=session_id, lines=[1]))["data"]
-        # Editing a paused program cannot change the ID of the stop that already happened.
-        assert (await _call(first, "get_status", session_id=session_id))["data"].get("hit_breakpoint_ids") == initial.get("hit_breakpoint_ids")
+        # The queued stop still refers to the removed breakpoint.
+        queued = (await _call(first, "wait_for_stopped", session_id=session_id, timeout=0))["data"]
+        assert (queued["reason"], queued["line"]) == ("breakpoint", 1)
+        assert queued.get("hit_breakpoint_ids") == initial.get("hit_breakpoint_ids")
+        assert (await _paused_status(first, session_id)).get("hit_breakpoint_ids") == initial.get("hit_breakpoint_ids")
         await _call(first, "set_exception_breakpoints", session_id=session_id, filters=["raised"])
         await _call(first, "continue_execution", session_id=session_id, thread_id=initial["thread_id"])
         before = await _paused_status(first, session_id)
