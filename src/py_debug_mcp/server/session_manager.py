@@ -153,35 +153,44 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def _exception_text(value: str, limit: int = _EXCEPTION_SUMMARY_LIMIT) -> str:
-    """Keep large messages and filenames with lone surrogates readable over MCP."""
-    # Slice before encoding so repeated status calls never copy the entire
-    # message. Escaping surrogates can expand even a short input.
-    prefix = value[:limit]
-    text = prefix.encode("utf-8", "backslashreplace").decode("utf-8")
-    if len(value) <= limit and len(text) <= limit:
+def _exception_fragment(value: str, limit: int, *, tail: bool = False) -> str:
+    """Escape the longest prefix or suffix that fits, without copying a huge message."""
+    part = value[-limit:] if tail else value[:limit]
+    text = part.encode("utf-8", "backslashreplace").decode("utf-8")
+    if len(text) <= limit:
         return text
+    # Count from the source so generated \uXXXX escapes stay whole and
+    # literal backslashes in the message are left alone.
+    used = 0
+    for char in reversed(part) if tail else part:
+        width = 6 if "\ud800" <= char <= "\udfff" else 1
+        if used + width > limit:
+            break
+        used += width
+    return text[len(text) - used :] if tail else text[:used]
+
+
+def _exception_text(value: str, limit: int = _EXCEPTION_SUMMARY_LIMIT, *, traceback: bool = False) -> str:
+    """Keep the start of long messages and both ends of long tracebacks."""
+    if len(value) <= limit:
+        text = value.encode("utf-8", "backslashreplace").decode("utf-8")
+        if len(text) <= limit:
+            return text
+    if traceback:
+        # debugpy prints chained causes first and the reported exception last.
+        notice = f"\n… [middle omitted from {len(value)} characters] …\n"
+        room = limit - len(notice)
+        return _exception_fragment(value, room // 2) + notice + _exception_fragment(value, room - room // 2, tail=True)
     notice = f"… [truncated from {len(value)} characters]"
-    limit -= len(notice)
-    if len(text) != len(prefix):
-        # Count from the source so generated \uXXXX escapes stay whole and
-        # literal backslashes in the message are left alone.
-        used = 0
-        for char in prefix:
-            width = 6 if "\ud800" <= char <= "\udfff" else 1
-            if used + width > limit:
-                break
-            used += width
-        limit = used
-    return text[:limit] + notice
+    return _exception_fragment(value, limit - len(notice)) + notice
 
 
-def _format_exception_info(value: Any) -> Any:
+def _format_exception_info(value: Any, *, field: str = "") -> Any:
     """Preserve the DAP response shape, including nested innerException lists."""
     if isinstance(value, str):
-        return _exception_text(value, _EXCEPTION_INFO_LIMIT)
+        return _exception_text(value, _EXCEPTION_INFO_LIMIT, traceback=field == "stackTrace")
     if isinstance(value, dict):
-        return {key: _format_exception_info(item) for key, item in value.items()}
+        return {key: _format_exception_info(item, field=key) for key, item in value.items()}
     if isinstance(value, list):
         return [_format_exception_info(item) for item in value]
     return value

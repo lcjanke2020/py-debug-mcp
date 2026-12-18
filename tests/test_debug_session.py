@@ -350,7 +350,8 @@ class TestGoto:
 
 class TestStatus:
     def test_exception_info_preserves_nested_details_and_bounds_text(self, session: DebugSession, dap: MagicMock) -> None:
-        details = {"stackTrace": "in fail\n" + "x" * 40_000, "innerException": [{"message": "bad-\udcff café", "typeName": "OSError"}]}
+        trace = "in fail\nKeyError: " + "x" * 40_000 + "\nin main\nRuntimeError: FINAL-ERROR\n"
+        details = {"stackTrace": trace, "innerException": [{"message": "bad-\udcff café", "typeName": "OSError"}]}
         dap.exception_info.return_value = {
             "success": True,
             "body": {"exceptionId": "RuntimeError", "breakMode": "always", "description": "é" * 3000, "details": details},
@@ -360,10 +361,22 @@ class TestStatus:
         assert dap.method_calls == [call.exception_info(7)]
         assert body["description"] == "é" * 3000
         assert body["details"]["innerException"] == [{"message": r"bad-\udcff café", "typeName": "OSError"}]
-        trace = body["details"]["stackTrace"]
-        assert len(trace) == 32_000
-        assert trace.startswith("in fail\n")
-        assert trace.endswith("… [truncated from 40008 characters]")
+        shown = body["details"]["stackTrace"]
+        assert len(shown) == 32_000
+        assert shown.startswith("in fail\nKeyError: ")
+        assert f"\n… [middle omitted from {len(trace)} characters] …\n" in shown
+        assert shown.endswith("in main\nRuntimeError: FINAL-ERROR\n")
+
+    def test_inner_traceback_keeps_complete_escapes_at_both_cuts(self, session: DebugSession, dap: MagicMock) -> None:
+        # The original fits until escaping expands each surrogate to six characters.
+        inner = {"stackTrace": "\ud800" * 3000 + "\udcff" * 3000, "message": "m" * 40_000}
+        dap.exception_info.return_value = {"body": {"details": {"innerException": [inner]}}}
+        [shown] = session.get_exception_info(1)["body"]["details"]["innerException"]
+        notice = "\n… [middle omitted from 6000 characters] …\n"
+        room = 32_000 - len(notice)
+        assert shown["stackTrace"] == r"\ud800" * (room // 2 // 6) + notice + r"\udcff" * ((room - room // 2) // 6)
+        assert len(shown["message"]) == 32_000
+        assert shown["message"].endswith("… [truncated from 40000 characters]")
 
     def test_exception_info_error_handles_a_lone_surrogate(self, session: DebugSession, dap: MagicMock) -> None:
         dap.exception_info.side_effect = RuntimeError("unavailable for bad-\udcff")

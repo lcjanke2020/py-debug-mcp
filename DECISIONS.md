@@ -29,9 +29,10 @@ inspect only exceptions the server observed.
 
 The server fetches a traceback only on request. A long exception message
 can appear in the description, message and traceback. Each text field
-allows 32,000 characters including a truncation notice. This gives traces
-more space than stop summaries, at the cost of losing the end of unusually
-long fields.
+allows 32,000 characters including a truncation notice. For `stackTrace`
+we keep both ends because debugpy prints causes first and the reported
+exception last. A long trace can lose intermediate frames. Other long
+fields keep the beginning.
 
 ## 2026-12-18 · Recover breakpoint IDs after a client reconnects
 

@@ -313,7 +313,9 @@ On Python 3.12 and later, a jump can set unassigned local variables to `None` an
 
 When `wait_for_stopped` or `get_status` reports `reason="exception"`, call `get_exception_info(session_id, thread_id)` with that stop's thread ID. The thread stays paused and any queued stop remains available. You can also request details after reconnecting to the same server.
 
-Read `data.body.exceptionId` and `data.body.breakMode`. The adapter may also supply `description`, `details.stackTrace` and nested exceptions in `details.innerException`. With debugpy, look for chained exceptions in the traceback. Each text field has room for 32,000 characters, including a notice if truncated.
+Read `data.body.exceptionId` and `data.body.breakMode`. The adapter may also supply `description`, `details.stackTrace` and nested exceptions in `details.innerException`. Each text field has room for 32,000 characters, including a notice if truncated. Long tracebacks keep both ends.
+
+In debugpy 1.8.22, look for chained causes at the start of the traceback. The reported exception comes last, with its frames listed from the failing frame out toward the caller. For an `ExceptionGroup`, debugpy may show only the group's own frames.
 
 If you only need the message as first reported, use `exception_description` on the stop. The server sends no DAP `evaluate` request for details, but debugpy can call the exception's `__str__` again to format the description and traceback. A custom `__str__` can change program state or return different text on each call.
 

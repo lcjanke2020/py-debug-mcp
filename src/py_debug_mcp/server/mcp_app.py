@@ -685,7 +685,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         is "exception". Read data.body.exceptionId and data.body.breakMode.
         The adapter may also return description, details.stackTrace and
         details.innerException. Each text field is limited to 32,000
-        characters. This leaves the pause and any pending stop intact.
+        characters. Long tracebacks keep both ends. The pause and any
+        pending stop stay intact.
 
         The server sends no evaluate request, but debugpy can call the
         exception's __str__ again while formatting details. This can
