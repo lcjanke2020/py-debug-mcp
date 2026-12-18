@@ -273,7 +273,9 @@ class DAPClient:
             return
         if body.get("reason") == "exception":
             self._exception_stops[thread_id] = object()
-        else:
+        elif body.get("reason") != "pause":
+            # debugpy can report a redundant pause at the same exception.
+            # Actual motion retires the record even without a continued event.
             self._exception_stops.pop(thread_id, None)
 
     def _retire_variable_refs(self, thread_id: int | None, *, all_threads: bool) -> None:

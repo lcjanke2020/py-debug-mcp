@@ -22,8 +22,10 @@ paused, but we avoid reporting a traceback for a thread that has resumed.
 
 debugpy can return a placeholder traceback at an ordinary breakpoint.
 We track each thread's exception pause until it resumes, exits or stops
-again. This lets a reconnected client request details even after another
-thread stops. A client can inspect only exceptions the server observed.
+for a new reason. A redundant `pause` can repeat the same stop without
+moving the thread, so it preserves the exception. This lets a reconnected
+client request details even after another thread stops. A client can
+inspect only exceptions the server observed.
 
 The server fetches a traceback only on request. A long exception message
 can appear in the description, message and traceback. Each text field

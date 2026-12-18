@@ -493,6 +493,23 @@ class TestExceptionInfo:
         with pytest.raises(RuntimeError, match="does not support exceptionInfo"):
             client.exception_info(1)
 
+    @pytest.mark.parametrize("collected", [True, False])
+    def test_redundant_pause_preserves_exception_until_the_thread_moves(self, paused, collected) -> None:
+        client, peer = paused
+        if collected:
+            assert client.wait_for_event("stopped", timeout=0)
+        peer.sendall(_reply(2) + _stopped("pause") + _reply(3, exceptionId="ValueError", breakMode="unhandled"))
+        client.pause(1)
+        assert client.exception_info(1)["body"]["exceptionId"] == "ValueError"
+        if not collected:
+            assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "exception"
+        assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "pause"
+
+        peer.sendall(_continued(all_threads=False) + _stopped("pause"))
+        assert client.wait_for_event("continued", timeout=2)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
     @pytest.mark.parametrize(
         "event",
         [
