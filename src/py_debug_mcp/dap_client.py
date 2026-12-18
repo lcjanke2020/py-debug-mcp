@@ -255,7 +255,7 @@ class DAPClient:
             self._supports_exception_info = capabilities.get("supportsExceptionInfoRequest", self._supports_exception_info)
         elif event == _CONTINUED_EVENT:
             thread_id = body.get("threadId")
-            all_threads = body.get("allThreadsContinued", False)
+            all_threads = body.get("allThreadsContinued", True)
             self._retire_variable_refs(thread_id, all_threads=all_threads)
             self._continued(thread_id, all_threads=all_threads)
         elif event in _END_EVENTS:

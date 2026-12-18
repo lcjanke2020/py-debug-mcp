@@ -1,5 +1,14 @@
 # Design decisions
 
+## 2026-12-18 · Which threads resumed
+
+When a `continued` event omits `allThreadsContinued`, retire stops,
+exception details and variable references for every thread. Only an
+explicit `false` keeps the other threads' state. This follows the
+[DAP event definition](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L260-L263).
+An adapter that omits the flag on a partial resume can lose access to
+another pause. Assuming a partial resume instead could expose stale data.
+
 ## 2026-12-18 · Request exception details only for a live exception stop
 
 debugpy can return a placeholder traceback at an ordinary breakpoint.

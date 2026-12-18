@@ -436,8 +436,10 @@ def _stopped(reason: str = "breakpoint") -> bytes:
     return _frame({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": 1, "allThreadsStopped": True}})
 
 
-def _continued(*, all_threads: bool = True) -> bytes:
-    body = {"threadId": 1, "allThreadsContinued": True} if all_threads else {"threadId": 1}
+def _continued(*, thread_id: int = 1, all_threads: bool | None = True) -> bytes:
+    body = {"threadId": thread_id}
+    if all_threads is not None:
+        body["allThreadsContinued"] = all_threads
     return _frame({"type": "event", "event": "continued", "body": body})
 
 
@@ -523,6 +525,23 @@ class TestExceptionInfo:
         peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
         assert client.exception_info(2)["body"]["exceptionId"] == "KeyError"
 
+    @pytest.mark.parametrize("all_threads", [None, True, False])
+    def test_continued_event_on_another_thread(self, paused, all_threads) -> None:
+        client, peer = paused
+        peer.sendall(_continued(thread_id=2, all_threads=all_threads))
+        assert client.wait_for_event("continued", timeout=2)
+        if all_threads is False:
+            peer.sendall(_reply(2, exceptionId="KeyError", breakMode="always"))
+            assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+            assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+        else:
+            assert client.current_stop is None
+            assert client.execution_state == "running"
+            assert client.wait_for_event("stopped", timeout=0) is None
+            with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match="not paused on an exception"):
+                client.exception_info(1)
+            send.assert_not_called()
+
     def test_another_exception_on_the_same_thread_invalidates_the_reply(self, paused) -> None:
         client, peer = paused
         wait = client.wait_for_response
@@ -604,7 +623,7 @@ class TestWaitUntilPaused:
         assert client.wait_until_paused(2) is True
 
     def test_a_thread_that_continues_alone_leaves_the_program_paused(self, wired) -> None:
-        """Without ``allThreadsContinued`` other threads may still be stopped."""
+        """An explicit false leaves other threads paused."""
         client, peer = wired
         peer.sendall(_stopped() + _continued(all_threads=False))
         time.sleep(0.05)
@@ -675,16 +694,12 @@ class TestCurrentStop:
         assert client.execution_state == "disconnected"
 
     @pytest.mark.parametrize("response_first", [True, False])
-    @pytest.mark.parametrize("explicit", [True, False])
-    def test_partial_step_then_resume_all(self, wired, response_first, explicit) -> None:
+    def test_partial_step_then_resume_all(self, wired, response_first) -> None:
         client, peer = wired
         peer.sendall(_stopped())
         assert client.wait_until_paused(2)
         response = _frame({"type": "response", "request_seq": 1, "success": True})
-        body = {"threadId": 1}
-        if explicit:
-            body["allThreadsContinued"] = False
-        continued = _frame({"type": "event", "event": "continued", "body": body})
+        continued = _continued(all_threads=False)
         peer.sendall(response + continued if response_first else continued + response)
         client.step_over(1)
         assert client.wait_for_event("continued", timeout=2)
@@ -710,7 +725,7 @@ class TestCurrentStop:
         assert client.current_stop is stop
         assert client.execution_state == "stopped"
 
-        peer.sendall(_frame({"type": "event", "event": "continued", "body": {"threadId": 2}}))
+        peer.sendall(_continued(thread_id=2, all_threads=False))
         assert client.wait_for_event("continued", timeout=2)
         assert client.current_stop is stop
         assert client.wait_for_event("stopped", timeout=0) == stop
