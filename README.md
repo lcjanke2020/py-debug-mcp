@@ -311,9 +311,13 @@ On Python 3.12 and later, a jump can set unassigned local variables to `None` an
 
 ### Inspecting an exception
 
-When `wait_for_stopped` or `get_status` reports `reason="exception"`, call `get_exception_info(session_id, thread_id)` with that stop's thread ID. The tool asks the adapter for the current exception without evaluating a Python expression, resuming the thread or consuming a queued stop. It also works after reconnecting to the same server.
+When `wait_for_stopped` or `get_status` reports `reason="exception"`, call `get_exception_info(session_id, thread_id)` with that stop's thread ID. The thread stays paused and any queued stop remains available. You can also request details after reconnecting to the same server.
 
-Read `data.body.exceptionId` and `data.body.breakMode`. The adapter may also supply `description`, `details.stackTrace` and nested exceptions in `details.innerException`. Each text field has room for 32,000 characters, including a notice if truncated. A thread ID identifies a thread across stops. Once the thread resumes, its previous traceback is no longer available. If the adapter lacks `exceptionInfo` support, use the stop summary and `get_stack_trace`.
+Read `data.body.exceptionId` and `data.body.breakMode`. The adapter may also supply `description`, `details.stackTrace` and nested exceptions in `details.innerException`. With debugpy, look for chained exceptions in the traceback. Each text field has room for 32,000 characters, including a notice if truncated.
+
+If you only need the message as first reported, use `exception_description` on the stop. The server sends no DAP `evaluate` request for details, but debugpy can call the exception's `__str__` again to format the description and traceback. A custom `__str__` can change program state or return different text on each call.
+
+A thread ID identifies a thread across stops. Once the thread resumes, its previous traceback is no longer available. If the adapter lacks `exceptionInfo` support, use the stop summary and `get_stack_trace`.
 
 To inspect an exception your program catches, run this script with debugpy 1.8.22 or later in the target environment.
 

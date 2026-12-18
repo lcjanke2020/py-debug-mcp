@@ -686,6 +686,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         The adapter may also return description, details.stackTrace and
         details.innerException. Each text field is limited to 32,000
         characters. This leaves the pause and any pending stop intact.
+
+        The server sends no evaluate request, but debugpy can call the
+        exception's __str__ again while formatting details. This can
+        change program state. Use the stop's exception_description if
+        you only need the message as first reported.
         """
         return await service.get_exception_info(manager=mgr, session_id=session_id, thread_id=thread_id)
 
