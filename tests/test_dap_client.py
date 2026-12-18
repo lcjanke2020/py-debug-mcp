@@ -591,12 +591,36 @@ class TestExceptionInfo:
                 client.exception_info(1)
             send.assert_not_called()
 
-    def test_another_exception_on_the_same_thread_invalidates_the_reply(self, paused) -> None:
+    def test_continue_reply_without_a_flag_retires_other_exceptions(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_reply(2))
+        client.continue_execution(2)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    def test_connection_loss_retires_the_exception(self, paused) -> None:
+        client, peer = paused
+        peer.close()
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    def test_stop_without_a_thread_id_cannot_authorize_a_lookup(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, supportsExceptionInfoRequest=True) + _frame({"type": "event", "event": "stopped", "body": {"reason": "exception"}}))
+        client.initialize()
+        assert client.wait_until_paused(2)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    @pytest.mark.parametrize("response_first", [True, False])
+    def test_another_exception_on_the_same_thread_invalidates_the_reply(self, paused, response_first) -> None:
         client, peer = paused
         wait = client.wait_for_response
 
         def receive(seq: int):
-            peer.sendall(_continued() + _stopped("exception") + _reply(2, exceptionId="Old", breakMode="always"))
+            response = _reply(2, exceptionId="Old", breakMode="always")
+            motion = _continued() + _stopped("exception")
+            peer.sendall(response + motion if response_first else motion + response)
             return wait(seq, timeout=2)
 
         with patch.object(client, "wait_for_response", side_effect=receive), pytest.raises(RuntimeError, match="stop on thread 1 changed"):

@@ -349,6 +349,14 @@ class TestGoto:
 
 
 class TestStatus:
+    def test_exception_lookup_holds_the_connection(self, session: DebugSession, dap: MagicMock) -> None:
+        def lookup(thread_id: int) -> dict:
+            assert session.get_status()["status"] == "busy"
+            return {"body": {"exceptionId": "ValueError", "breakMode": "always"}}
+
+        dap.exception_info.side_effect = lookup
+        assert session.get_exception_info(1)["body"]["exceptionId"] == "ValueError"
+
     def test_exception_info_preserves_nested_details_and_bounds_text(self, session: DebugSession, dap: MagicMock) -> None:
         trace = "in fail\nKeyError: " + "x" * 40_000 + "\nin main\nRuntimeError: FINAL-ERROR\n"
         details = {"stackTrace": trace, "innerException": [{"message": "bad-\udcff café", "typeName": "OSError"}]}
