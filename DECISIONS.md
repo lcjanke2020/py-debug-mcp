@@ -1,5 +1,61 @@
 # Design decisions
 
+## 2026-12-18 · Which threads resumed
+
+When a `continued` event omits `allThreadsContinued`, retire stops,
+exception details and variable references for every thread. Only an
+explicit `false` keeps the other threads' state. This follows the
+[DAP event definition](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L260-L263).
+An adapter that omits the flag on a partial resume can lose access to
+another pause. Assuming a partial resume instead could expose stale data.
+
+For steps, use the existing two-second confirmation window to honor a
+`continued` event before or after the reply. Without one, apply the
+[DAP step default](https://github.com/microsoft/debug-adapter-protocol/blob/221bcb97ed3202abae2056dbc241e08ed02cb5c4/debugAdapterProtocol.json#L1745-L1749)
+and retire all pre-step pauses unless single-thread stepping was requested.
+Keep any new stop that arrived during the request.
+
+debugpy can acknowledge a step on a thread blocked in `join()` while its
+worker is still paused. Losing that pause can leave the join waiting
+forever. For debugpy, use the state before the step to identify a paused
+worker, including after a partial resume that cleared the current frame.
+A delayed `pause` can name whichever thread suspended first. Keep the
+worker resumable if no confirmation arrives and the only new stops are
+`pause` notifications. We rely on a `continued` event or a stop with a
+different reason to signal movement.
+
+## 2026-12-18 · Request exception details only for a live exception stop
+
+debugpy can return a placeholder traceback at an ordinary breakpoint.
+We track each thread's exception pause until it resumes, exits or stops
+for a new reason. A redundant `pause` can repeat the same stop without
+moving the thread, so it preserves the exception. This lets a reconnected
+client request details even after another thread stops. A client can
+inspect only exceptions the server observed.
+
+Keep the usual limit of 16 socket reads per poll around `exceptionInfo`.
+The session lock prevents another client from resuming the thread during
+the lookup. If the adapter queues a `continued` event behind a large
+burst of output, we can still accept a stale reply. Draining without a
+limit could stall the session, and rejecting every full poll could
+discard valid replies.
+
+The server fetches a traceback only on request. A long exception message
+can appear in the description, message and traceback. Each text field
+allows 32,000 characters including a truncation notice. For `stackTrace`
+we keep both ends because debugpy prints causes first and the reported
+exception last. A long trace can lose intermediate frames. Other long
+fields keep the beginning.
+
+## 2026-12-18 · Check message size before requesting exception details
+
+debugpy 1.8.22 can stop answering requests when a reply exceeds its
+16 MiB packet limit. It can include the same message three times, before
+we get to truncate any fields. For debugpy, skip the request when the
+stop description exceeds 5 MiB in ASCII-escaped JSON. Keep only a flag
+per pause. This leaves space for frames and metadata, but it cannot
+predict the size of chained causes or changes to the message.
+
 ## 2026-12-18 · Recover breakpoint IDs after a client reconnects
 
 `list_breakpoints(include_results=True)` reads the last answers for each

@@ -41,6 +41,12 @@ def wired() -> Iterator[tuple[DAPClient, socket.socket]]:
         theirs.close()
 
 
+@pytest.fixture(autouse=True)
+def _short_step_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An adapter can omit the continued event. Keep these socket tests fast."""
+    monkeypatch.setattr("py_debug_mcp.dap_client.RESUME_CONFIRM_WAIT", 0.1)
+
+
 class TestDeadlines:
     def test_shutdown_interrupts_startup_read(self, wired) -> None:
         client, peer = wired
@@ -432,13 +438,293 @@ class TestStaleStops:
         assert event["body"]["reason"] == "step"
 
 
-def _stopped(reason: str = "breakpoint") -> bytes:
-    return _frame({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": 1, "allThreadsStopped": True}})
+def _stopped(reason: str = "breakpoint", *, thread_id: int = 1) -> bytes:
+    return _frame({"type": "event", "event": "stopped", "body": {"reason": reason, "threadId": thread_id, "allThreadsStopped": True}})
 
 
-def _continued(*, all_threads: bool = True) -> bytes:
-    body = {"threadId": 1, "allThreadsContinued": True} if all_threads else {"threadId": 1}
+def _continued(*, thread_id: int = 1, all_threads: bool | None = True) -> bytes:
+    body = {"threadId": thread_id}
+    if all_threads is not None:
+        body["allThreadsContinued"] = all_threads
     return _frame({"type": "event", "event": "continued", "body": body})
+
+
+def _reply(seq: int, **body: Any) -> bytes:
+    return _frame({"type": "response", "request_seq": seq, "success": True, "body": body})
+
+
+class TestExceptionInfo:
+    @pytest.fixture
+    def paused(self, wired) -> tuple[DAPClient, socket.socket]:
+        client, peer = wired
+        peer.sendall(_reply(1, supportsExceptionInfoRequest=True) + _stopped("exception"))
+        client.initialize()
+        assert client.wait_until_paused(2)
+        return client, peer
+
+    @pytest.mark.parametrize("capabilities", [{}, {"supportsExceptionInfoRequest": False}])
+    def test_unsupported_adapter_keeps_the_pause(self, wired, capabilities) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, **capabilities) + _stopped("exception"))
+        client.initialize()
+        with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match="does not support exceptionInfo"):
+            client.exception_info(1)
+        send.assert_not_called()
+        assert client.wait_for_event("stopped", timeout=2) == client.current_stop
+
+    def test_selects_the_exception_thread_even_after_another_stop(self, paused) -> None:
+        client, peer = paused
+        other = _frame({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 2}})
+        peer.sendall(other + _reply(2, exceptionId="ValueError", breakMode="always"))
+        with patch.object(client, "send_request", wraps=client.send_request) as send:
+            for thread_id in (2, 999):
+                with pytest.raises(RuntimeError, match=f"Thread {thread_id} is not paused on an exception"):
+                    client.exception_info(thread_id)
+            assert client.exception_info(1)["body"] == {"exceptionId": "ValueError", "breakMode": "always"}
+            send.assert_called_once_with("exceptionInfo", {"threadId": 1})
+        assert client.current_stop["body"]["threadId"] == 2
+        assert client.wait_for_event("stopped", timeout=0)["body"]["threadId"] == 1
+        assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+
+    def test_capability_change_takes_effect_while_paused(self, paused) -> None:
+        client, peer = paused
+        capabilities = {"supportsExceptionInfoRequest": False}
+        peer.sendall(_frame({"type": "event", "event": "capabilities", "body": {"capabilities": capabilities}}))
+        with pytest.raises(RuntimeError, match="does not support exceptionInfo"):
+            client.exception_info(1)
+
+    @pytest.mark.parametrize("update", [{}, {"supportsExceptionInfoRequest": None}])
+    def test_partial_capabilities_preserve_exception_support(self, paused, update) -> None:
+        client, peer = paused
+        peer.sendall(_frame({"type": "event", "event": "capabilities", "body": {"capabilities": update}}))
+        peer.sendall(_reply(2, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+
+    @pytest.mark.parametrize("message", ["x" * 61, "é" * 11, "\udcff" * 11, "🐍" * 6])
+    def test_large_debugpy_message_refuses_lookup_without_losing_the_stop(self, wired, monkeypatch, message) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client._DEBUGPY_MESSAGE_BYTES", 60)
+        peer.sendall(_reply(1, supportsExceptionInfoRequest=True) + _frame({"type": "event", "event": "debugpyWaitingForServer"}))
+        client.initialize()
+        body = {"reason": "exception", "threadId": 1, "description": message}
+        peer.sendall(_frame({"type": "event", "event": "stopped", "body": body}))
+        assert client.wait_until_paused(2)
+        with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match=r"too large.*get_stack_trace"):
+            client.exception_info(1)
+        send.assert_not_called()
+        assert client.wait_for_event("stopped", timeout=0)["body"] == body
+
+        # A later exception on this thread fits exactly after JSON escaping.
+        body["description"] = "é" * 10
+        peer.sendall(_continued() + _frame({"type": "event", "event": "stopped", "body": body}) + _reply(2, exceptionId="OSError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "OSError"
+
+    @pytest.mark.parametrize("collected", [True, False])
+    def test_redundant_pause_preserves_exception_until_the_thread_moves(self, paused, collected) -> None:
+        client, peer = paused
+        if collected:
+            assert client.wait_for_event("stopped", timeout=0)
+        peer.sendall(_reply(2) + _stopped("pause") + _reply(3, exceptionId="ValueError", breakMode="unhandled"))
+        client.pause(1)
+        assert client.exception_info(1)["body"]["exceptionId"] == "ValueError"
+        if not collected:
+            assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "exception"
+        assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "pause"
+
+        peer.sendall(_continued(all_threads=False) + _stopped("pause"))
+        assert client.wait_for_event("continued", timeout=2)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            _continued(),
+            _stopped("step"),
+            _frame({"type": "event", "event": "thread", "body": {"reason": "exited", "threadId": 1}}),
+            _frame({"type": "event", "event": "terminated"}),
+        ],
+    )
+    def test_retired_pause_cannot_supply_a_traceback(self, paused, event) -> None:
+        client, peer = paused
+        peer.sendall(event)
+        with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+        send.assert_not_called()
+
+    def test_fast_stop_before_resume_reply_is_a_new_exception(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_continued() + _stopped("exception") + _reply(2))
+        client.continue_execution(1)
+        peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+        peer.sendall(_reply(4))
+        client.step_over(1)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    def test_partial_resume_preserves_the_other_exception(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_frame({"type": "event", "event": "stopped", "body": {"reason": "exception", "threadId": 2}}))
+        client.poll()
+        peer.sendall(_reply(2, allThreadsContinued=False))
+        client.continue_execution(1)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+        peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(2)["body"]["exceptionId"] == "KeyError"
+
+    def test_partial_continue_keeps_new_stop_and_other_threads_stop(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_stopped(thread_id=2))
+        client.poll()
+        # Thread 1 stops again before the reply, without a continued event.
+        peer.sendall(_stopped("exception") + _reply(2, allThreadsContinued=False))
+        client.continue_execution(1)
+        assert client.wait_for_event("stopped", timeout=0)["body"]["threadId"] == 2
+        assert client.wait_for_event("stopped", timeout=0) is client.current_stop
+        assert client.wait_for_event("stopped", timeout=0) is None
+
+    @pytest.mark.parametrize("all_threads", [None, True, False])
+    def test_continued_event_on_another_thread(self, paused, all_threads) -> None:
+        client, peer = paused
+        peer.sendall(_continued(thread_id=2, all_threads=all_threads))
+        assert client.wait_for_event("continued", timeout=2)
+        if all_threads is False:
+            peer.sendall(_reply(2, exceptionId="KeyError", breakMode="always"))
+            assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+            assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+        else:
+            assert client.current_stop is None
+            assert client.execution_state == "running"
+            assert client.wait_for_event("stopped", timeout=0) is None
+            with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match="not paused on an exception"):
+                client.exception_info(1)
+            send.assert_not_called()
+
+    def test_continue_reply_without_a_flag_retires_other_exceptions(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_reply(2))
+        client.continue_execution(2)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    def test_connection_loss_retires_the_exception(self, paused) -> None:
+        client, peer = paused
+        peer.close()
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    def test_stop_without_a_thread_id_cannot_authorize_a_lookup(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, supportsExceptionInfoRequest=True) + _frame({"type": "event", "event": "stopped", "body": {"reason": "exception"}}))
+        client.initialize()
+        assert client.wait_until_paused(2)
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    @pytest.mark.parametrize("response_first", [True, False])
+    def test_another_exception_on_the_same_thread_invalidates_the_reply(self, paused, response_first) -> None:
+        client, peer = paused
+        wait = client.wait_for_response
+
+        def receive(seq: int):
+            response = _reply(2, exceptionId="Old", breakMode="always")
+            motion = _continued() + _stopped("exception")
+            peer.sendall(response + motion if response_first else motion + response)
+            return wait(seq, timeout=2)
+
+        with patch.object(client, "wait_for_response", side_effect=receive), pytest.raises(RuntimeError, match="stop on thread 1 changed"):
+            client.exception_info(1)
+        assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+
+    @pytest.mark.parametrize(
+        ("reply", "error"),
+        [
+            (_frame({"type": "response", "request_seq": 2, "success": False, "message": "unknown thread"}), "unknown thread"),
+            (_reply(2), "incomplete exceptionInfo"),
+            (_reply(2, exceptionId="ValueError"), "incomplete exceptionInfo"),
+            (_reply(2, exceptionId="ValueError", breakMode=1), "incomplete exceptionInfo"),
+        ],
+    )
+    def test_failed_lookup_leaves_the_exception_queued(self, paused, reply, error) -> None:
+        client, peer = paused
+        peer.sendall(reply)
+        with pytest.raises(RuntimeError, match=error):
+            client.exception_info(1)
+        assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+
+    @pytest.mark.parametrize("step", ["step_over", "step_in", "step_out"])
+    def test_step_without_continued_retires_other_thread(self, paused, step) -> None:
+        client, peer = paused
+        peer.sendall(_reply(2))
+        getattr(client, step)(2)
+        with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+        send.assert_not_called()
+        assert client.current_stop is None
+        assert client.execution_state == "running"
+        assert client.wait_for_event("stopped", timeout=0) is None
+
+    @pytest.fixture(params=["current", "partial"])
+    def blocked_worker(self, paused, request: pytest.FixtureRequest) -> tuple[DAPClient, socket.socket]:
+        client, peer = paused
+        peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}))
+        if request.param == "partial":
+            peer.sendall(_stopped(thread_id=2) + _continued(thread_id=2, all_threads=False))
+            client.poll()
+            assert client.current_stop is None
+            assert client.execution_state == "partial"
+        return client, peer
+
+    @pytest.mark.parametrize("pause_thread", [None, 1, 3], ids=["unchanged", "worker-pauses", "third-thread-pauses"])
+    def test_debugpy_acknowledging_a_blocked_step_leaves_the_worker_inspectable(self, blocked_worker, pause_thread) -> None:
+        client, peer = blocked_worker
+        pause = _stopped("pause", thread_id=pause_thread) if pause_thread is not None else b""
+        peer.sendall(_reply(2) + pause)
+        client.step_over(2)
+        assert client.wait_until_paused(0)
+        peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+        assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "exception"
+        if pause_thread is not None:
+            body = client.wait_for_event("stopped", timeout=0)["body"]
+            assert (body["reason"], body["threadId"]) == ("pause", pause_thread)
+        peer.sendall(_continued(thread_id=2))
+        with pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+
+    def test_a_delayed_worker_pause_cannot_hide_a_completed_step(self, blocked_worker) -> None:
+        client, peer = blocked_worker
+        stepped = _stopped("step", thread_id=2)
+        peer.sendall(stepped + _reply(2) + _stopped("pause"))
+        client.step_over(2)
+        with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+        send.assert_not_called()
+        assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "step"
+        assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "pause"
+
+    @pytest.mark.parametrize("response_first", [True, False])
+    def test_explicit_partial_step_keeps_the_other_exception(self, paused, response_first) -> None:
+        client, peer = paused
+        partial = _continued(thread_id=2, all_threads=False)
+        peer.sendall(_reply(2) + partial if response_first else partial + _reply(2))
+        client.step_in(2)
+        peer.sendall(_reply(3, exceptionId="ValueError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "ValueError"
+        assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+
+    @pytest.mark.parametrize("response_first", [True, False])
+    def test_step_without_continued_keeps_only_the_new_exception(self, paused, response_first) -> None:
+        client, peer = paused
+        stop = _stopped("exception")
+        peer.sendall(_reply(2) + stop if response_first else stop + _reply(2))
+        client.step_out(1)
+        peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+        assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+        assert client.wait_for_event("stopped", timeout=0) is None
 
 
 class TestWaitUntilPaused:
@@ -493,7 +779,7 @@ class TestWaitUntilPaused:
         assert client.wait_until_paused(2) is True
 
     def test_a_thread_that_continues_alone_leaves_the_program_paused(self, wired) -> None:
-        """Without ``allThreadsContinued`` other threads may still be stopped."""
+        """An explicit false leaves other threads paused."""
         client, peer = wired
         peer.sendall(_stopped() + _continued(all_threads=False))
         time.sleep(0.05)
@@ -564,19 +850,14 @@ class TestCurrentStop:
         assert client.execution_state == "disconnected"
 
     @pytest.mark.parametrize("response_first", [True, False])
-    @pytest.mark.parametrize("explicit", [True, False])
-    def test_partial_step_then_resume_all(self, wired, response_first, explicit) -> None:
+    def test_partial_step_then_resume_all(self, wired, response_first) -> None:
         client, peer = wired
         peer.sendall(_stopped())
         assert client.wait_until_paused(2)
         response = _frame({"type": "response", "request_seq": 1, "success": True})
-        body = {"threadId": 1}
-        if explicit:
-            body["allThreadsContinued"] = False
-        continued = _frame({"type": "event", "event": "continued", "body": body})
+        continued = _continued(all_threads=False)
         peer.sendall(response + continued if response_first else continued + response)
         client.step_over(1)
-        assert client.wait_for_event("continued", timeout=2)
         assert client.execution_state == "partial"
         assert client.current_stop is None
         assert client.wait_until_paused(0)
@@ -588,19 +869,22 @@ class TestCurrentStop:
         assert client.execution_state == "running"
         assert not client.wait_until_paused(0)
 
-    def test_stepping_another_thread_keeps_the_stopped_thread_and_its_event(self, wired) -> None:
+    def test_delayed_partial_step_keeps_the_stopped_thread_and_its_event(self, wired) -> None:
         client, peer = wired
         peer.sendall(_stopped())
         assert client.wait_until_paused(2)
         stop = client.current_stop
         assert stop is not None
-        peer.sendall(_frame({"type": "response", "request_seq": 1, "success": True}))
-        client.step_over(2)
-        assert client.current_stop is stop
-        assert client.execution_state == "stopped"
+        wait = client.wait_for_event
 
-        peer.sendall(_frame({"type": "event", "event": "continued", "body": {"threadId": 2}}))
-        assert client.wait_for_event("continued", timeout=2)
+        def confirm(event, timeout):
+            peer.sendall(_continued(thread_id=2, all_threads=False))
+            return wait(event, timeout)
+
+        peer.sendall(_reply(1))
+        with patch.object(client, "wait_for_event", side_effect=confirm):
+            client.step_over(2)
+        assert client.execution_state == "stopped"
         assert client.current_stop is stop
         assert client.wait_for_event("stopped", timeout=0) == stop
 
@@ -619,10 +903,10 @@ class TestCurrentStop:
         peer.sendall(response + continued if response_first else continued + response)
         if method == "goto":
             client.goto(2, 3)
+            assert client.wait_for_event("continued", timeout=2)
         else:
             client.step_over(2)
 
-        assert client.wait_for_event("continued", timeout=2)
         assert client.wait_until_paused(0)
         assert client.wait_for_event("stopped", timeout=0) == first
         assert client.wait_for_event("stopped", timeout=0) is None
@@ -676,10 +960,8 @@ class TestCurrentStop:
         client.scopes(22)
         response(4, variables=[{"name": "items", "variablesReference": 24}])
         client.variables(23)
-        response(5)
+        peer.sendall(_reply(5) + _continued(all_threads=False))
         client.step_over(1)
-        peer.sendall(_continued(all_threads=False))
-        assert client.wait_for_event("continued", timeout=2)
         with pytest.raises(RuntimeError, match="get_scopes"):
             client.set_variable(11, "n", "3")
         response(6, value="[1]", variablesReference=25)

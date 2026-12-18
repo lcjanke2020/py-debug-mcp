@@ -22,6 +22,8 @@ LOCAL_HOST = "127.0.0.1"
 DEFAULT_PORT = 5678
 # Upper bound for a single blocking send.
 IO_TIMEOUT = 30.0
+# Give debugpy time to report which threads resumed after a successful request.
+RESUME_CONFIRM_WAIT = 2.0
 _STARTUP_POLL = 0.25
 _HEADER_END = b"\r\n\r\n"
 _RECV_SIZE = 65536
@@ -59,6 +61,31 @@ EVALUATOR = (
 )
 _VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
 
+# debugpy 1.8.22 rejects packets over 0xFFFFFF bytes. The exception
+# message can appear three times. Leave about 1 MiB for frames and metadata.
+_DEBUGPY_MESSAGE_BYTES = 5 * 1024 * 1024
+
+
+def _oversized_exception(description: str) -> bool:
+    """Estimate the message's size in debugpy's ASCII-escaped JSON."""
+    # One code point takes at most twelve bytes (a pair of Unicode escapes).
+    if len(description) * 12 <= _DEBUGPY_MESSAGE_BYTES:
+        return False
+    if len(description) > _DEBUGPY_MESSAGE_BYTES:
+        return True
+    # Avoid allocating a second multi-megabyte string for a large stop.
+    size = 0
+    chunk = 64 * 1024
+    for start in range(0, len(description), chunk):
+        size += len(json.dumps(description[start : start + chunk], ensure_ascii=True)) - 2  # exclude quotes
+        if size > _DEBUGPY_MESSAGE_BYTES:
+            return True
+    return False
+
+
+class _ExceptionStop(NamedTuple):
+    oversized: bool
+
 
 class _VariableReference(NamedTuple):
     thread_id: int | None = None
@@ -87,6 +114,11 @@ class DAPClient:
         # current stop even after another client collected the event.
         self.execution_state = "running"
         self.current_stop: dict[str, Any] | None = None
+        self._debugpy = False
+        self._supports_exception_info = False
+        # A second thread can stop without resuming the first. Keep the
+        # identity of each exception pause without retaining its message.
+        self._exception_stops: dict[int, _ExceptionStop] = {}
         # DAP handles are valid only during a pause. A scope needs its
         # owning frame for setExpression. Nested containers use setVariable.
         self._variable_refs: dict[int, _VariableReference] = {}
@@ -133,6 +165,7 @@ class DAPClient:
 
     def _connection_lost(self) -> None:
         self._variable_refs.clear()
+        self._exception_stops.clear()
         # A normal end is often immediately followed by EOF.
         if self.execution_state != "exited":
             self.execution_state = "disconnected"
@@ -232,26 +265,54 @@ class DAPClient:
             return None
         if self.debug:
             self._log_debug_message(msg)
-        event = msg.get("event") if msg.get("type") == "event" else None
-        if event == "process":
+        if msg.get("type") == "event":
+            self._record_event(msg)
+        return msg
+
+    def _record_event(self, msg: dict[str, Any]) -> None:
+        event = msg.get("event")
+        body = msg.get("body") or {}
+        if event == "debugpyWaitingForServer":
+            self._debugpy = True
+        elif event == "process":
             # The launched process may be a wrapper such as uv.
-            pid = (msg.get("body") or {}).get("systemProcessId")
+            pid = body.get("systemProcessId")
             if isinstance(pid, int):
                 self.process_id = pid
         elif event == _STOPPED_EVENT:
             self.current_stop = msg
             self.execution_state = "stopped"
+            self._record_exception_stop(body)
+        elif event == "thread" and body.get("reason") == "exited" and "threadId" in body:
+            self._exception_stops.pop(body["threadId"], None)
+        elif event == "capabilities":
+            capabilities = body.get("capabilities") or {}
+            supports = capabilities.get("supportsExceptionInfoRequest")
+            if isinstance(supports, bool):
+                self._supports_exception_info = supports
         elif event == _CONTINUED_EVENT:
-            body = msg.get("body") or {}
             thread_id = body.get("threadId")
-            all_threads = body.get("allThreadsContinued", False)
+            all_threads = body.get("allThreadsContinued", True)
             self._retire_variable_refs(thread_id, all_threads=all_threads)
             self._continued(thread_id, all_threads=all_threads)
         elif event in _END_EVENTS:
             self._variable_refs.clear()
+            self._exception_stops.clear()
             self.current_stop = None
             self.execution_state = "exited"
-        return msg
+
+    def _record_exception_stop(self, body: dict[str, Any]) -> None:
+        thread_id = body.get("threadId")
+        if thread_id is None:
+            return
+        if body.get("reason") == "exception":
+            description = body.get("description")
+            oversized = self._debugpy and isinstance(description, str) and _oversized_exception(description)
+            self._exception_stops[thread_id] = _ExceptionStop(oversized)
+        elif body.get("reason") != "pause":
+            # debugpy can report a redundant pause at the same exception.
+            # Actual motion retires the record even without a continued event.
+            self._exception_stops.pop(thread_id, None)
 
     def _retire_variable_refs(self, thread_id: int | None, *, all_threads: bool) -> None:
         if all_threads or thread_id is None:
@@ -266,9 +327,12 @@ class DAPClient:
         if self.execution_state in ("exited", "disconnected"):
             return
         if all_threads:
+            self._exception_stops.clear()
             self._drop_queued_events((_STOPPED_EVENT,))
             self.execution_state = "running"
         else:
+            if thread_id is not None:
+                self._exception_stops.pop(thread_id, None)
             self._drop_thread_stops(thread_id)
             if self.current_stop is not None and self.current_stop["body"].get("threadId") != thread_id:
                 return
@@ -491,6 +555,7 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP initialize failed: {resp}")
+        self._supports_exception_info = (resp.get("body") or {}).get("supportsExceptionInfoRequest") is True
         return resp
 
     def begin_attach(self) -> int:
@@ -532,6 +597,30 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP setBreakpoints failed: {resp}")
+        return resp
+
+    def exception_info(self, thread_id: int) -> dict[str, Any]:
+        """Read the selected exception without consuming the stopped event."""
+        self.poll()
+        if not self._supports_exception_info:
+            raise RuntimeError("This debug adapter does not support exceptionInfo.")
+        # debugpy can return a placeholder traceback even at a line breakpoint.
+        stop = self._exception_stops.get(thread_id)
+        if stop is None:
+            raise RuntimeError(f"Thread {thread_id} is not paused on an exception. Check the thread_id and reason with get_status.")
+        if stop.oversized:
+            raise RuntimeError("The exception message is too large for a safe debugpy exceptionInfo reply. Use get_stack_trace for the frames.")
+        seq = self.send_request("exceptionInfo", {"threadId": thread_id})
+        resp = self.wait_for_response(seq)
+        self.poll()
+        if self._exception_stops.get(thread_id) is not stop:
+            raise RuntimeError(f"The exception stop on thread {thread_id} changed. Check get_status before retrying.")
+        if not resp.get("success"):
+            message = resp.get("message") or "the adapter rejected exceptionInfo"
+            raise RuntimeError(f"Exception details unavailable for thread {thread_id}: {message}")
+        body = resp.get("body")
+        if not isinstance(body, dict) or not all(isinstance(body.get(key), str) and body[key] for key in ("exceptionId", "breakMode")):
+            raise RuntimeError(f"The adapter returned incomplete exceptionInfo for thread {thread_id}.")
         return resp
 
     def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
@@ -625,9 +714,19 @@ class DAPClient:
             raise RuntimeError(f"DAP configurationDone failed: {resp}")
         return resp
 
-    def _resume(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
-        previous = self.current_stop
-        previous_state = self.execution_state
+    def _step_confirmed(self, thread_id: int) -> bool:
+        """Honor explicit resume scope on either side of the step response."""
+        deadline = time.monotonic() + RESUME_CONFIRM_WAIT
+        while True:
+            event = self.wait_for_event(_CONTINUED_EVENT, timeout=max(0, deadline - time.monotonic()))
+            if event is None:
+                return False
+            body = event["body"]
+            if body.get("allThreadsContinued", True) or body.get("threadId") == thread_id:
+                # The event already retired exactly the threads that moved.
+                return True
+
+    def _request_motion(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
         seq = self.send_request(command, arguments)
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
@@ -635,22 +734,57 @@ class DAPClient:
                 raise RuntimeError("DAP goto failed without a diagnostic. Call get_status to check whether the program exited and read its stderr.")
             label = "next (stepOver)" if command == "next" else command
             raise RuntimeError(f"DAP {label} failed: {resp}")
+        return resp
+
+    def _worker_still_paused(self, worker_was_paused: bool, pending: Collection[int]) -> bool:
+        """debugpy can acknowledge a step in join() while its worker remains paused."""
+        if not self._debugpy or not worker_was_paused or self.execution_state not in ("stopped", "partial"):
+            return False
+        # A delayed pause can name whichever thread suspended first.
+        # Check every new stop so a later pause cannot hide an actual step.
+        new_stops = (msg["body"] for msg in self._event_queue if msg.get("event") == _STOPPED_EVENT and id(msg) not in pending)
+        return all(body.get("reason") == "pause" for body in new_stops)
+
+    def _resume(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
+        stepping = command in ("next", "stepIn", "stepOut")
+        if stepping:
+            self._drop_queued_events((_CONTINUED_EVENT,))
+        previous = self.current_stop
+        previous_state = self.execution_state
+        previous_thread = previous["body"].get("threadId") if previous is not None else None
+        pending = {id(msg): msg for msg in self._event_queue if msg.get("event") == _STOPPED_EVENT}
+        exceptions = self._exception_stops.copy()
+        resp = self._request_motion(command, arguments)
         thread_id = arguments["threadId"]
-        all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
+        if stepping:
+            with suppress(ConnectionError):
+                if self._step_confirmed(thread_id):
+                    return resp
+            # Use the state before the request. A pause can replace a partial
+            # state that had no current frame even though a worker was stopped.
+            worker_was_paused = previous_state == "partial" or previous_thread not in (None, thread_id)
+            all_threads = not (arguments.get("singleThread") or self._worker_still_paused(worker_was_paused, pending))
+        else:
+            all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
         self._retire_variable_refs(thread_id, all_threads=all_threads)
+        # A resume can be acknowledged without a continued event. Retire
+        # only old pauses, even if a fresh stop arrived before the reply.
+        for tid, stop in exceptions.items():
+            if (all_threads or tid == thread_id) and self._exception_stops.get(tid) is stop:
+                del self._exception_stops[tid]
+        # A fresh stop can look identical to the one it replaced.
+        if not all_threads:
+            pending = {key: msg for key, msg in pending.items() if msg["body"].get("threadId") == thread_id}
+        self._event_queue = deque(msg for msg in self._event_queue if id(msg) not in pending)
         # Events already read during this request take precedence. A fast
         # step can even have stopped again on the very same line.
         if self.current_stop is not previous or self.execution_state != previous_state:
             return resp
-        if command == "continue":
+        if all_threads or command == "continue":
             self._continued(thread_id, all_threads=all_threads)
-        else:
-            # A step or goto response only confirms motion on its target.
-            # A later continued event may tell us all threads resumed.
-            self._drop_thread_stops(thread_id)
-            if previous is not None and previous["body"].get("threadId") == thread_id:
-                self.current_stop = None
-                self.execution_state = "running"
+        elif previous_thread == thread_id:
+            self.current_stop = None
+            self.execution_state = "running"
         return resp
 
     def continue_execution(self, thread_id: int) -> dict[str, Any]:

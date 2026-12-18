@@ -255,14 +255,17 @@ class TestResume:
 
         getattr(session, method)(1)
 
-        assert [name for name, _args, _kwargs in dap.mock_calls] == ["wait_until_paused", "discard_events", method, "wait_for_event"]
+        expected = ["wait_until_paused", "discard_events", method]
+        if method == "continue_execution":
+            expected.append("wait_for_event")
+            dap.wait_for_event.assert_called_once_with("continued", timeout=2.0)
+        assert [name for name, _args, _kwargs in dap.mock_calls] == expected
         dap.wait_until_paused.assert_called_once_with(0.5)
         # Only an earlier confirmation is discarded.  A stop that was never
         # collected goes when the client reads the confirmation of this
         # request, so it stays when debugpy rejects the request.
         dap.discard_events.assert_called_once_with("continued")
         getattr(dap, method).assert_called_once_with(1)
-        dap.wait_for_event.assert_called_once_with("continued", timeout=2.0)
 
     @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out"])
     def test_a_resume_is_refused_while_the_program_is_not_paused(self, session: DebugSession, dap: MagicMock, method: str) -> None:
@@ -346,6 +349,49 @@ class TestGoto:
 
 
 class TestStatus:
+    def test_exception_lookup_holds_the_connection(self, session: DebugSession, dap: MagicMock) -> None:
+        def lookup(thread_id: int) -> dict:
+            assert session.get_status()["status"] == "busy"
+            return {"body": {"exceptionId": "ValueError", "breakMode": "always"}}
+
+        dap.exception_info.side_effect = lookup
+        assert session.get_exception_info(1)["body"]["exceptionId"] == "ValueError"
+
+    def test_exception_info_preserves_nested_details_and_bounds_text(self, session: DebugSession, dap: MagicMock) -> None:
+        trace = "in fail\nKeyError: " + "x" * 40_000 + "\nin main\nRuntimeError: FINAL-ERROR\n"
+        details = {"stackTrace": trace, "innerException": [{"message": "bad-\udcff café", "typeName": "OSError"}]}
+        dap.exception_info.return_value = {
+            "success": True,
+            "body": {"exceptionId": "RuntimeError", "breakMode": "always", "description": "é" * 3000, "details": details},
+        }
+        dap.reset_mock()
+        body = session.get_exception_info(7)["body"]
+        assert dap.method_calls == [call.exception_info(7)]
+        assert body["description"] == "é" * 3000
+        assert body["details"]["innerException"] == [{"message": r"bad-\udcff café", "typeName": "OSError"}]
+        shown = body["details"]["stackTrace"]
+        assert len(shown) == 32_000
+        assert shown.startswith("in fail\nKeyError: ")
+        assert f"\n… [middle omitted from {len(trace)} characters] …\n" in shown
+        assert shown.endswith("in main\nRuntimeError: FINAL-ERROR\n")
+
+    def test_inner_traceback_keeps_complete_escapes_at_both_cuts(self, session: DebugSession, dap: MagicMock) -> None:
+        # The original fits until escaping expands each surrogate to six characters.
+        inner = {"stackTrace": "\ud800" * 3000 + "\udcff" * 3000, "message": "m" * 40_000}
+        dap.exception_info.return_value = {"body": {"details": {"innerException": [inner]}}}
+        [shown] = session.get_exception_info(1)["body"]["details"]["innerException"]
+        notice = "\n… [middle omitted from 6000 characters] …\n"
+        room = 32_000 - len(notice)
+        assert shown["stackTrace"] == r"\ud800" * (room // 2 // 6) + notice + r"\udcff" * ((room - room // 2) // 6)
+        assert len(shown["message"]) == 32_000
+        assert shown["message"].endswith("… [truncated from 40000 characters]")
+
+    def test_exception_info_error_handles_a_lone_surrogate(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.exception_info.side_effect = RuntimeError("unavailable for bad-\udcff")
+        with pytest.raises(RuntimeError) as error:
+            session.get_exception_info(7)
+        assert str(error.value) == r"unavailable for bad-\udcff"
+
     def test_exception_summary_limits_include_escapes_and_the_truncation_notice(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         event = _stopped_event("exception")
         event["body"].update(text="é" * 2000, description="x" * 200_000)

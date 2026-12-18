@@ -18,7 +18,7 @@ from typing import Any, TYPE_CHECKING
 
 from dotenv import dotenv_values
 
-from py_debug_mcp.dap_client import DAPClient, EVALUATOR
+from py_debug_mcp.dap_client import DAPClient, EVALUATOR, RESUME_CONFIRM_WAIT
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error, merge_environment
 from py_debug_mcp.page_inspector import PageInspector
@@ -53,10 +53,11 @@ _STOP_EVENT = "stopped"
 _END_EVENTS = ("terminated", "exited")
 # Maximum characters per exception field, including any truncation notice.
 _EXCEPTION_SUMMARY_LIMIT = 2000
+# The caller explicitly requested a traceback. Allow more room per field
+# while bounding repeated copies of the exception message in debugpy's reply.
+_EXCEPTION_INFO_LIMIT = 32_000
 # debugpy sends this event after it has set the program running again.
 _RESUMED_EVENT = "continued"
-# How long a resume request waits for that event after its response.
-RESUME_CONFIRM_WAIT = 2.0
 # Sleep outside the DAP lock between checks so a second client can inspect
 # the session or interrupt the program during a long wait.
 _STOP_POLL_INTERVAL = 0.05
@@ -152,27 +153,47 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def _exception_summary(value: str) -> str:
-    """Keep each stop readable even for a large message or a filename with lone surrogates."""
-    # Slice before encoding so repeated status calls never copy the entire
-    # message. Escaping surrogates can expand even a short input.
-    prefix = value[:_EXCEPTION_SUMMARY_LIMIT]
-    text = prefix.encode("utf-8", "backslashreplace").decode("utf-8")
-    if len(value) <= _EXCEPTION_SUMMARY_LIMIT and len(text) <= _EXCEPTION_SUMMARY_LIMIT:
+def _exception_fragment(value: str, limit: int, *, tail: bool = False) -> str:
+    """Escape the longest prefix or suffix that fits, without copying a huge message."""
+    part = value[-limit:] if tail else value[:limit]
+    text = part.encode("utf-8", "backslashreplace").decode("utf-8")
+    if len(text) <= limit:
         return text
+    # Count from the source so generated \uXXXX escapes stay whole and
+    # literal backslashes in the message are left alone.
+    used = 0
+    for char in reversed(part) if tail else part:
+        width = 6 if "\ud800" <= char <= "\udfff" else 1
+        if used + width > limit:
+            break
+        used += width
+    return text[len(text) - used :] if tail else text[:used]
+
+
+def _exception_text(value: str, limit: int = _EXCEPTION_SUMMARY_LIMIT, *, traceback: bool = False) -> str:
+    """Keep the start of long messages and both ends of long tracebacks."""
+    if len(value) <= limit:
+        text = value.encode("utf-8", "backslashreplace").decode("utf-8")
+        if len(text) <= limit:
+            return text
+    if traceback:
+        # debugpy prints chained causes first and the reported exception last.
+        notice = f"\n… [middle omitted from {len(value)} characters] …\n"
+        room = limit - len(notice)
+        return _exception_fragment(value, room // 2) + notice + _exception_fragment(value, room - room // 2, tail=True)
     notice = f"… [truncated from {len(value)} characters]"
-    limit = _EXCEPTION_SUMMARY_LIMIT - len(notice)
-    if len(text) != len(prefix):
-        # Count from the source so generated \uXXXX escapes stay whole and
-        # literal backslashes in the message are left alone.
-        used = 0
-        for char in prefix:
-            width = 6 if "\ud800" <= char <= "\udfff" else 1
-            if used + width > limit:
-                break
-            used += width
-        limit = used
-    return text[:limit] + notice
+    return _exception_fragment(value, limit - len(notice)) + notice
+
+
+def _format_exception_info(value: Any, *, field: str = "") -> Any:
+    """Preserve the DAP response shape, including nested innerException lists."""
+    if isinstance(value, str):
+        return _exception_text(value, _EXCEPTION_INFO_LIMIT, traceback=field == "stackTrace")
+    if isinstance(value, dict):
+        return {key: _format_exception_info(item, field=key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_format_exception_info(item) for item in value]
+    return value
 
 
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
@@ -578,9 +599,9 @@ class DebugSession:
             stop["hit_breakpoint_ids"] = list(body["hitBreakpointIds"])
         if stop["reason"] == "exception":
             if isinstance(body.get("text"), str):
-                stop["exception_text"] = _exception_summary(body["text"])
+                stop["exception_text"] = _exception_text(body["text"])
             if isinstance(body.get("description"), str):
-                stop["exception_description"] = _exception_summary(body["description"])
+                stop["exception_description"] = _exception_text(body["description"])
         return stop
 
     def _return_code_after_end(self) -> int | None:
@@ -633,7 +654,7 @@ class DebugSession:
         with self._dap_lock:
             return inspector.inspect(frame_id)
 
-    def _resume(self, request: Callable[[DAPClient], dict[str, Any]]) -> dict[str, Any]:
+    def _resume(self, request: Callable[[DAPClient], dict[str, Any]], *, step: bool = False) -> dict[str, Any]:
         """Send a request that sets a paused program running again.
 
         The request is refused while the program is not paused; see
@@ -651,10 +672,10 @@ class DebugSession:
             # An earlier `continued` must not pass for the one this request causes.
             dap.discard_events(_RESUMED_EVENT)
             response = request(dap)
-            # The request has succeeded.  If the connection ends first,
-            # the next wait reports what happened to the program.
-            with suppress(ConnectionError):
-                dap.wait_for_event(_RESUMED_EVENT, timeout=RESUME_CONFIRM_WAIT)
+            # Steps already wait for the event to determine which threads resumed.
+            if not step:
+                with suppress(ConnectionError):
+                    dap.wait_for_event(_RESUMED_EVENT, timeout=RESUME_CONFIRM_WAIT)
             return response
 
     @staticmethod
@@ -684,15 +705,15 @@ class DebugSession:
 
     def step_over(self, thread_id: int) -> dict[str, Any]:
         """Step over the current line (DAP 'next')."""
-        return self._resume(lambda dap: dap.step_over(thread_id))
+        return self._resume(lambda dap: dap.step_over(thread_id), step=True)
 
     def step_in(self, thread_id: int) -> dict[str, Any]:
         """Step into the function call on the current line."""
-        return self._resume(lambda dap: dap.step_in(thread_id))
+        return self._resume(lambda dap: dap.step_in(thread_id), step=True)
 
     def step_out(self, thread_id: int) -> dict[str, Any]:
         """Step out of the current function."""
-        return self._resume(lambda dap: dap.step_out(thread_id))
+        return self._resume(lambda dap: dap.step_out(thread_id), step=True)
 
     def evaluate(self, expression: str, frame_id: int) -> str:
         """Evaluate a Python expression in the debug frame context."""
@@ -863,6 +884,17 @@ class DebugSession:
     # ------------------------------------------------------------------
     # Exception breakpoints
     # ------------------------------------------------------------------
+
+    def get_exception_info(self, thread_id: int) -> dict[str, Any]:
+        """Fetch details for a thread paused on an exception."""
+        dap = self._require_dap()
+        try:
+            with self._dap_lock:
+                response = dap.exception_info(thread_id)
+        except RuntimeError as exc:
+            # An adapter error can include the same filename as the traceback.
+            raise RuntimeError(_exception_text(str(exc))) from exc
+        return _format_exception_info(response)
 
     def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
         """Set exception breakpoint filters (e.g. 'raised', 'uncaught')."""

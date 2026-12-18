@@ -263,6 +263,9 @@ async def test_reconnect_to_an_exception_then_hit_an_edited_breakpoint(server, t
     async with asyncio.timeout(60), _connect(port) as second:
         assert (await _call(second, "list_breakpoints", session_id=session_id, include_results=True))["data"] == edited
         recovered = await _paused_status(second, session_id)
+        info = (await _call(second, "get_exception_info", session_id=session_id, thread_id=recovered["thread_id"]))["data"]["body"]
+        assert (info["exceptionId"], info["breakMode"], info["description"]) == ("ValueError", "always", expected)
+        assert expected in info["details"]["stackTrace"]
         pending = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=0))["data"]
         after = await _paused_status(second, session_id)
         for stop in (before, recovered, pending, after):
@@ -276,7 +279,48 @@ async def test_reconnect_to_an_exception_then_hit_an_edited_breakpoint(server, t
         for stop in (final, await _paused_status(second, session_id)):
             assert "exception_text" not in stop
             assert "exception_description" not in stop
+        stale = await second.call_tool("get_exception_info", {"session_id": session_id, "thread_id": pending["thread_id"]})
+        assert stale.isError
+        assert "not paused on an exception" in str(stale.content)
         await _call(second, "terminate_session", session_id=session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caught", [False, True], ids=["uncaught", "handler"])
+async def test_exception_info_at_the_original_frame_survives_reconnect(server, tmp_path, caught) -> None:
+    if caught:
+        pytest.importorskip("debugpy", minversion="1.8.22", reason="trigger_exception_handler requires debugpy 1.8.22+")
+    _, port = server
+    script = tmp_path / "failure.py"
+    caller = "try:\n    fail()\nexcept ValueError:\n    debugpy.trigger_exception_handler()\n" if caught else "fail()\n"
+    script.write_text('import debugpy\n\ndef fail():\n    value = 42\n    raise ValueError("caught me")\n\n' + caller, encoding="utf-8")
+    async with asyncio.timeout(60), _connect(port) as first:
+        created = await _call(first, "create_session", script=str(script), breakpoint_lines=[1], python_executable=sys.executable)
+        session_id = created["session_id"]
+        initial = (await _call(first, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        await _call(first, "set_exception_breakpoints", session_id=session_id, filters=["uncaught"])
+        await _call(first, "continue_execution", session_id=session_id, thread_id=initial["thread_id"])
+        stop = (await _call(first, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        assert (stop["reason"], stop["function"], stop["line"]) == ("exception", "fail", 5)
+
+    async with asyncio.timeout(60), _connect(port) as second:
+        args = {"session_id": session_id, "thread_id": stop["thread_id"]}
+        failed = await second.call_tool("get_exception_info", {**args, "thread_id": 999999})
+        assert failed.isError
+        assert "999999" in str(failed.content)
+        info = (await _call(second, "get_exception_info", **args))["data"]["body"]
+        assert (info["exceptionId"], info["breakMode"], info["description"]) == ("ValueError", "unhandled", "caught me")
+        assert "in fail" in info["details"]["stackTrace"]
+        assert "ValueError: caught me" in info["details"]["stackTrace"]
+        assert (await _paused_status(second, session_id))["frame_id"] == stop["frame_id"]
+        scopes = (await _call(second, "get_scopes", session_id=session_id, frame_id=stop["frame_id"]))["data"]["body"]["scopes"]
+        local = next(scope for scope in scopes if scope["name"] == "Locals")
+        variables = await _call(second, "get_variables", session_id=session_id, variables_reference=local["variablesReference"])
+        assert any(v["name"] == "value" and v["value"] == "42" for v in variables["data"]["body"]["variables"])
+        assert (await _call(second, "wait_for_stopped", session_id=session_id, timeout=0))["data"] == {"status": "timeout"}
+        await _call(second, "continue_execution", **args)
+        end = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        assert end == {"status": "exited", "return_code": 0 if caught else 1}
 
 
 @pytest.mark.asyncio

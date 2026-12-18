@@ -426,7 +426,8 @@ def test_a_resume_while_the_program_runs_is_refused_and_the_session_stays_usable
         session.continue_execution(thread_id)
 
 
-def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path) -> None:
+@pytest.mark.parametrize("pause_worker", [False, True])
+def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path, pause_worker) -> None:
     (tmp_path / "app.py").write_text(
         "import threading, time\ndef worker():\n    time.sleep(0.3)\n    n = 42\n    print(n)\nt = threading.Thread(target=worker)\nt.start()\nt.join()\n",
         encoding="utf-8",
@@ -438,9 +439,15 @@ def test_stepping_a_blocked_thread_leaves_the_worker_resumable(manager, tmp_path
     scopes = session.get_scopes(stop["frame_id"])["body"]["scopes"]
     local = next(s["variablesReference"] for s in scopes if s["name"] == "Locals")
     # debugpy can acknowledge the request without resuming the worker.
+    if pause_worker:
+        session.pause(stop["thread_id"])
     session.step_over(main_thread)
     status = session.get_status()
-    assert status.items() >= stop.items()
+    if pause_worker:
+        # The pause notification may have changed the stop reason.
+        assert status["frame_id"] == stop["frame_id"]
+    else:
+        assert status.items() >= stop.items()
     assert session.evaluate("n", status["frame_id"]) == "42"
     session.set_variable(local, "n", "43")
     session.continue_execution(status["thread_id"])

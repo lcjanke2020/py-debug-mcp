@@ -42,7 +42,7 @@ from raw MCP tool schemas:
 
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
-> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (34 registered
+> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (35 registered
 > tools). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
@@ -144,7 +144,7 @@ flowchart LR
     Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
 ```
 
-- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 34 debugging tools.
+- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 35 debugging tools.
 - **SessionManager** (`py_debug_mcp.server.session_manager`) owns active debug sessions and their subprocesses.
 - **DebugSession** wraps a single `debugpy` subprocess plus its DAP TCP connection.
 - **Service layer** (`py_debug_mcp.server.service`) bridges MCP tool calls to the session manager.
@@ -306,6 +306,9 @@ A normal debugging session looks like this:
    - Match `hit_breakpoint_ids` to `breakpoint_id` in the results in effect when execution stopped. Zero is valid. A queued stop keeps its original IDs. Refresh IDs for future stops after each edit. After reconnecting, `list_breakpoints(session_id, include_results=True)` returns only the current results.
    - If IDs are missing or no longer match, compare the stop's `file` and `line` with the results' `file` and `bound_line`. When multiple requests bind to one line, debugpy can omit hit IDs. The location alone cannot tell you which request fired.
    - On an exception, check `exception_text` and `exception_description` for the type and message. Both are optional, limited to 2,000 characters each and also available from `get_status` while paused. The debugger can report `exception: no description` for an empty message.
+   - For the traceback, call `get_exception_info(session_id, thread_id)` on that exception stop before continuing. Read `data.body.exceptionId`, `breakMode` and, when supplied, `description`, `details.stackTrace` and `details.innerException`. Text fields are limited to 32,000 characters each. The stop stays queued if you found it with `get_status`. Prefer the stop summary if it suffices. Formatting details can call the exception's `__str__` again and change program state.
+   - For very large messages or chains, prefer `get_stack_trace`. A large reply can exceed debugpy's packet limit. If the stop description alone exceeds 5 MiB in ASCII-escaped JSON, the server refuses the details request. Use `get_stack_trace` also when formatting leaves the traceback empty.
+   - To inspect a caught error, enable the `uncaught` filter before the failing call and invoke `debugpy.trigger_exception_handler()` inside the target's `except` block (debugpy 1.8.22+). Inspect the original frame with `get_scopes` and `get_variables`, then continue. The stack has already unwound.
    - Pass `frame_id` to `get_scopes`, `evaluate_expression`, and `evaluate_watches` to inspect the stopped frame.
    - If the debuggee is a Playwright test with a `page` object in scope, pass `primary_frame_id` to `get_page_state` (for non-Playwright targets it returns `available: false`).
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
@@ -432,5 +435,5 @@ for detailed troubleshooting including:
 Use these sources, in this order:
 
 1. **Live MCP tool docs** in the agent runtime: best source for exact parameters and return shapes.
-2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 34 registered tools and their docstrings.
+2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 35 registered tools and their docstrings.
 3. **`CHANGELOG.md`**: breaking and additive changes to tool behavior.

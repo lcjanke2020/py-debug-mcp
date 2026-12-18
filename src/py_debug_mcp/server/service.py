@@ -360,6 +360,17 @@ async def list_breakpoints(
 # ---------------------------------------------------------------------------
 
 
+async def get_exception_info(
+    manager: SessionManager,
+    session_id: str,
+    thread_id: int,
+) -> dict[str, Any]:
+    """Get the exception and traceback without collecting the stop."""
+    session = _require_session(manager, session_id)
+    result = await asyncio.to_thread(session.get_exception_info, thread_id)
+    return {"ok": True, "data": result}
+
+
 async def set_exception_breakpoints(
     manager: SessionManager,
     session_id: str,

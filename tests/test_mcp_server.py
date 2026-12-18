@@ -644,6 +644,7 @@ class TestToolListing:
                 "get_breakpoint_config",
                 "delete_breakpoint_config",
                 "set_exception_breakpoints",
+                "get_exception_info",
                 "get_scopes",
                 "get_variables",
                 "set_variable",
@@ -863,6 +864,24 @@ class TestAddBreakpointsWithConditionsTool:
 # ---------------------------------------------------------------------------
 # Exception breakpoints
 # ---------------------------------------------------------------------------
+
+
+class TestGetExceptionInfoTool:
+    @pytest.mark.asyncio
+    async def test_details_and_adapter_error(self, mock_manager: MagicMock, mock_session: MagicMock) -> None:
+        mock_manager.get_session.return_value = mock_session
+        details = {"stackTrace": "in fail", "innerException": [{"typeName": "KeyError"}]}
+        response = {"body": {"exceptionId": "ValueError", "breakMode": "always", "details": details}}
+        mock_session.get_exception_info.side_effect = [response, RuntimeError("Thread 5 is not paused on an exception")]
+        server = create_mcp_server(manager=mock_manager)
+        async with create_connected_server_and_client_session(server) as client:
+            args = {"session_id": "abc123", "thread_id": 5}
+            result = await client.call_tool("get_exception_info", args)
+            assert _parse_tool_result(result) == {"ok": True, "data": response}
+            mock_session.get_exception_info.assert_called_once_with(5)
+            failed = await client.call_tool("get_exception_info", args)
+            assert failed.isError
+            assert "Thread 5 is not paused" in str(failed.content)
 
 
 class TestSetExceptionBreakpointsTool:

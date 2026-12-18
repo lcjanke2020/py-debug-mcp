@@ -19,6 +19,7 @@ from py_debug_mcp.server.service import (
     create_session,
     evaluate,
     evaluate_watches,
+    get_exception_info,
     get_page_state,
     get_scopes,
     get_stack_trace,
@@ -996,6 +997,13 @@ class TestAddBreakpointsWithOptions:
 # ---------------------------------------------------------------------------
 # Exception breakpoints
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_exception_info_requires_a_live_session(mock_manager: MagicMock) -> None:
+    mock_manager.get_session.return_value = None
+    with pytest.raises(SessionNotFoundError):
+        await get_exception_info(mock_manager, "missing", thread_id=1)
 
 
 class TestSetExceptionBreakpoints:
