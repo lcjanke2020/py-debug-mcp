@@ -17,11 +17,12 @@ Keep any new stop that arrived during the request.
 
 debugpy can acknowledge a step on a thread blocked in `join()` while its
 worker is still paused. Losing that pause can leave the join waiting
-forever. After the `debugpyWaitingForServer` handshake, keep the worker
-resumable if no confirmation arrives and its stop is unchanged. A delayed
-`pause` for that worker can change the reported reason without moving
-the frame. We rely on a `continued` event or any other new stop to signal
-movement.
+forever. For debugpy, use the state before the step to identify a paused
+worker, including after a partial resume that cleared the current frame.
+A delayed `pause` can name whichever thread suspended first. Keep the
+worker resumable if no confirmation arrives and the only new stops are
+`pause` notifications. We rely on a `continued` event or a stop with a
+different reason to signal movement.
 
 ## 2026-12-18 · Request exception details only for a live exception stop
 

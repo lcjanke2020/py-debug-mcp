@@ -666,41 +666,42 @@ class TestExceptionInfo:
         assert client.execution_state == "running"
         assert client.wait_for_event("stopped", timeout=0) is None
 
-    @pytest.mark.parametrize("pause", [b"", _stopped("pause")], ids=["unchanged", "delayed-pause"])
-    def test_debugpy_acknowledging_a_blocked_step_leaves_the_worker_inspectable(self, paused, pause) -> None:
+    @pytest.fixture(params=["current", "partial"])
+    def blocked_worker(self, paused, request: pytest.FixtureRequest) -> tuple[DAPClient, socket.socket]:
         client, peer = paused
-        peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + _reply(2) + pause)
-        client.step_over(2)
-        peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
-        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
-        assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "exception"
-        if pause:
-            assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "pause"
-        peer.sendall(_continued(thread_id=2))
-        with pytest.raises(RuntimeError, match="not paused on an exception"):
-            client.exception_info(1)
+        peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}))
+        if request.param == "partial":
+            peer.sendall(_stopped(thread_id=2) + _continued(thread_id=2, all_threads=False))
+            client.poll()
+            assert client.current_stop is None
+            assert client.execution_state == "partial"
+        return client, peer
 
-    def test_blocked_debugpy_step_preserves_a_partially_paused_worker(self, paused) -> None:
-        client, peer = paused
-        peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + _stopped(thread_id=2) + _continued(thread_id=2, all_threads=False))
-        client.poll()
-        assert client.current_stop is None
-        assert client.execution_state == "partial"
-
-        peer.sendall(_reply(2))
+    @pytest.mark.parametrize("pause_thread", [None, 1, 3], ids=["unchanged", "worker-pauses", "third-thread-pauses"])
+    def test_debugpy_acknowledging_a_blocked_step_leaves_the_worker_inspectable(self, blocked_worker, pause_thread) -> None:
+        client, peer = blocked_worker
+        pause = _stopped("pause", thread_id=pause_thread) if pause_thread is not None else b""
+        peer.sendall(_reply(2) + pause)
         client.step_over(2)
         assert client.wait_until_paused(0)
         peer.sendall(_reply(3, exceptionId="KeyError", breakMode="always"))
         assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
         assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "exception"
-
-    def test_a_delayed_worker_pause_cannot_hide_a_completed_step(self, paused) -> None:
-        client, peer = paused
-        stepped = _stopped("step", thread_id=2)
-        peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + stepped + _reply(2) + _stopped("pause"))
-        client.step_over(2)
+        if pause_thread is not None:
+            body = client.wait_for_event("stopped", timeout=0)["body"]
+            assert (body["reason"], body["threadId"]) == ("pause", pause_thread)
+        peer.sendall(_continued(thread_id=2))
         with pytest.raises(RuntimeError, match="not paused on an exception"):
             client.exception_info(1)
+
+    def test_a_delayed_worker_pause_cannot_hide_a_completed_step(self, blocked_worker) -> None:
+        client, peer = blocked_worker
+        stepped = _stopped("step", thread_id=2)
+        peer.sendall(stepped + _reply(2) + _stopped("pause"))
+        client.step_over(2)
+        with patch.object(client, "send_request") as send, pytest.raises(RuntimeError, match="not paused on an exception"):
+            client.exception_info(1)
+        send.assert_not_called()
         assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "step"
         assert client.wait_for_event("stopped", timeout=0)["body"]["reason"] == "pause"
 

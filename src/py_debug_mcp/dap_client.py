@@ -736,24 +736,14 @@ class DAPClient:
             raise RuntimeError(f"DAP {label} failed: {resp}")
         return resp
 
-    def _worker_still_paused(self, thread_id: int, previous: dict[str, Any] | None, pending: Collection[int]) -> bool:
+    def _worker_still_paused(self, worker_was_paused: bool, pending: Collection[int]) -> bool:
         """debugpy can acknowledge a step in join() while its worker remains paused."""
-        if not self._debugpy:
+        if not self._debugpy or not worker_was_paused or self.execution_state not in ("stopped", "partial"):
             return False
-        if previous is None or self.current_stop is None:
-            # A partial resume can clear the latest stop while leaving
-            # another thread paused, with its own exception and handles.
-            return self.execution_state == "partial"
-        worker = previous["body"].get("threadId")
-        if worker is None or worker == thread_id:
-            return False
-        # A delayed pause can replace current_stop without moving the worker.
+        # A delayed pause can name whichever thread suspended first.
         # Check every new stop so a later pause cannot hide an actual step.
-        return all(
-            msg["body"].get("threadId") == worker and msg["body"].get("reason") == "pause"
-            for msg in self._event_queue
-            if msg.get("event") == _STOPPED_EVENT and id(msg) not in pending
-        )
+        new_stops = (msg["body"] for msg in self._event_queue if msg.get("event") == _STOPPED_EVENT and id(msg) not in pending)
+        return all(body.get("reason") == "pause" for body in new_stops)
 
     def _resume(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
         stepping = command in ("next", "stepIn", "stepOut")
@@ -761,6 +751,7 @@ class DAPClient:
             self._drop_queued_events((_CONTINUED_EVENT,))
         previous = self.current_stop
         previous_state = self.execution_state
+        previous_thread = previous["body"].get("threadId") if previous is not None else None
         pending = {id(msg): msg for msg in self._event_queue if msg.get("event") == _STOPPED_EVENT}
         exceptions = self._exception_stops.copy()
         resp = self._request_motion(command, arguments)
@@ -769,7 +760,10 @@ class DAPClient:
             with suppress(ConnectionError):
                 if self._step_confirmed(thread_id):
                     return resp
-            all_threads = not (arguments.get("singleThread") or self._worker_still_paused(thread_id, previous, pending))
+            # Use the state before the request. A pause can replace a partial
+            # state that had no current frame even though a worker was stopped.
+            worker_was_paused = previous_state == "partial" or previous_thread not in (None, thread_id)
+            all_threads = not (arguments.get("singleThread") or self._worker_still_paused(worker_was_paused, pending))
         else:
             all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
         self._retire_variable_refs(thread_id, all_threads=all_threads)
@@ -788,7 +782,7 @@ class DAPClient:
             return resp
         if all_threads or command == "continue":
             self._continued(thread_id, all_threads=all_threads)
-        elif previous is not None and previous["body"].get("threadId") == thread_id:
+        elif previous_thread == thread_id:
             self.current_stop = None
             self.execution_state = "running"
         return resp
