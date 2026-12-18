@@ -346,6 +346,28 @@ class TestGoto:
 
 
 class TestStatus:
+    def test_exception_info_preserves_nested_details_and_bounds_text(self, session: DebugSession, dap: MagicMock) -> None:
+        details = {"stackTrace": "in fail\n" + "x" * 40_000, "innerException": [{"message": "bad-\udcff café", "typeName": "OSError"}]}
+        dap.exception_info.return_value = {
+            "success": True,
+            "body": {"exceptionId": "RuntimeError", "breakMode": "always", "description": "é" * 3000, "details": details},
+        }
+        dap.reset_mock()
+        body = session.get_exception_info(7)["body"]
+        assert dap.method_calls == [call.exception_info(7)]
+        assert body["description"] == "é" * 3000
+        assert body["details"]["innerException"] == [{"message": r"bad-\udcff café", "typeName": "OSError"}]
+        trace = body["details"]["stackTrace"]
+        assert len(trace) == 32_000
+        assert trace.startswith("in fail\n")
+        assert trace.endswith("… [truncated from 40008 characters]")
+
+    def test_exception_info_error_handles_a_lone_surrogate(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.exception_info.side_effect = RuntimeError("unavailable for bad-\udcff")
+        with pytest.raises(RuntimeError) as error:
+            session.get_exception_info(7)
+        assert str(error.value) == r"unavailable for bad-\udcff"
+
     def test_exception_summary_limits_include_escapes_and_the_truncation_notice(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         event = _stopped_event("exception")
         event["body"].update(text="é" * 2000, description="x" * 200_000)

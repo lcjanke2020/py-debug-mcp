@@ -18,7 +18,7 @@ The server handles three responsibilities that every client would otherwise have
 
 1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
 2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
-3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 34 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 35 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
 
 ## Installation and Running
 
@@ -206,7 +206,7 @@ Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on t
 
 ## MCP Tools
 
-The server exposes 34 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 35 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints and tracebacks, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
@@ -299,7 +299,7 @@ Both `wait_for_stopped` and a paused `get_status` include these optional fields 
 - `hit_breakpoint_ids` lists the breakpoints that fired. For example, `[0]` matches a [breakpoint result](#what-the-breakpoint-tools-return) with `breakpoint_id=0` **at the time of the stop**. If IDs are missing or a later edit replaced them, compare the stop's `file` and `line` with each result's `file` and `bound_line`. This can narrow the possibilities without identifying a unique request. For example, when a blank line and the statement above it bind to the same line, `debugpy` can omit the hit IDs and both requests match the location.
 - For `reason="exception"`, `exception_text` usually gives the type, such as `"ValueError"`, and `exception_description` usually gives the message, such as `"caught me"`. Either field can be absent. The server preserves debugger placeholders such as `exception: type unknown` and `exception: no description`. You may see the latter for `raise ValueError()`. Reading the summary requires no expression evaluation or traceback request.
 
-Each exception field is limited to 2,000 characters, including a notice with the original length if truncated. The server escapes lone Unicode surrogates (for example, `\udcff` from a filename) so the rest of the stop remains readable. To inspect a longer message, you can evaluate `str(__exception__[1])[1900:3800]` in the stopped frame. This runs code in the target and may call a custom `__str__`.
+Each exception summary field is limited to 2,000 characters, including a notice with the original length if truncated. The server escapes lone Unicode surrogates (for example, `\udcff` from a filename) so the rest of the stop remains readable. For a longer message or the traceback, [inspect the exception](#inspecting-an-exception) before continuing.
 
 A `timeout` of `0` checks for a pending stop or an exit without waiting. If another call is using the debugger connection, the check returns `"timeout"` and leaves any pending stop available. Retry after that call finishes. Each stop is reported once. Use `get_status` to read a pause that another client already collected.
 
@@ -308,6 +308,31 @@ Call `wait_for_stopped` after every request that sets the program running again.
 `continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger.
 
 On Python 3.12 and later, a jump can set unassigned local variables to `None` and trigger a `RuntimeWarning`. Before jumping, `goto` checks the paused frame and the program's warning filters. If the warning would raise an exception, the tool refuses the jump. At module or class scope, Python can hide temporary variables used by comprehensions. The tool also refuses a jump if one of those variables could trigger the exception. Use `get_status` to inspect the same pause, then step through the code.
+
+### Inspecting an exception
+
+When `wait_for_stopped` or `get_status` reports `reason="exception"`, call `get_exception_info(session_id, thread_id)` with that stop's thread ID. The tool asks the adapter for the current exception without evaluating a Python expression, resuming the thread or consuming a queued stop. It also works after reconnecting to the same server.
+
+Read `data.body.exceptionId` and `data.body.breakMode`. The adapter may also supply `description`, `details.stackTrace` and nested exceptions in `details.innerException`. Each text field has room for 32,000 characters, including a notice if truncated. A thread ID identifies a thread across stops. Once the thread resumes, its previous traceback is no longer available. If the adapter lacks `exceptionInfo` support, use the stop summary and `get_stack_trace`.
+
+To inspect an exception your program catches, run this script with debugpy 1.8.22 or later in the target environment.
+
+```python
+import debugpy
+
+def fail():
+    value = 42
+    raise ValueError("caught me")
+
+try:
+    fail()
+except ValueError:
+    debugpy.trigger_exception_handler()
+```
+
+1. Start with a breakpoint on line 1. After the first stop, call `set_exception_breakpoints` with `filters=["uncaught"]`, then `continue_execution`.
+2. Call `wait_for_stopped`. The handler presents the original failure in `fail` on line 5. Pass the returned `thread_id` to `get_exception_info`. Expect `ValueError`, `caught me` and break mode `unhandled` because the handler presents the caught exception as uncaught.
+3. Use the stop's `frame_id` with `get_scopes`, then pass the Locals scope's `variablesReference` to `get_variables` to see `value = 42`. These frames have already unwound. Use `continue_execution` to return to the handler. The next wait reports exit code 0.
 
 ### Changing a variable
 
@@ -354,7 +379,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo covering all 34 tools
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 35 tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target

@@ -309,6 +309,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         frame_id and primary_frame_id as in wait_for_stopped. It also
         includes hit_breakpoint_ids, exception_text and exception_description
         when available. Each exception field is at most 2,000 characters.
+        Use get_exception_info with this thread_id for the traceback.
         Reading status leaves any pending stop available.
         It does not evaluate watches or disable Playwright timeouts.
 
@@ -356,6 +357,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
           usually give the type and message. An empty message can appear
           as `exception: no description`. Each field is limited to 2,000
           characters including a notice with the original length if cut.
+          Use get_exception_info with this thread_id for the traceback.
         - `"exited"`: the program has ended.  `return_code` is its exit
           code, or null if the process had not finished yet; `get_status`
           has the output.  Every later call returns this at once.
@@ -674,6 +676,18 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     # -----------------------------------------------------------------
     # Exception breakpoints
     # -----------------------------------------------------------------
+
+    @mcp.tool()
+    async def get_exception_info(session_id: str, thread_id: int) -> dict[str, Any]:
+        """Get the exception and traceback for a thread paused on an exception.
+
+        Use the thread_id from wait_for_stopped or get_status when reason
+        is "exception". Read data.body.exceptionId and data.body.breakMode.
+        The adapter may also return description, details.stackTrace and
+        details.innerException. Each text field is limited to 32,000
+        characters. This leaves the pause and any pending stop intact.
+        """
+        return await service.get_exception_info(manager=mgr, session_id=session_id, thread_id=thread_id)
 
     @mcp.tool()
     async def set_exception_breakpoints(

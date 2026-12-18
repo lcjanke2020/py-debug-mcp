@@ -1,5 +1,18 @@
 # Design decisions
 
+## 2026-12-18 · Request exception details only for a live exception stop
+
+debugpy can return a placeholder traceback at an ordinary breakpoint.
+We track each thread's exception pause until it resumes, exits or stops
+again. This lets a reconnected client request details even after another
+thread stops. A client can inspect only exceptions the server observed.
+
+The server fetches a traceback only on request. A long exception message
+can appear in the description, message and traceback. Each text field
+allows 32,000 characters including a truncation notice. This gives traces
+more space than stop summaries, at the cost of losing the end of unusually
+long fields.
+
 ## 2026-12-18 · Recover breakpoint IDs after a client reconnects
 
 `list_breakpoints(include_results=True)` reads the last answers for each

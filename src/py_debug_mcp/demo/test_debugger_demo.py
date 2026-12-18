@@ -1,7 +1,7 @@
 """
 Test file designed for py-debug-mcp debugger demonstration and testing.
 
-This test exercises the full py-debug-mcp debugger API across all 34 tools,
+This test exercises the full py-debug-mcp debugger API across all 35 tools,
 covering: variable inspection, modification, expression evaluation,
 conditional breakpoints, exception handling, watch expressions,
 class attribute drilling, step-in/out with helper functions,
@@ -151,9 +151,9 @@ STATION 7 — Exception Breakpoints, cross-file (BP:STATION_7):
       the raise frame in demo_helpers.py and the caller in this file.
     ✓ continue_execution stops once more for the same exception: in this
       file, at the line of the call, before the except clause handles it
-    ✓ Inspect the exception and the call stack at the raise point:
-      evaluate_expression("__exception__") gives the type, the value
-      and the traceback (the name is not among the local variables)
+    ✓ Call get_exception_info with the session and exception thread IDs.
+      Check data.body.exceptionId and data.body.details.stackTrace.
+      The first raise is a CustomError in risky_operation.
     ✓ set_exception_breakpoints(filters=["uncaught"]) for only uncaught
     ✓ set_exception_breakpoints(filters=[]) to clear
 

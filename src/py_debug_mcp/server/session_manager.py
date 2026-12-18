@@ -53,6 +53,9 @@ _STOP_EVENT = "stopped"
 _END_EVENTS = ("terminated", "exited")
 # Maximum characters per exception field, including any truncation notice.
 _EXCEPTION_SUMMARY_LIMIT = 2000
+# The caller explicitly requested a traceback. Allow more room per field
+# while bounding repeated copies of the exception message in debugpy's reply.
+_EXCEPTION_INFO_LIMIT = 32_000
 # debugpy sends this event after it has set the program running again.
 _RESUMED_EVENT = "continued"
 # How long a resume request waits for that event after its response.
@@ -152,16 +155,16 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def _exception_summary(value: str) -> str:
-    """Keep each stop readable even for a large message or a filename with lone surrogates."""
+def _exception_text(value: str, limit: int = _EXCEPTION_SUMMARY_LIMIT) -> str:
+    """Keep large messages and filenames with lone surrogates readable over MCP."""
     # Slice before encoding so repeated status calls never copy the entire
     # message. Escaping surrogates can expand even a short input.
-    prefix = value[:_EXCEPTION_SUMMARY_LIMIT]
+    prefix = value[:limit]
     text = prefix.encode("utf-8", "backslashreplace").decode("utf-8")
-    if len(value) <= _EXCEPTION_SUMMARY_LIMIT and len(text) <= _EXCEPTION_SUMMARY_LIMIT:
+    if len(value) <= limit and len(text) <= limit:
         return text
     notice = f"… [truncated from {len(value)} characters]"
-    limit = _EXCEPTION_SUMMARY_LIMIT - len(notice)
+    limit -= len(notice)
     if len(text) != len(prefix):
         # Count from the source so generated \uXXXX escapes stay whole and
         # literal backslashes in the message are left alone.
@@ -173,6 +176,17 @@ def _exception_summary(value: str) -> str:
             used += width
         limit = used
     return text[:limit] + notice
+
+
+def _format_exception_info(value: Any) -> Any:
+    """Preserve the DAP response shape, including nested innerException lists."""
+    if isinstance(value, str):
+        return _exception_text(value, _EXCEPTION_INFO_LIMIT)
+    if isinstance(value, dict):
+        return {key: _format_exception_info(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_format_exception_info(item) for item in value]
+    return value
 
 
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
@@ -578,9 +592,9 @@ class DebugSession:
             stop["hit_breakpoint_ids"] = list(body["hitBreakpointIds"])
         if stop["reason"] == "exception":
             if isinstance(body.get("text"), str):
-                stop["exception_text"] = _exception_summary(body["text"])
+                stop["exception_text"] = _exception_text(body["text"])
             if isinstance(body.get("description"), str):
-                stop["exception_description"] = _exception_summary(body["description"])
+                stop["exception_description"] = _exception_text(body["description"])
         return stop
 
     def _return_code_after_end(self) -> int | None:
@@ -863,6 +877,17 @@ class DebugSession:
     # ------------------------------------------------------------------
     # Exception breakpoints
     # ------------------------------------------------------------------
+
+    def get_exception_info(self, thread_id: int) -> dict[str, Any]:
+        """Fetch details for a thread paused on an exception."""
+        dap = self._require_dap()
+        try:
+            with self._dap_lock:
+                response = dap.exception_info(thread_id)
+        except RuntimeError as exc:
+            # An adapter error can include the same filename as the traceback.
+            raise RuntimeError(_exception_text(str(exc))) from exc
+        return _format_exception_info(response)
 
     def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
         """Set exception breakpoint filters (e.g. 'raised', 'uncaught')."""

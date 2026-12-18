@@ -400,6 +400,10 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert _function(stop) == ("stopped", "exception", HELPERS, "risky_operation")
         assert stop["exception_text"].endswith("CustomError")
         assert stop["exception_description"] == "Zero value triggers custom error"
+        info = (await debugger.call("get_exception_info", thread_id=stop["thread_id"]))["body"]
+        assert info["exceptionId"].endswith("CustomError")
+        assert info["breakMode"] == "always"
+        assert "risky_operation" in info["details"]["stackTrace"]
         assert await debugger.evaluate("value") == "0"
         # The exception is not among the local variables.  The debugger has it
         # under a name of its own, as type, value and traceback.
