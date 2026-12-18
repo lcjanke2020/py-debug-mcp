@@ -236,10 +236,15 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
 
 
 @pytest.mark.asyncio
-async def test_reconnect_to_an_exception_then_hit_an_edited_breakpoint(server, tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [("caught me", "caught me"), ("bad-\udcff café 🐍", r"bad-\udcff café 🐍")],
+    ids=["plain", "surrogate"],
+)
+async def test_reconnect_to_an_exception_then_hit_an_edited_breakpoint(server, tmp_path, message, expected) -> None:
     _, port = server
     script = tmp_path / "app.py"
-    script.write_text("x = 1\ntry:\n    raise ValueError('caught me')\nexcept ValueError:\n    pass\nprint(x)\n", encoding="utf-8")
+    script.write_text(f"x = 1\ntry:\n    raise ValueError({message!a})\nexcept ValueError:\n    pass\nprint(x)\n", encoding="utf-8")
     async with asyncio.timeout(60), _connect(port) as first:
         created = await _call(first, "create_session", script=str(script), breakpoint_lines=[1], python_executable=sys.executable)
         session_id = created["session_id"]
@@ -258,7 +263,7 @@ async def test_reconnect_to_an_exception_then_hit_an_edited_breakpoint(server, t
         pending = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=0))["data"]
         after = await _paused_status(second, session_id)
         for stop in (before, recovered, pending, after):
-            assert (stop["reason"], stop["exception_text"], stop["exception_description"]) == ("exception", "ValueError", "caught me")
+            assert (stop["reason"], stop["exception_text"], stop["exception_description"]) == ("exception", "ValueError", expected)
             assert "hit_breakpoint_ids" not in stop
         await _call(second, "continue_execution", session_id=session_id, thread_id=pending["thread_id"])
         final = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=15))["data"]

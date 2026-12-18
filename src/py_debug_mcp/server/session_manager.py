@@ -150,6 +150,11 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
+def _exception_summary(value: str) -> str:
+    """Escape lone surrogates, such as bytes from a filename, before MCP serializes the stop."""
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
     """Pair each requested breakpoint line with debugpy's answer for it.
 
@@ -553,9 +558,9 @@ class DebugSession:
             stop["hit_breakpoint_ids"] = list(body["hitBreakpointIds"])
         if stop["reason"] == "exception":
             if isinstance(body.get("text"), str):
-                stop["exception_text"] = body["text"]
+                stop["exception_text"] = _exception_summary(body["text"])
             if isinstance(body.get("description"), str):
-                stop["exception_description"] = body["description"]
+                stop["exception_description"] = _exception_summary(body["description"])
         return stop
 
     def _return_code_after_end(self) -> int | None:

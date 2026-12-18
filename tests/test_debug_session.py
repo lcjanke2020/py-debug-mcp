@@ -352,6 +352,7 @@ class TestStatus:
             ("breakpoint", {"hitBreakpointIds": [0, 8], "text": "other", "description": "moved"}, {"hit_breakpoint_ids": [0, 8]}),
             ("breakpoint", {"hitBreakpointIds": []}, {"hit_breakpoint_ids": []}),
             ("exception", {"text": "KeyError"}, {"exception_text": "KeyError"}),
+            ("exception", {"text": "Bad\ud800Name"}, {"exception_text": r"Bad\ud800Name"}),
             ("exception", {"description": ""}, {"exception_description": ""}),
             ("exception", {}, {}),
         ],
