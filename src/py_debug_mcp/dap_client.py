@@ -262,7 +262,9 @@ class DAPClient:
             self._exception_stops.pop(body["threadId"], None)
         elif event == "capabilities":
             capabilities = body.get("capabilities") or {}
-            self._supports_exception_info = capabilities.get("supportsExceptionInfoRequest", self._supports_exception_info)
+            supports = capabilities.get("supportsExceptionInfoRequest")
+            if isinstance(supports, bool):
+                self._supports_exception_info = supports
         elif event == _CONTINUED_EVENT:
             thread_id = body.get("threadId")
             all_threads = body.get("allThreadsContinued", True)
@@ -526,7 +528,7 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP initialize failed: {resp}")
-        self._supports_exception_info = (resp.get("body") or {}).get("supportsExceptionInfoRequest", False)
+        self._supports_exception_info = (resp.get("body") or {}).get("supportsExceptionInfoRequest") is True
         return resp
 
     def begin_attach(self) -> int:

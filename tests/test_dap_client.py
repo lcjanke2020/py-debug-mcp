@@ -493,6 +493,13 @@ class TestExceptionInfo:
         with pytest.raises(RuntimeError, match="does not support exceptionInfo"):
             client.exception_info(1)
 
+    @pytest.mark.parametrize("update", [{}, {"supportsExceptionInfoRequest": None}])
+    def test_partial_capabilities_preserve_exception_support(self, paused, update) -> None:
+        client, peer = paused
+        peer.sendall(_frame({"type": "event", "event": "capabilities", "body": {"capabilities": update}}))
+        peer.sendall(_reply(2, exceptionId="KeyError", breakMode="always"))
+        assert client.exception_info(1)["body"]["exceptionId"] == "KeyError"
+
     @pytest.mark.parametrize("collected", [True, False])
     def test_redundant_pause_preserves_exception_until_the_thread_moves(self, paused, collected) -> None:
         client, peer = paused
