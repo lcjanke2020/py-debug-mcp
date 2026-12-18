@@ -453,6 +453,96 @@ def _reply(seq: int, **body: Any) -> bytes:
     return _frame({"type": "response", "request_seq": seq, "success": True, "body": body})
 
 
+class TestEvaluationReferences:
+    @pytest.fixture
+    def evaluated(self, wired) -> tuple[DAPClient, socket.socket]:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 21}]))
+        client.stack_trace(2)
+        peer.sendall(_reply(2, result="[[3]]", variablesReference=22))
+        client.evaluate("items", 21)
+        peer.sendall(_reply(3, variables=[{"name": "0", "variablesReference": 23}]))
+        client.variables(22)
+        return client, peer
+
+    def test_children_follow_the_frame_thread_through_partial_resumes(self, evaluated) -> None:
+        client, peer = evaluated
+        peer.sendall(_continued(thread_id=1, all_threads=False) + _reply(4, variables=[{"name": "0", "value": "3"}]))
+        assert client.variables(23)["body"]["variables"][0]["value"] == "3"
+        peer.sendall(_continued(thread_id=2, all_threads=False))
+        with patch.object(client, "send_request", side_effect=AssertionError):
+            for ref in (22, 23):
+                with pytest.raises(RuntimeError, match="stale"):
+                    client.variables(ref)
+
+    @pytest.mark.parametrize("motion", ["continue_execution", "step_over", "goto", "terminated", "thread_exit", "disconnect"])
+    def test_retire_the_value_and_children(self, evaluated, motion) -> None:
+        client, peer = evaluated
+        if motion == "terminated":
+            peer.sendall(_frame({"type": "event", "event": "terminated"}))
+        elif motion == "thread_exit":
+            peer.sendall(_frame({"type": "event", "event": "thread", "body": {"reason": "exited", "threadId": 2}}))
+        elif motion == "disconnect":
+            client.disconnect(notify=False)
+        else:
+            peer.sendall(_reply(4))
+            if motion == "goto":
+                client.goto(2, 5)
+            else:
+                getattr(client, motion)(2)
+        with patch.object(client, "send_request", side_effect=AssertionError):
+            for ref in (22, 23):
+                with pytest.raises(RuntimeError, match="stale"):
+                    client.variables(ref)
+                with pytest.raises(RuntimeError, match="unknown variables_reference"):
+                    client.set_variable(ref, "0", "4")
+
+    def test_resume_during_evaluation_keeps_only_the_display_data(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]))
+        client.stack_trace(1)
+        peer.sendall(_continued() + _reply(2, result="[3]", type="list", variablesReference=12))
+        assert client.evaluate("items.pop()", 11)["body"] == {"result": "[3]", "type": "list"}
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
+            client.variables(12)
+
+    def test_other_scopes_remain_readable_and_scalars_are_not_expandable(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, scopes=[{"name": "Registers", "variablesReference": 8}]))
+        client.scopes(2)
+        peer.sendall(_reply(2, variables=[]))
+        assert client.variables(8)["body"]["variables"] == []
+        peer.sendall(_reply(3, result="3", variablesReference=0))
+        client.evaluate("3", 2)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="positive"):
+            client.variables(0)
+
+    def test_old_scope_needs_confirmation_even_when_the_frame_id_is_reused(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + _reply(2, scopes=[{"name": "Locals", "variablesReference": 12}]))
+        client.stack_trace(1)
+        client.scopes(11)
+        peer.sendall(_continued() + _stopped() + _reply(3, stackFrames=[{"id": 11}]))
+        client.stack_trace(1)
+        peer.sendall(_reply(4, scopes=[{"name": "Locals", "variablesReference": 13}]))
+        with patch.object(client, "send_request", wraps=client.send_request) as send, pytest.raises(RuntimeError, match="stale"):
+            client.variables(12)
+        send.assert_called_once_with("scopes", {"frameId": 11})
+
+    def test_resume_during_expansion_cannot_restore_children(self, evaluated) -> None:
+        client, peer = evaluated
+
+        def reply_then_resume(seq):
+            peer.sendall(_reply(seq, variables=[{"variablesReference": 24}]) + _continued())
+            return wait(seq)
+
+        wait = client.wait_for_response
+        with patch.object(client, "wait_for_response", side_effect=reply_then_resume), pytest.raises(RuntimeError, match="expired"):
+            client.variables(23)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
+            client.variables(24)
+
+
 class TestExceptionInfo:
     @pytest.fixture
     def paused(self, wired) -> tuple[DAPClient, socket.socket]:

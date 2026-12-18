@@ -81,6 +81,34 @@ def _frame(frame_id: int, name: str, line: int, path: Path) -> dict[str, Any]:
     return {"id": frame_id, "name": name, "line": line, "source": {"path": str(path)}}
 
 
+class TestEvaluate:
+    @pytest.mark.parametrize(
+        ("metadata", "expected"),
+        [
+            ({}, {}),
+            ({"type": "list"}, {"type": "list"}),
+            ({"variablesReference": 7}, {"variables_reference": 7}),
+            ({"variablesReference": 0}, {"variables_reference": 0}),
+            ({"type": None, "variablesReference": True}, {}),
+            ({"variablesReference": -1}, {}),
+        ],
+    )
+    def test_optional_metadata(self, session: DebugSession, dap: MagicMock, metadata, expected) -> None:
+        dap.evaluate.return_value = {"body": {"result": "value", **metadata}}
+        assert session.evaluate_expression("f()", 2) == {"result": "value", **expected}
+        dap.evaluate.assert_called_once_with("f()", 2)
+
+    def test_watches_keep_string_results_and_errors(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.evaluate.side_effect = [{"body": {"result": "[1]", "type": "list", "variablesReference": 7}}, RuntimeError("missing")]
+        session.add_watch("items")
+        session.add_watch("x")
+        assert session.evaluate_watches(2) == [
+            {"expression": "items", "result": "[1]"},
+            {"expression": "x", "result": "<error: missing>"},
+        ]
+        assert dap.evaluate.call_args_list == [call("items", 2), call("x", 2)]
+
+
 class TestBreakpointFilePaths:
     def test_relative_file_is_taken_from_the_session_cwd(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         helpers = str(project / "helpers.py")

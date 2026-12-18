@@ -506,8 +506,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Evaluate a Python expression in the debug frame context.
 
-        Useful for inspecting variables, checking page state, or running
-        arbitrary Python code in the debuggee's stack frame.
+        Runs code in the target. Read data.result for the display string
+        or evaluation error. The debugger may also supply data.type and
+        data.variables_reference. Pass a positive reference to get_variables
+        at this stop to inspect children without repeating the expression.
+        Zero means there are no children.
         """
         return await service.evaluate(
             manager=mgr,
@@ -748,9 +751,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Get variables within a scope or compound variable.
 
-        Pass a variablesReference from get_scopes to list variables in that
-        scope, or from a previous get_variables call to drill into nested
-        objects (dicts, lists, object attributes).
+        Pass a positive data.variables_reference from evaluate_expression
+        or a variablesReference from get_scopes or a previous get_variables
+        call. Use references from the current pause only.
         """
         return await service.get_variables(
             manager=mgr,

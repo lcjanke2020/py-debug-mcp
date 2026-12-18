@@ -314,6 +314,7 @@ A normal debugging session looks like this:
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
    - On `"timeout"`, check `get_status`. Each stop is reported once. If a zero-timeout check overlapped another debugger call, retry after that call finishes. If the program is running, wait again or interrupt it with `pause`.
 4. **Inspect state** with `get_stack_trace`, `get_threads`, `get_scopes`, `get_variables`, `evaluate_expression`, and watch tools. Logpoint messages appear in `get_status` under `debugger_output` (last 2000 characters), not in program `stdout`.
+   - Read `evaluate_expression`'s display string or error in `data.result` and the optional `data.type`. To inspect a result without repeating the expression, pass a positive `data.variables_reference` to `get_variables`. Follow each child's positive `variablesReference` the same way. Skip missing or zero references and refresh them at each stop.
    - To change a variable, use `set_variable` with its exact name and a reference from this stop. Check `data.body.value` on success. A failed expression may have side effects, so inspect the state before retrying.
 5. **Drive execution** with `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `pause`, or `goto`:
    - Resume, step, and `goto` require a paused program (they return an error if the program is running or has exited).

@@ -1,5 +1,20 @@
 # Design decisions
 
+## 2026-12-18 · Expand evaluation results through the existing variable references
+
+Return the debugger's reference as `data.variables_reference`, matching the
+`get_variables` argument. A second evaluation could repeat a side effect.
+Track the value and its children with the frame's thread and check reads
+against the same references used for writes. This also works across client
+reconnects. The debugger can reuse a number at a later stop, so callers
+must refresh references whenever the thread moves.
+
+Existing clients sometimes read Locals through its previous number when
+the same frame stops again. For a known scope on a current frame, ask the
+debugger to confirm the number before allowing that read. This can cost
+one extra `scopes` request. Evaluated values and their children always
+expire when the thread resumes.
+
 ## 2026-12-18 · Which threads resumed
 
 When a `continued` event omits `allThreadsContinued`, retire stops,

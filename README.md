@@ -344,6 +344,23 @@ except ValueError:
 2. Call `wait_for_stopped`. The handler presents the original failure in `fail` on line 5. Pass the returned `thread_id` to `get_exception_info`. Expect `ValueError`, `caught me` and break mode `unhandled` because the handler presents the caught exception as uncaught.
 3. Use the stop's `frame_id` with `get_scopes`, then pass the Locals scope's `variablesReference` to `get_variables` to see `value = 42`. These frames have already unwound. Use `continue_execution` to return to the handler. The next wait reports exit code 0.
 
+### Expanding an evaluated value
+
+Suppose the program has just assigned `items = [[1, 2], [3, 4]]`. Calling `items.pop()` again would remove the other list. Use the reference from the first call to inspect the list it returned.
+
+```python
+value = evaluate_expression(session_id=session, frame_id=frame, expression="items.pop()")["data"]
+# value["result"] is "[3, 4]" and value["type"] is "list".
+ref = value.get("variables_reference", 0)
+if ref > 0:
+    children = get_variables(session_id=session, variables_reference=ref)["data"]["body"]["variables"]
+    # Entries named "0" and "1" have values "3" and "4". One list remains in items.
+```
+
+`data.result` is the display string, including `<error: ...>` on evaluation failure. The debugger can omit `data.type` or `data.variables_reference`. Zero means there are no children. To go deeper, pass a child's positive `variablesReference` to `get_variables`.
+
+Use references while the same thread is paused. Get fresh ones after a resume, step or jump. Expressions can change the program even if they fail.
+
 ### Changing a variable
 
 Use `get_scopes` and `get_variables` at the current stop. Pass `set_variable` the scope or container's `variables_reference`, the exact name of an existing variable and a Python expression for the new value. For example, `name="rate", value="rate + 2"` adds two to the current rate. A misspelled local or a value such as `"rate +"` fails the call. A valid assignment can leave the value unchanged.

@@ -716,14 +716,24 @@ class DebugSession:
         return self._resume(lambda dap: dap.step_out(thread_id), step=True)
 
     def evaluate(self, expression: str, frame_id: int) -> str:
-        """Evaluate a Python expression in the debug frame context."""
+        """Keep the string interface used by watches and Python callers."""
+        return self.evaluate_expression(expression, frame_id)["result"]
+
+    def evaluate_expression(self, expression: str, frame_id: int) -> dict[str, Any]:
+        """Return the display text and optional metadata from a single evaluation."""
         dap = self._require_dap()
         with self._dap_lock:
             try:
-                result = dap.evaluate(expression, frame_id)
-                return str(result["body"]["result"])
+                body = dap.evaluate(expression, frame_id)["body"]
+                data: dict[str, Any] = {"result": str(body["result"])}
             except (RuntimeError, ConnectionError, TimeoutError, KeyError) as e:
-                return f"<error: {e}>"
+                return {"result": f"<error: {e}>"}
+            if isinstance(body.get("type"), str):
+                data["type"] = body["type"]
+            reference = body.get("variablesReference")
+            if type(reference) is int and reference >= 0:
+                data["variables_reference"] = reference
+            return data
 
     def get_threads(self) -> dict[str, Any]:
         """Get the list of active threads."""
