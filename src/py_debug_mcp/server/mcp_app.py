@@ -184,8 +184,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         and sets breakpoints at the specified line numbers.  Returns a
         session_id for use with all other tools, and under `data` the
         same `breakpoints` and `results` that `add_breakpoints` returns,
-        so a breakpoint that debugpy moved or could not verify is visible
-        at once.
+        including `breakpoint_id` when available. Match these IDs with
+        `hit_breakpoint_ids` on a stop.
 
         **Three calling styles are supported:**
 
@@ -306,9 +306,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         "partial" or "disconnected".
 
         Only "stopped" includes reason, file, line, function, thread_id,
-        frame_id and primary_frame_id as in wait_for_stopped. Reading
-        status leaves any pending stop available. It does not evaluate
-        watches or disable Playwright timeouts.
+        frame_id and primary_frame_id as in wait_for_stopped. It also
+        includes hit_breakpoint_ids, exception_text and exception_description
+        when available. Each exception field is at most 2,000 characters.
+        Reading status leaves any pending stop available.
+        It does not evaluate watches or disable Playwright timeouts.
 
         "busy" means another operation is in progress. Retry get_status.
         "partial" means only some threads resumed. "disconnected" means
@@ -343,7 +345,17 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
           and the other frame tools.  `primary_frame_id` is the frame in
           the session's primary file; it equals `frame_id` unless
           execution stopped in another file, and is the one to pass to
-          `get_page_state`.
+          `get_page_state`. Match `hit_breakpoint_ids` to the
+          `breakpoint_id` values in effect when execution stopped.
+          A queued stop keeps its original IDs across edits. If IDs
+          are missing or no longer match, compare `file` and `line`
+          with the results' `file` and `bound_line`. When several lines
+          bind to one location, debugpy can omit the IDs and the exact
+          request may be ambiguous.
+          For exceptions, `exception_text` and `exception_description`
+          usually give the type and message. An empty message can appear
+          as `exception: no description`. Each field is limited to 2,000
+          characters including a notice with the original length if cut.
         - `"exited"`: the program has ended.  `return_code` is its exit
           code, or null if the process had not finished yet; `get_status`
           has the output.  Every later call returns this at once.
@@ -572,7 +584,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
           file path.
         - results: debugpy's answer for each line of the file that was
           changed: `file`, `line` (as requested), `verified`, `bound_line`
-          (where debugpy placed the breakpoint) and sometimes `message`.
+          (where debugpy placed the breakpoint) and optional `message`
+          and `breakpoint_id`. ID 0 is valid. Refresh IDs for the whole
+          file after each edit, even for lines that stayed in place.
           debugpy moves a breakpoint on a blank or comment line to code
           nearby, so check `bound_line`.  `verified: false` means the
           breakpoint will not stop anything, for example because the file
@@ -627,6 +641,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         Removes the given lines from existing breakpoints and updates debugpy.
         Returns `breakpoints` and `results` as `add_breakpoints` does;
         `results` covers the lines that remain in the changed file.
+        Use their new `breakpoint_id` values for subsequent stops.
 
         Optional file parameter:
         - file: Path to the source file. Defaults to the session's primary
@@ -641,15 +656,19 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         )
 
     @mcp.tool()
-    async def list_breakpoints(session_id: str) -> dict[str, Any]:
+    async def list_breakpoints(session_id: str, include_results: bool = False) -> dict[str, Any]:
         """List all current breakpoints for an active debug session.
 
-        Returns the line numbers where breakpoints are currently set,
-        keyed by absolute file path.
+        `data.breakpoints` lists requested lines by absolute file path.
+        Pass `include_results=True` after reconnecting to recover the
+        latest `data.results` for all files, including `breakpoint_id`
+        when available. This leaves hit counts unchanged. Edits made
+        during a pause can replace the IDs that triggered that stop.
         """
         return await service.list_breakpoints(
             manager=mgr,
             session_id=session_id,
+            include_results=include_results,
         )
 
     # -----------------------------------------------------------------

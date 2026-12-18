@@ -17,6 +17,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
+from unittest.mock import ANY
 
 import pytest
 from mcp import ClientSession
@@ -189,7 +190,7 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
     test_lines = sorted([*station_lines, call_line])
 
     def verified(file: str, lines: list[int]) -> list[dict[str, Any]]:
-        return [{"file": file, "line": line, "verified": True, "bound_line": line} for line in lines]
+        return [{"file": file, "line": line, "verified": True, "bound_line": line, "breakpoint_id": ANY} for line in lines]
 
     # The answer to each `add_breakpoints` call of station 6.  Each sets the
     # loop line again with another option, and debugpy answers for every line of the file.
@@ -246,7 +247,7 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         if stop["status"] != "stopped":
             # pytest ends its report with a line that says how long the run took.
             pytest.fail(f"the demo did not reach station 1: {stop}\n{(await debugger.status_after_exit(' in ')).get('stdout')}")
-        assert stop == {
+        expected = {
             "status": "stopped",
             "reason": "breakpoint",
             "thread_id": stop["thread_id"],
@@ -256,6 +257,9 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
             "line": at["STATION_1"],
             "function": TEST_FUNCTION,
         }
+        if "hit_breakpoint_ids" in stop:
+            expected["hit_breakpoint_ids"] = [created["data"]["results"][0]["breakpoint_id"]]
+        assert stop == expected
         assert _where(stop) == _stop("breakpoint", TEST, at["STATION_1"], TEST_FUNCTION)
         thread_id = stop["thread_id"]
         threads = (await debugger.call("get_threads"))["body"]["threads"]
@@ -394,6 +398,8 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         # caller that it reaches.  Zero comes before the negative value.
         stop = await debugger.resume()
         assert _function(stop) == ("stopped", "exception", HELPERS, "risky_operation")
+        assert stop["exception_text"].endswith("CustomError")
+        assert stop["exception_description"] == "Zero value triggers custom error"
         assert await debugger.evaluate("value") == "0"
         # The exception is not among the local variables.  The debugger has it
         # under a name of its own, as type, value and traceback.
@@ -406,14 +412,19 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert _function(stop) == ("stopped", "exception", TEST, TEST_FUNCTION)
         assert await debugger.evaluate("test_value") == "0"
         assert await debugger.evaluate("__exception__[1]") == "CustomError('Zero value triggers custom error')"
-        assert _where(await debugger.resume()) == _stop("exception", HELPERS, in_helpers["RISKY_RAISE"], "risky_operation")
+        stop = await debugger.resume()
+        assert _where(stop) == _stop("exception", HELPERS, in_helpers["RISKY_RAISE"], "risky_operation")
+        assert (stop["exception_text"], stop["exception_description"]) == ("ValueError", "Negative value not allowed: -3")
         assert await debugger.evaluate("value") == "-3"
         assert await debugger.evaluate("__exception__[1]") == "ValueError('Negative value not allowed: -3')"
         stop = await debugger.resume()
         assert _function(stop) == ("stopped", "exception", TEST, TEST_FUNCTION)
         assert await debugger.evaluate("test_value") == "-3"
         await debugger.call("set_exception_breakpoints", filters=[])
-        assert _where(await debugger.resume()) == _stop("breakpoint", TEST, at["STATION_7"], TEST_FUNCTION)
+        stop = await debugger.resume()
+        assert _where(stop) == _stop("breakpoint", TEST, at["STATION_7"], TEST_FUNCTION)
+        assert "exception_text" not in stop
+        assert "exception_description" not in stop
         assert await debugger.evaluate("[entry['error'] is not None for entry in error_log]") == "[False, True, True, False]"
 
         # Station 8: watch values arrive with the stop.

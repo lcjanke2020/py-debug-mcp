@@ -720,23 +720,25 @@ class TestRemoveBreakpointsTool:
 
 class TestListBreakpointsTool:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("options", [{}, {"include_results": True}], ids=["default", "with-results"])
     async def test_list_breakpoints_success(
         self,
         mock_manager: MagicMock,
         mock_session: MagicMock,
+        options: dict[str, bool],
     ) -> None:
         mock_manager.get_session.return_value = mock_session
-        mock_session.list_breakpoints.return_value = {"/path/to/test.py": [5, 10, 15]}
+        snapshot: dict[str, object] = {"breakpoints": {"/path/to/test.py": [5]}}
+        if options.get("include_results"):
+            snapshot["results"] = [{"file": "/path/to/test.py", "line": 5, "verified": True, "bound_line": 5, "breakpoint_id": 0}]
+        mock_session.breakpoint_snapshot.return_value = snapshot
 
         server = create_mcp_server(manager=mock_manager)
         async with create_connected_server_and_client_session(server) as client:
-            result = await client.call_tool(
-                "list_breakpoints",
-                {"session_id": "abc123"},
-            )
+            result = await client.call_tool("list_breakpoints", {"session_id": "abc123", **options})
             data = _parse_tool_result(result)
-            assert data["ok"] is True
-            assert data["data"]["breakpoints"] == {"/path/to/test.py": [5, 10, 15]}
+            mock_session.breakpoint_snapshot.assert_called_once_with(include_results=options.get("include_results", False))
+            assert data == {"ok": True, "data": snapshot}
 
 
 # ---------------------------------------------------------------------------

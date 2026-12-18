@@ -157,6 +157,30 @@ class TestBreakpointResults:
             "results": [{"file": app, "line": 8, "verified": True, "bound_line": 8}],
         }
 
+    def test_edits_refresh_ids_only_for_the_changed_file(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        dap.set_breakpoints.side_effect = [
+            {"body": {"breakpoints": [{"verified": True, "line": 6, "id": 0}]}},
+            {"body": {"breakpoints": [{"verified": True, "line": 3, "id": 1}, {"verified": True, "line": 9, "id": 2}]}},
+            TimeoutError,
+            {"body": {"breakpoints": [{"verified": True, "line": 3, "id": 4}]}},
+            {"body": {"breakpoints": []}},
+            {"body": {"breakpoints": [{"verified": True, "line": 3}]}},
+        ]
+        helper = session.add_breakpoints([7], file="helper.py")["results"]
+        assert helper == [{"file": str(project / "helper.py"), "line": 7, "verified": True, "bound_line": 6, "breakpoint_id": 0}]
+        added = session.add_breakpoints([9])["results"]
+        assert [result["breakpoint_id"] for result in added] == [1, 2]
+        with pytest.raises(TimeoutError):
+            session.remove_breakpoints([9])
+        assert session.breakpoint_snapshot(include_results=True)["results"] == added + helper
+
+        remaining = session.remove_breakpoints([9])["results"]
+        assert remaining[0]["breakpoint_id"] == 4
+        assert session.breakpoint_snapshot(include_results=True)["results"] == remaining + helper
+        session.remove_breakpoints([7], file="helper.py")
+        session.add_breakpoints([3])
+        assert session.breakpoint_snapshot(include_results=True) == session.startup_breakpoints()
+
 
 class TestBreakpointTables:
     """What the session remembers must match what debugpy was last told."""
@@ -322,6 +346,57 @@ class TestGoto:
 
 
 class TestStatus:
+    def test_exception_summary_limits_include_escapes_and_the_truncation_notice(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
+        event = _stopped_event("exception")
+        event["body"].update(text="é" * 2000, description="x" * 200_000)
+        dap.current_stop = dap.wait_for_any_event.return_value = event
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(2, "main", 3, project / "app.py")]}}
+
+        for stop in (session.get_status(), session.wait_for_stopped(timeout=0)):
+            assert stop["exception_text"] == "é" * 2000
+            message = stop["exception_description"]
+            assert len(message) == 2000
+            assert message.startswith("x" * 1900)
+            assert message.endswith("… [truncated from 200000 characters]")
+
+        # A short input can exceed the limit after escaping lone surrogates.
+        # Only 327 complete escapes fit alongside the notice.
+        event["body"]["text"] = "\udcff" * 400
+        assert session.get_status()["exception_text"] == r"\udcff" * 327 + "… [truncated from 400 characters]"
+
+        # Two characters remain. Keep a literal backslash and u, but never
+        # the first two characters of a generated escape.
+        event["body"].update(text="a" * 1964 + "\ud800" + "z" * 5000, description="a" * 1964 + r"\u" + "z" * 4999)
+        stop = session.wait_for_stopped(timeout=0)
+        notice = "… [truncated from 6965 characters]"
+        assert stop["exception_text"] == "a" * 1964 + notice
+        assert stop["exception_description"] == "a" * 1964 + r"\u" + notice
+
+    @pytest.mark.parametrize(
+        ("reason", "fields", "expected"),
+        [
+            ("breakpoint", {"hitBreakpointIds": [0, 8], "text": "other", "description": "moved"}, {"hit_breakpoint_ids": [0, 8]}),
+            ("breakpoint", {"hitBreakpointIds": []}, {"hit_breakpoint_ids": []}),
+            ("exception", {"text": "KeyError"}, {"exception_text": "KeyError"}),
+            ("exception", {"text": "Bad\ud800Name"}, {"exception_text": r"Bad\ud800Name"}),
+            ("exception", {"description": ""}, {"exception_description": ""}),
+            ("exception", {}, {}),
+        ],
+    )
+    def test_optional_stop_fields_come_from_the_event(self, session: DebugSession, dap: MagicMock, project: Path, reason, fields, expected) -> None:
+        event = _stopped_event(reason)
+        event["body"].update(fields)
+        dap.current_stop = dap.wait_for_any_event.return_value = event
+        dap.stack_trace.return_value = {"body": {"stackFrames": [_frame(2, "main", 3, project / "app.py")]}}
+
+        dap.reset_mock()
+        status = session.get_status()
+        # No event collection, expression evaluation or exceptionInfo request.
+        assert dap.method_calls == [call.poll(), call.stack_trace(1), call.poll(), call.output()]
+        for stop in (status, session.wait_for_stopped(timeout=0), session.get_status()):
+            assert stop["reason"] == reason
+            assert {key: stop[key] for key in ("exception_text", "exception_description", "hit_breakpoint_ids") if key in stop} == expected
+
     def test_only_status_reads_the_stack_and_neither_call_evaluates_code(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         dap.execution_state = "stopped"
         dap.current_stop = _stopped_event()

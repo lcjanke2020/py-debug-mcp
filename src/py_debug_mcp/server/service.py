@@ -149,7 +149,8 @@ async def wait_for_stopped(
 
     The data field always has a ``status``: ``"stopped"`` (with
     ``reason``, ``thread_id``, ``frame_id``, ``primary_frame_id``,
-    ``file``, ``line`` and ``function``), ``"exited"`` (with
+    ``file``, ``line``, ``function`` and optional breakpoint IDs or
+    exception details), ``"exited"`` (with
     ``return_code``) or ``"timeout"``.  See
     `DebugSession.wait_for_stopped`.
 
@@ -346,11 +347,12 @@ async def remove_breakpoints(
 async def list_breakpoints(
     manager: SessionManager,
     session_id: str,
+    *,
+    include_results: bool = False,
 ) -> dict[str, Any]:
-    """List all current breakpoints for a session, keyed by file path."""
+    """List requested lines and optionally the latest debugger answers for all files."""
     session = _require_session(manager, session_id)
-    breakpoints = session.list_breakpoints()
-    return {"ok": True, "data": {"breakpoints": breakpoints}}
+    return {"ok": True, "data": session.breakpoint_snapshot(include_results=include_results)}
 
 
 # ---------------------------------------------------------------------------

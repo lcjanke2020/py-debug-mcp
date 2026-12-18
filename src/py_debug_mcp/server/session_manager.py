@@ -51,6 +51,8 @@ EXIT_CODE_WAIT = 5.0
 # `terminated` when the program ends.
 _STOP_EVENT = "stopped"
 _END_EVENTS = ("terminated", "exited")
+# Maximum characters per exception field, including any truncation notice.
+_EXCEPTION_SUMMARY_LIMIT = 2000
 # debugpy sends this event after it has set the program running again.
 _RESUMED_EVENT = "continued"
 # How long a resume request waits for that event after its response.
@@ -150,6 +152,29 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
+def _exception_summary(value: str) -> str:
+    """Keep each stop readable even for a large message or a filename with lone surrogates."""
+    # Slice before encoding so repeated status calls never copy the entire
+    # message. Escaping surrogates can expand even a short input.
+    prefix = value[:_EXCEPTION_SUMMARY_LIMIT]
+    text = prefix.encode("utf-8", "backslashreplace").decode("utf-8")
+    if len(value) <= _EXCEPTION_SUMMARY_LIMIT and len(text) <= _EXCEPTION_SUMMARY_LIMIT:
+        return text
+    notice = f"… [truncated from {len(value)} characters]"
+    limit = _EXCEPTION_SUMMARY_LIMIT - len(notice)
+    if len(text) != len(prefix):
+        # Count from the source so generated \uXXXX escapes stay whole and
+        # literal backslashes in the message are left alone.
+        used = 0
+        for char in prefix:
+            width = 6 if "\ud800" <= char <= "\udfff" else 1
+            if used + width > limit:
+                break
+            used += width
+        limit = used
+    return text[:limit] + notice
+
+
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
     """Pair each requested breakpoint line with debugpy's answer for it.
 
@@ -159,8 +184,8 @@ def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, An
     does not exist); the caller cannot know either without the answer.
 
     Each result has ``file``, ``line`` (as requested), ``verified``,
-    ``bound_line`` (where debugpy placed it) and, when debugpy gave one,
-    ``message``.
+    ``bound_line`` (where debugpy placed it) and, when supplied,
+    ``breakpoint_id`` and ``message``.
     """
     answers = response.get("body", {}).get("breakpoints", [])
     results: list[dict[str, Any]] = []
@@ -172,6 +197,8 @@ def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, An
             "verified": bool(answer.get("verified", False)),
             "bound_line": answer.get("line"),
         }
+        if answer.get("id") is not None:
+            result["breakpoint_id"] = answer["id"]
         if answer.get("message"):
             result["message"] = answer["message"]
         results.append(result)
@@ -211,7 +238,8 @@ class DebugSession:
         assert config.primary_file is not None  # Guaranteed by LaunchConfig validation/normalization.
         self.test_file = config.primary_file
         self._breakpoints_by_file: dict[str, list[int]] = {}
-        # debugpy's answers for the breakpoints sent during startup.
+        # Keep adapter IDs in the live answers, separate from saved requests.
+        self._results_by_file: dict[str, list[dict[str, Any]]] = {}
         self._startup_breakpoint_results: list[dict[str, Any]] = []
 
         self.proc: LaunchProcess | None = None
@@ -244,7 +272,7 @@ class DebugSession:
         # The startup answer must stay stable if a second client edits the session.
         self._startup_lines = self._breakpoints_by_file.copy()
         self._startup_config = breakpoint_config
-        # Guards the two breakpoint tables. `list_breakpoints` reads them
+        # Readers can inspect lines and their matching answers together
         # without waiting behind a DAP request.
         self._breakpoint_table_lock = threading.Lock()
         # Watch expressions list
@@ -375,7 +403,9 @@ class DebugSession:
         self._check_restore_paths()
         for file_path, lines in self._breakpoints_by_file.items():
             response = dap.set_breakpoints(file_path, lines, breakpoint_options=self._options_by_file.get(file_path) or None)
-            self._startup_breakpoint_results += _breakpoint_results(file_path, lines, response)
+            results = _breakpoint_results(file_path, lines, response)
+            self._results_by_file[file_path] = results
+            self._startup_breakpoint_results.extend(results)
         if self._exception_filters is not None:
             dap.set_exception_breakpoints(self._exception_filters)
         self._check_restore_paths()
@@ -448,6 +478,8 @@ class DebugSession:
           inspection (see `_primary_frame_id`); the two are equal when
           the stop is in the primary file.  ``reason`` is debugpy's own:
           ``breakpoint``, ``step``, ``exception``, ``pause``...
+          The event may also supply ``hit_breakpoint_ids`` or, for an
+          exception, ``exception_text`` and ``exception_description``.
         - ``{"status": "exited", "return_code": ...}`` when the program
           has ended.  ``return_code`` is None if the process has not
           finished by the time this returns.
@@ -526,14 +558,15 @@ class DebugSession:
     def _describe_stop(self, event: dict[str, Any]) -> dict[str, Any]:
         """Describe a pause without evaluating anything in the program."""
         dap = self._require_dap()
-        thread_id: int = event["body"]["threadId"]
+        body = event["body"]
+        thread_id: int = body["threadId"]
         frames = dap.stack_trace(thread_id)["body"]["stackFrames"]
         top = frames[0]
         primary_frame_id = self._primary_frame_id(frames)
 
-        return {
+        stop: dict[str, Any] = {
             "status": "stopped",
-            "reason": event["body"].get("reason"),
+            "reason": body.get("reason"),
             "thread_id": thread_id,
             "frame_id": int(top["id"]),
             "primary_frame_id": primary_frame_id,
@@ -541,6 +574,14 @@ class DebugSession:
             "line": top.get("line"),
             "function": top.get("name"),
         }
+        if isinstance(body.get("hitBreakpointIds"), list):
+            stop["hit_breakpoint_ids"] = list(body["hitBreakpointIds"])
+        if stop["reason"] == "exception":
+            if isinstance(body.get("text"), str):
+                stop["exception_text"] = _exception_summary(body["text"])
+            if isinstance(body.get("description"), str):
+                stop["exception_description"] = _exception_summary(body["description"])
+        return stop
 
     def _return_code_after_end(self) -> int | None:
         """Return the exit code of the launched process once the program has ended.
@@ -745,7 +786,6 @@ class DebugSession:
 
         *file* defaults to the session's primary file.
         """
-        dap = self._require_dap()
         with self._dap_lock:
             target_file = self._breakpoint_file(file)
             existing = self._breakpoints_by_file.get(target_file, [])
@@ -757,19 +797,8 @@ class DebugSession:
                     raise ValueError(
                         f"Breakpoint options provided for lines without breakpoints in {target_file}: {unknown_option_lines}",
                     )
-            # Both tables change only after debugpy has accepted the
-            # request, so a failed request leaves them as they were.
             file_options = {**self._options_by_file.get(target_file, {}), **(options or {})}
-            response = dap.set_breakpoints(
-                target_file,
-                merged,
-                breakpoint_options=file_options or None,
-            )
-            self._store_breakpoints(target_file, merged, file_options)
-            return {
-                "breakpoints": self.list_breakpoints(),
-                "results": _breakpoint_results(target_file, merged, response),
-            }
+            return self._replace_breakpoints(target_file, merged, file_options)
 
     def remove_breakpoints(self, lines: list[int], file: str | None = None) -> dict[str, Any]:
         """Remove breakpoint lines and re-send to debugpy.
@@ -779,40 +808,44 @@ class DebugSession:
 
         *file* defaults to the session's primary file.
         """
-        dap = self._require_dap()
         with self._dap_lock:
             target_file = self._breakpoint_file(file)
             existing = self._breakpoints_by_file.get(target_file, [])
             remaining = sorted(set(existing) - set(lines))
             file_options = {ln: opts for ln, opts in self._options_by_file.get(target_file, {}).items() if ln in remaining}
-            response = dap.set_breakpoints(
-                target_file,
-                remaining,
-                breakpoint_options=file_options or None,
-            )
-            self._store_breakpoints(target_file, remaining, file_options)
-            return {
-                "breakpoints": self.list_breakpoints(),
-                "results": _breakpoint_results(target_file, remaining, response),
-            }
+            return self._replace_breakpoints(target_file, remaining, file_options)
 
-    def _store_breakpoints(self, file_path: str, lines: list[int], options: dict[int, dict[str, str]]) -> None:
-        """Record the breakpoints of one file, or forget the file when *lines* is empty."""
+    def _replace_breakpoints(self, file_path: str, lines: list[int], options: dict[int, dict[str, str]]) -> dict[str, Any]:
+        """Under the DAP lock, replace one file's requests and answers together."""
+        response = self._require_dap().set_breakpoints(file_path, lines, breakpoint_options=options or None)
+        # Even unchanged lines can get new IDs. Publish the whole answer
+        # only after the debugger accepts the edit.
+        results = _breakpoint_results(file_path, lines, response)
         with self._breakpoint_table_lock:
             if lines:
                 self._breakpoints_by_file[file_path] = lines
+                self._results_by_file[file_path] = results
             else:
                 self._breakpoints_by_file.pop(file_path, None)
+                self._results_by_file.pop(file_path, None)
             if lines and options:
                 self._options_by_file[file_path] = options
             else:
                 self._options_by_file.pop(file_path, None)
         self._save_changes()
+        return {"breakpoints": self.list_breakpoints(), "results": [dict(result) for result in results]}
 
     def list_breakpoints(self) -> dict[str, list[int]]:
         """Return all current breakpoints, as requested lines keyed by absolute file path."""
+        return self.breakpoint_snapshot()["breakpoints"]
+
+    def breakpoint_snapshot(self, *, include_results: bool = False) -> dict[str, Any]:
+        """Read the current requests and optionally their latest bindings without resetting hit counts."""
         with self._breakpoint_table_lock:
-            return {path: list(lines) for path, lines in self._breakpoints_by_file.items()}
+            data: dict[str, Any] = {"breakpoints": {path: list(lines) for path, lines in self._breakpoints_by_file.items()}}
+            if include_results:
+                data["results"] = [dict(result) for results in self._results_by_file.values() for result in results]
+            return data
 
     def startup_breakpoints(self) -> dict[str, Any]:
         """Return the breakpoints set while the session started, with debugpy's answers.

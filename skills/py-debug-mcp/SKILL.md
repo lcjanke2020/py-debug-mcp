@@ -303,6 +303,9 @@ A normal debugging session looks like this:
 2. **Create a session** with `create_session` (pick the right launch mode from [Launch Modes](#launch-modes)). Check `data.results` to confirm each requested breakpoint has `verified: true` and note its `bound_line` (debugpy moves breakpoints on blank or comment lines to nearby executable code).
 3. **Wait for a stop** with `wait_for_stopped`. `data.status` is always one of `"stopped"`, `"exited"`, or `"timeout"`:
    - On `"stopped"`, `frame_id` is the frame where execution paused and `primary_frame_id` is the frame in the session's primary file.
+   - Match `hit_breakpoint_ids` to `breakpoint_id` in the results in effect when execution stopped. Zero is valid. A queued stop keeps its original IDs. Refresh IDs for future stops after each edit. After reconnecting, `list_breakpoints(session_id, include_results=True)` returns only the current results.
+   - If IDs are missing or no longer match, compare the stop's `file` and `line` with the results' `file` and `bound_line`. When multiple requests bind to one line, debugpy can omit hit IDs. The location alone cannot tell you which request fired.
+   - On an exception, check `exception_text` and `exception_description` for the type and message. Both are optional, limited to 2,000 characters each and also available from `get_status` while paused. The debugger can report `exception: no description` for an empty message.
    - Pass `frame_id` to `get_scopes`, `evaluate_expression`, and `evaluate_watches` to inspect the stopped frame.
    - If the debuggee is a Playwright test with a `page` object in scope, pass `primary_frame_id` to `get_page_state` (for non-Playwright targets it returns `available: false`).
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.

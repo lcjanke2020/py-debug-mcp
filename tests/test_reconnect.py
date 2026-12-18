@@ -153,6 +153,16 @@ async def _read_pause(client: ClientSession, session_id: str, frame_id: int) -> 
     return int(await evaluate("os.getpid()")), await evaluate("answer"), breakpoints["data"]["breakpoints"]
 
 
+async def _paused_status(client: ClientSession, session_id: str) -> dict[str, Any]:
+    """Observe a pause within the caller's timeout, leaving the event queued."""
+    while True:
+        status = (await _call(client, "get_status", session_id=session_id))["data"]
+        if status["status"] != "running":
+            assert status["status"] == "stopped"
+            return status
+        await asyncio.sleep(0.05)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("collected", [False, True])
 async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, collected, forwarding_runner) -> None:
@@ -176,11 +186,7 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
         if collected:
             stop = (await _call(first, "wait_for_stopped", session_id=original, timeout=20))["data"]
         else:
-            # Observe the pause without taking the event from the queue.
-            stop = (await _call(first, "get_status", session_id=original))["data"]
-            while stop["status"] == "running":
-                await asyncio.sleep(0.05)
-                stop = (await _call(first, "get_status", session_id=original))["data"]
+            stop = await _paused_status(first, original)
         assert stop["status"] == "stopped"
         before = await _read_pause(first, original, stop["frame_id"])
         assert before[1:] == ("42", {str(script): [4]})
@@ -203,6 +209,11 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
         assert recovered["file"] == str(script)
         assert recovered["thread_id"] == stop["thread_id"]
         assert recovered["primary_frame_id"] == recovered["frame_id"]
+        bindings = (await _call(second, "list_breakpoints", session_id=session_id, include_results=True))["data"]
+        assert bindings == created["data"]
+        assert recovered.get("hit_breakpoint_ids") == stop.get("hit_breakpoint_ids")
+        if "hit_breakpoint_ids" in recovered:
+            assert recovered["hit_breakpoint_ids"] == [bindings["results"][0]["breakpoint_id"]]
         assert await _read_pause(second, session_id, recovered["frame_id"]) == before
         pending = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=0))["data"]
         if collected:
@@ -210,6 +221,7 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
         else:
             assert pending["status"] == "stopped"
             assert pending["frame_id"] == recovered["frame_id"]
+            assert pending.get("hit_breakpoint_ids") == recovered.get("hit_breakpoint_ids")
         assert (await _call(second, "get_status", session_id=session_id))["data"] == recovered
         await _call(second, "continue_execution", session_id=session_id, thread_id=recovered["thread_id"])
         assert (await _call(second, "wait_for_stopped", session_id=session_id, timeout=20))["data"] == {"status": "exited", "return_code": 0}
@@ -221,6 +233,50 @@ async def test_reconnect_before_or_after_collecting_a_stop(server, tmp_path, col
         assert finished == {**summary, "status": "exited"}
         await _call(second, "terminate_session", session_id=session_id)
         assert (await _call(second, "list_sessions", include_exited=True))["data"]["sessions"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [("caught me", "caught me"), ("bad-\udcff café 🐍", r"bad-\udcff café 🐍")],
+    ids=["plain", "surrogate"],
+)
+async def test_reconnect_to_an_exception_then_hit_an_edited_breakpoint(server, tmp_path, message, expected) -> None:
+    _, port = server
+    script = tmp_path / "app.py"
+    script.write_text(f"x = 1\ntry:\n    raise ValueError({message!a})\nexcept ValueError:\n    pass\nprint(x)\n", encoding="utf-8")
+    async with asyncio.timeout(60), _connect(port) as first:
+        created = await _call(first, "create_session", script=str(script), breakpoint_lines=[1], python_executable=sys.executable)
+        session_id = created["session_id"]
+        initial = await _paused_status(first, session_id)
+        await _call(first, "add_breakpoints", session_id=session_id, lines=[6])
+        edited = (await _call(first, "remove_breakpoints", session_id=session_id, lines=[1]))["data"]
+        # The queued stop still refers to the removed breakpoint.
+        queued = (await _call(first, "wait_for_stopped", session_id=session_id, timeout=0))["data"]
+        assert (queued["reason"], queued["line"]) == ("breakpoint", 1)
+        assert queued.get("hit_breakpoint_ids") == initial.get("hit_breakpoint_ids")
+        assert (await _paused_status(first, session_id)).get("hit_breakpoint_ids") == initial.get("hit_breakpoint_ids")
+        await _call(first, "set_exception_breakpoints", session_id=session_id, filters=["raised"])
+        await _call(first, "continue_execution", session_id=session_id, thread_id=initial["thread_id"])
+        before = await _paused_status(first, session_id)
+
+    async with asyncio.timeout(60), _connect(port) as second:
+        assert (await _call(second, "list_breakpoints", session_id=session_id, include_results=True))["data"] == edited
+        recovered = await _paused_status(second, session_id)
+        pending = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=0))["data"]
+        after = await _paused_status(second, session_id)
+        for stop in (before, recovered, pending, after):
+            assert (stop["reason"], stop["exception_text"], stop["exception_description"]) == ("exception", "ValueError", expected)
+            assert "hit_breakpoint_ids" not in stop
+        await _call(second, "continue_execution", session_id=session_id, thread_id=pending["thread_id"])
+        final = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        assert (final["reason"], final["line"]) == ("breakpoint", 6)
+        if "hit_breakpoint_ids" in initial:
+            assert final["hit_breakpoint_ids"] == [edited["results"][0]["breakpoint_id"]]
+        for stop in (final, await _paused_status(second, session_id)):
+            assert "exception_text" not in stop
+            assert "exception_description" not in stop
+        await _call(second, "terminate_session", session_id=session_id)
 
 
 @pytest.mark.asyncio

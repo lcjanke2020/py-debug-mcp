@@ -808,20 +808,22 @@ class TestRemoveBreakpoints:
 
 class TestListBreakpoints:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("options", [{}, {"include_results": True}], ids=["default", "with-results"])
     async def test_list_breakpoints_success(
         self,
         mock_manager: MagicMock,
         mock_session: MagicMock,
+        options: dict[str, bool],
     ) -> None:
         mock_manager.get_session.return_value = mock_session
-        mock_session.list_breakpoints.return_value = {"/path/to/test.py": [5, 10, 15]}
+        snapshot: dict[str, object] = {"breakpoints": {}}
+        if options.get("include_results"):
+            snapshot["results"] = []
+        mock_session.breakpoint_snapshot.return_value = snapshot
 
-        result = await list_breakpoints(
-            manager=mock_manager,
-            session_id="abc123",
-        )
-        assert result["ok"] is True
-        assert result["data"]["breakpoints"] == {"/path/to/test.py": [5, 10, 15]}
+        result = await list_breakpoints(manager=mock_manager, session_id="abc123", **options)
+        mock_session.breakpoint_snapshot.assert_called_once_with(include_results=options.get("include_results", False))
+        assert result == {"ok": True, "data": snapshot}
 
     @pytest.mark.asyncio
     async def test_list_breakpoints_session_not_found(

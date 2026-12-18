@@ -1,5 +1,14 @@
 # Design decisions
 
+## 2026-12-18 · Recover breakpoint IDs after a client reconnects
+
+`list_breakpoints(include_results=True)` reads the last answers for each
+file from the live session. Asking debugpy to set the breakpoints again
+can change their IDs and reset hit counts. Keeping the answers costs
+memory proportional to the number of breakpoints. An edit replaces that
+file's answers, so a client that needs to interpret an earlier stop
+must keep the results that were current when it happened.
+
 ## 2026-12-16 · Cancel pending launches when the server stops
 
 A launch worker owns its program until registration. If shutdown wins that
