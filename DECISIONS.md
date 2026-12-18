@@ -15,12 +15,13 @@ For steps, use the existing two-second confirmation window to honor a
 and retire all pre-step pauses unless single-thread stepping was requested.
 Keep any new stop that arrived during the request.
 
-One debugpy case needs special handling. It can acknowledge a step on
-a thread blocked in `join()` while the worker it needs is still paused.
-After the `debugpyWaitingForServer` handshake, if another thread's stop
-is unchanged and no confirmation arrives, keep that worker resumable.
-Otherwise the join can wait forever. This depends on debugpy reporting
-actual movement with a later `continued` event or a new stop.
+debugpy can acknowledge a step on a thread blocked in `join()` while its
+worker is still paused. Losing that pause can leave the join waiting
+forever. After the `debugpyWaitingForServer` handshake, keep the worker
+resumable if no confirmation arrives and its stop is unchanged. A delayed
+`pause` for that worker can change the reported reason without moving
+the frame. We rely on a `continued` event or any other new stop to signal
+movement.
 
 ## 2026-12-18 · Request exception details only for a live exception stop
 

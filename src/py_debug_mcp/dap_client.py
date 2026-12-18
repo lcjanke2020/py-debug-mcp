@@ -736,6 +736,21 @@ class DAPClient:
             raise RuntimeError(f"DAP {label} failed: {resp}")
         return resp
 
+    def _worker_still_paused(self, thread_id: int, previous: dict[str, Any] | None, pending: Collection[int]) -> bool:
+        """debugpy can acknowledge a step in join() while its worker remains paused."""
+        if not self._debugpy or previous is None or self.current_stop is None:
+            return False
+        worker = previous["body"].get("threadId")
+        if worker is None or worker == thread_id:
+            return False
+        # A delayed pause can replace current_stop without moving the worker.
+        # Check every new stop so a later pause cannot hide an actual step.
+        return all(
+            msg["body"].get("threadId") == worker and msg["body"].get("reason") == "pause"
+            for msg in self._event_queue
+            if msg.get("event") == _STOPPED_EVENT and id(msg) not in pending
+        )
+
     def _resume(self, command: str, arguments: dict[str, int]) -> dict[str, Any]:
         stepping = command in ("next", "stepIn", "stepOut")
         if stepping:
@@ -750,11 +765,7 @@ class DAPClient:
             with suppress(ConnectionError):
                 if self._step_confirmed(thread_id):
                     return resp
-            # debugpy acknowledges a step on a blocked thread before it
-            # moves. A worker stopped in another thread can still be the
-            # only way to release a join(). See DECISIONS.md.
-            pending_step = self._debugpy and previous is not None and self.current_stop is previous and previous["body"].get("threadId") != thread_id
-            all_threads = not (arguments.get("singleThread") or pending_step)
+            all_threads = not (arguments.get("singleThread") or self._worker_still_paused(thread_id, previous, pending))
         else:
             all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
         self._retire_variable_refs(thread_id, all_threads=all_threads)
@@ -763,20 +774,19 @@ class DAPClient:
         for tid, stop in exceptions.items():
             if (all_threads or tid == thread_id) and self._exception_stops.get(tid) is stop:
                 del self._exception_stops[tid]
-        if all_threads:
-            # A fresh stop can look identical to the one it replaced.
-            self._event_queue = deque(msg for msg in self._event_queue if id(msg) not in pending)
+        # A fresh stop can look identical to the one it replaced.
+        if not all_threads:
+            pending = {key: msg for key, msg in pending.items() if msg["body"].get("threadId") == thread_id}
+        self._event_queue = deque(msg for msg in self._event_queue if id(msg) not in pending)
         # Events already read during this request take precedence. A fast
         # step can even have stopped again on the very same line.
         if self.current_stop is not previous or self.execution_state != previous_state:
             return resp
         if all_threads or command == "continue":
             self._continued(thread_id, all_threads=all_threads)
-        else:
-            self._drop_thread_stops(thread_id)
-            if previous is not None and previous["body"].get("threadId") == thread_id:
-                self.current_stop = None
-                self.execution_state = "running"
+        elif previous is not None and previous["body"].get("threadId") == thread_id:
+            self.current_stop = None
+            self.execution_state = "running"
         return resp
 
     def continue_execution(self, thread_id: int) -> dict[str, Any]:
