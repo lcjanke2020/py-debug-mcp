@@ -18,7 +18,7 @@ from typing import Any, TYPE_CHECKING
 
 from dotenv import dotenv_values
 
-from py_debug_mcp.dap_client import DAPClient, EVALUATOR, RESUME_CONFIRM_WAIT
+from py_debug_mcp.dap_client import DAPClient, DEFAULT_FRAME_COUNT, EVALUATOR, RESUME_CONFIRM_WAIT
 from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error, merge_environment
 from py_debug_mcp.page_inspector import PageInspector
@@ -769,11 +769,11 @@ class DebugSession:
         with self._dap_lock:
             return dap.threads()
 
-    def get_stack_trace(self, thread_id: int) -> dict[str, Any]:
-        """Get the current stack trace for a thread."""
+    def get_stack_trace(self, thread_id: int, start_frame: int = 0, frame_count: int = DEFAULT_FRAME_COUNT) -> dict[str, Any]:
+        """Get one page of the current stack without changing the pause summary."""
         dap = self._require_dap()
         with self._dap_lock:
-            return dap.stack_trace(thread_id)
+            return dap.stack_trace(thread_id, start_frame, frame_count)
 
     # ------------------------------------------------------------------
     # Breakpoint management

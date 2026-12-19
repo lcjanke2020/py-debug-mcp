@@ -1218,3 +1218,20 @@ async def test_exception_type_modes(mock_manager, mock_session) -> None:
         result = await client.call_tool("set_exception_breakpoints", {**args, "exception_types": selected})
         assert _parse_tool_result(result) == {"ok": True, "data": {"success": True}}
         mock_session.set_exception_breakpoints.assert_called_once_with([], selected)
+
+
+@pytest.mark.asyncio
+async def test_stack_pages(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    data = {"body": {"stackFrames": [{"id": 42}], "totalFrames": 21}}
+    mock_session.get_stack_trace.return_value = data
+    args = {"session_id": "abc123", "thread_id": 1}
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        for page in ({"start_frame": -1}, {"frame_count": 0}, {"frame_count": True}, {"start_frame": 1.5}):
+            assert (await client.call_tool("get_stack_trace", {**args, **page})).isError
+        mock_session.get_stack_trace.assert_not_called()
+        await client.call_tool("get_stack_trace", args)
+        mock_session.get_stack_trace.assert_called_once_with(1, 0, 20)
+        result = await client.call_tool("get_stack_trace", {**args, "start_frame": 20, "frame_count": 5})
+        assert _parse_tool_result(result) == {"ok": True, "data": data}
+        mock_session.get_stack_trace.assert_called_with(1, 20, 5)

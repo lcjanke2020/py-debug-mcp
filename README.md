@@ -18,7 +18,7 @@ The server handles three responsibilities that every client would otherwise have
 
 1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
 2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
-3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 35 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 38 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
 
 ## Installation and Running
 
@@ -38,6 +38,8 @@ py-debug-mcp
 To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.4" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.4"`.
 
 ### From a local checkout
+
+Use this checkout to try the unreleased function breakpoints, targeted stepping, exception-type filters and stack pagination. The published 0.1.4 release has 35 tools.
 
 ```bash
 uv sync --dev
@@ -310,6 +312,26 @@ Call `wait_for_stopped` after every request that sets the program running again.
 
 On Python 3.12 and later, a jump can set unassigned local variables to `None` and trigger a `RuntimeWarning`. Before jumping, `goto` checks the paused frame and the program's warning filters. If the warning would raise an exception, the tool refuses the jump. At module or class scope, Python can hide temporary variables used by comprehensions. The tool also refuses a jump if one of those variables could trigger the exception. Use `get_status` to inspect the same pause, then step through the code.
 
+### Read a deep stack
+
+`get_stack_trace` starts at the top frame (index 0) and requests 20 frames by default. Pass a nonnegative integer for `start_frame` and a positive integer for `frame_count`. Invalid values fail before the request. Adapters without stack pagination support still accept the default call.
+
+```python
+start = 0
+while True:
+    page = get_stack_trace(session_id=session, thread_id=thread, start_frame=start, frame_count=20)["data"]["body"]
+    frames = page["stackFrames"]
+    if not frames:
+        break
+    for frame in frames:
+        print(frame["id"], frame["name"])
+    start += len(frames)
+    if "totalFrames" in page and start >= page["totalFrames"]:
+        break
+```
+
+Advance by the number of frames returned, even on a short page. If the adapter omits `totalFrames`, continue until an empty page. Use any returned `id` as the `frame_id` for `get_scopes` or `evaluate_expression` while the thread stays paused. Paging leaves the stop's `frame_id` and `primary_frame_id` unchanged. Start again at frame zero after the thread moves.
+
 ### Step into a particular call
 
 When paused on `result = first(n) + second(n)`, ask for the choices in the stopped frame. For example, if the list includes `second(n)`, use its ID to enter that call.
@@ -321,7 +343,7 @@ step_in(session_id=session, thread_id=stop["thread_id"], target_id=second["id"])
 stop = wait_for_stopped(session_id=session)["data"]
 ```
 
-The list can be empty or include calls on later lines. Each entry keeps the adapter's `id`, `label` and any source range. Use the top frame. When you list an older frame, debugpy can accept the target and stop on the return to that frame.
+The list can be empty or include calls on later lines. debugpy 1.8.22 on Python 3.14 can omit calls with keyword arguments. Each entry keeps the adapter's `id`, `label` and any source range. Use the top frame. When you list an older frame, debugpy can accept the target and stop on the return to that frame.
 
 Use only the latest list for the thread at this pause. A new lookup can reuse the same numbers, starting at zero. Refresh after any movement. If the adapter lacks support or rejects a target, the server reports an error. Check `get_status` before retrying. Omit `target_id` for ordinary stepping.
 
@@ -460,7 +482,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo for the debugger tools
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 38 tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target

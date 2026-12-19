@@ -13,6 +13,7 @@ import logging
 import threading
 from typing import Any, TYPE_CHECKING
 
+from py_debug_mcp.dap_client import DEFAULT_FRAME_COUNT
 from py_debug_mcp.server import breakpoint_store
 
 if TYPE_CHECKING:
@@ -203,10 +204,12 @@ async def get_stack_trace(
     manager: SessionManager,
     session_id: str,
     thread_id: int,
+    start_frame: int = 0,
+    frame_count: int = DEFAULT_FRAME_COUNT,
 ) -> dict[str, Any]:
     """Get the current stack trace for a specific thread."""
     session = _require_session(manager, session_id)
-    trace = await asyncio.to_thread(session.get_stack_trace, thread_id)
+    trace = await asyncio.to_thread(session.get_stack_trace, thread_id, start_frame, frame_count)
     return {"ok": True, "data": trace}
 
 

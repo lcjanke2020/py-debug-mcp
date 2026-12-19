@@ -210,6 +210,29 @@ class TestCredit:
         trace.submit({**EXPECTED, "frames": json.dumps(FRAMES)})
         assert score(trace).passed
 
+    @pytest.mark.parametrize(("start", "thread", "credit"), [(2, 1, OBSERVED), (1, 1, OBSERVED), (3, 1, NOT_OBSERVED), (2, 2, NOT_OBSERVED)])
+    def test_stack_pages_need_every_frame_of_the_same_thread(self, start, thread, credit):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.step_in()
+        trace.read_the_arguments()
+        frames = [(name, HELPER if i == 0 else PROGRAM) for i, name in enumerate(FRAMES)]
+        trace.stack(frames, start_frame=start, thread_id=thread)
+        trace.stack(frames, frame_count=2)
+        trace.submit(EXPECTED)
+        assert score(trace).answers["frames"] == credit
+
+    def test_the_start_of_a_later_page_is_not_the_top_frame(self):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.step_in()
+        trace.read_the_arguments()
+        trace.stack([("nested", HELPER), *((name, HELPER) for name in FRAMES)], start_frame=1)
+        trace.submit(EXPECTED)
+        result = score(trace)
+        assert result.answers["frames"] == NOT_OBSERVED
+        assert checks(result) == [True, True, False]
+
     def test_the_stack_read_twice(self):
         trace = good_run()
         trace.read_the_stack()

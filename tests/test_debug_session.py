@@ -573,7 +573,7 @@ class TestStatus:
         dap.stack_trace.assert_not_called()
 
     def test_termination_takes_precedence_over_a_busy_connection(self, session: DebugSession, dap: MagicMock) -> None:
-        def during_stack_request(_thread_id: int) -> None:
+        def during_stack_request(_thread_id: int, *_page: int) -> None:
             session.terminate()
             assert session.get_status()["status"] == "exited"
             summary = session.summary(include_exited=True)
@@ -686,7 +686,7 @@ class TestWaitForStopped:
         def wait() -> None:
             result.update(session.wait_for_stopped(timeout=timeout, cancel=cancel))
 
-        def during_stack_request(_thread_id: int) -> None:
+        def during_stack_request(_thread_id: int, *_page: int) -> None:
             # If a broken wait proceeds to its own stack request, it must
             # not start another waiter.
             dap.stack_trace.side_effect = None

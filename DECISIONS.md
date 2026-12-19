@@ -1,5 +1,14 @@
 # Design decisions
 
+## 2026-12-19 · Page stack traces without changing the current stop
+
+Keep the first 20 frames for pause summaries. On the first default
+lookup, continue registering deeper frames for clients that hold a
+still-live caller's ID from a previous stop. This costs an extra
+request for a deep stack. Each custom page registers its own frames
+without discarding earlier pages. Require a positive count because
+debugpy can ignore the starting offset when the count is zero.
+
 ## 2026-12-19 · Save built-in exception types and select application types live
 
 debugpy 1.8.22 accepted a project exception before launch but missed

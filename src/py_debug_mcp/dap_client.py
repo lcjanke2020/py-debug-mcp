@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 LOCAL_HOST = "127.0.0.1"
 DEFAULT_PORT = 5678
+DEFAULT_FRAME_COUNT = 20
 # Upper bound for a single blocking send.
 IO_TIMEOUT = 30.0
 # Give debugpy time to report which threads resumed after a successful request.
@@ -147,6 +148,9 @@ class DAPClient:
         # debugpy can expose the same integer in multiple paused threads.
         # Each thread owns its own table until that thread moves.
         self._variable_refs: dict[int | None, _References] = {}
+        # Reading a later page first must not suppress the normal stack
+        # lookup when inspecting an uncollected stop.
+        self._registered_stacks: set[int] = set()
         # debugpy replaces the numbered choices on every lookup for a thread.
         self._step_targets: dict[int, set[int]] = {}
         # debugpy can reuse a scope number when the same frame stops again.
@@ -352,11 +356,13 @@ class DAPClient:
     def _retire_pause_handles(self, thread_id: int | None, *, all_threads: bool) -> None:
         if all_threads or thread_id is None:
             self._variable_refs.clear()
+            self._registered_stacks.clear()
             self._step_targets.clear()
         else:
             # A partial resume leaves other threads paused. Retire handles
             # without a known owner too, since they could now be stale.
             self._step_targets.pop(thread_id, None)
+            self._registered_stacks.discard(thread_id)
             self._variable_refs.pop(thread_id, None)
             self._variable_refs.pop(None, None)
 
@@ -943,17 +949,30 @@ class DAPClient:
         """Send DAP 'stepOut' request (step out of current function)."""
         return self._resume("stepOut", {"threadId": thread_id})
 
-    def stack_trace(self, thread_id: int) -> dict[str, Any]:
+    @staticmethod
+    def _validate_stack_page(start_frame: int, frame_count: int) -> None:
+        if type(start_frame) is not int or start_frame < 0:
+            raise ValueError("get_stack_trace: start_frame must be a nonnegative integer.")
+        if type(frame_count) is not int or frame_count <= 0:
+            raise ValueError("get_stack_trace: frame_count must be a positive integer.")
+
+    def stack_trace(self, thread_id: int, start_frame: int = 0, frame_count: int = DEFAULT_FRAME_COUNT) -> dict[str, Any]:
         # A step can finish before the caller reads its events. Only motion
         # during this request may discard the frames.
-        self.poll()
+        self._validate_stack_page(start_frame, frame_count)
+        default_page = start_frame == 0 and frame_count == DEFAULT_FRAME_COUNT
+        if default_page:
+            self.poll()
+        else:
+            # An adapter that ignores startFrame can repeat page one forever.
+            self._require_support("supportsDelayedStackTraceLoading", "stack trace pagination")
         refs = self._variable_refs.setdefault(thread_id, {})
         seq = self.send_request(
             "stackTrace",
             {
                 "threadId": thread_id,
-                "startFrame": 0,
-                "levels": 20,
+                "startFrame": start_frame,
+                "levels": frame_count,
             },
         )
         resp = self.wait_for_response(seq)
@@ -961,20 +980,25 @@ class DAPClient:
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
         frames = list(resp["body"]["stackFrames"])
         total = resp["body"].get("totalFrames")
-        if type(total) is int and total > len(frames):
-            # The caller gets 20 frames. Deeper live frames are current too,
-            # and a client can hold the ID of one from an earlier stop.
+        register_stack = default_page or (start_frame == 0 and total == len(frames))
+        if default_page and thread_id not in self._registered_stacks and type(total) is int and total > len(frames):
+            # At the first default lookup, register deeper live frames too.
+            # A client can hold an ID from an earlier stop in the same frame.
             rest = self.wait_for_response(self.send_request("stackTrace", {"threadId": thread_id, "startFrame": len(frames)}))
             if rest.get("success"):
                 frames += rest["body"]["stackFrames"]
+            else:
+                register_stack = False  # Allow another default lookup to retry.
         if self._reference_expired({thread_id: refs}):
             raise RuntimeError("get_stack_trace: thread's pause expired while reading frames.")
         # debugpy also accepts a frame ID directly as its Locals handle.
         for frame in frames:
             frame_id = frame["id"]
             refs[frame_id] = _VariableReference((frame_id, "Locals"))
-        if hints := self._scope_hints.get(thread_id):
-            self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}
+        if register_stack:
+            self._registered_stacks.add(thread_id)
+            if hints := self._scope_hints.get(thread_id):
+                self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}
         return resp
 
     def read_pending_stacks(self) -> None:
@@ -990,7 +1014,7 @@ class DAPClient:
         if self.current_stop is not None:
             stops.append(self.current_stop)
         for thread_id in dict.fromkeys(stop["body"].get("threadId") for stop in stops):
-            if thread_id is not None and not self._variable_refs.get(thread_id):
+            if thread_id is not None and thread_id not in self._registered_stacks:
                 # The thread can move again before it answers.
                 with suppress(RuntimeError):
                     self.stack_trace(thread_id)

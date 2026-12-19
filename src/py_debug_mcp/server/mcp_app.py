@@ -22,7 +22,7 @@ from typing import Annotated, Any, TYPE_CHECKING
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field, StrictInt, WrapValidator
 
-from py_debug_mcp.dap_client import ExceptionTypes  # noqa: TC001 — FastMCP resolves the schema at runtime
+from py_debug_mcp.dap_client import DEFAULT_FRAME_COUNT, ExceptionTypes
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
 from py_debug_mcp.server.session_manager import SessionManager
@@ -423,12 +423,22 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     async def get_stack_trace(
         session_id: str,
         thread_id: int,
+        start_frame: Annotated[StrictInt, Field(ge=0)] = 0,
+        frame_count: Annotated[StrictInt, Field(gt=0)] = DEFAULT_FRAME_COUNT,
     ) -> dict[str, Any]:
-        """Get the current stack trace for a specific thread."""
+        """Read a page of a paused thread's stack, starting at frame zero by default.
+
+        Request up to frame_count frames (default 20). Add the length of
+        data.body.stackFrames to start_frame for the next page. Stop at
+        data.body.totalFrames if supplied or when a page is empty. Use
+        frame IDs with get_scopes and evaluate_expression at this pause.
+        """
         return await service.get_stack_trace(
             manager=mgr,
             session_id=session_id,
             thread_id=thread_id,
+            start_frame=start_frame,
+            frame_count=frame_count,
         )
 
     @mcp.tool()
@@ -540,7 +550,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         Requires an explicit project cwd at launch and source files inside it.
         Saves requested lines, conditions, hit conditions, log messages, function names and
         exception filters or built-in type selections. Further breakpoint edits
-        update this name. An existing name is never overwritten. To restore on a new run, use
+        update this name. An existing name is never overwritten.
+        To restore on a new run, use
         create_session with the same cwd, breakpoint_config=name and
         breakpoint_lines=[].
         """
@@ -567,8 +578,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         data.files maps relative paths to requested lines and options.
         data.function_names lists saved function breakpoints.
         data.exception_filters and data.exception_types show the exception selection.
-        If confirmation_required is true, review the project and saved requests with the user before
-        passing data.confirmation as breakpoint_confirmation to create_session.
+        If confirmation_required is true, review the project and saved requests
+        with the user before passing data.confirmation as breakpoint_confirmation
+        to create_session.
         A changed save or directory can invalidate the confirmation.
         """
         return await service.get_breakpoint_config(cwd, name)

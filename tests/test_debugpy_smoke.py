@@ -1292,3 +1292,31 @@ def test_exception_types_select_change_clear_and_restore(manager, tmp_path, isol
     restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="errors", breakpoint_confirmation=review["confirmation"])
     stop = restored.wait_for_stopped(timeout=15)
     assert (stop["line"], stop["exception_text"]) == (5, "KeyError")
+
+
+def test_stack_pages_reach_older_frames_without_changing_the_stop(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(DEEP_STACK.replace("walk(25,", "walk(35,"), encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3, 9], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    thread = stop["thread_id"]
+    first = session.get_stack_trace(thread)["body"]
+    last = session.get_stack_trace(thread, start_frame=20)["body"]
+    frames = first["stackFrames"] + last["stackFrames"]
+    assert len(first["stackFrames"]) == 20
+    assert len(frames) == first["totalFrames"] == last["totalFrames"] == 38
+    assert len({frame["id"] for frame in frames}) == len(frames)
+    assert frames == session.get_stack_trace(thread, frame_count=50)["body"]["stackFrames"]
+    assert session.get_stack_trace(thread, start_frame=len(frames))["body"]["stackFrames"] == []
+    assert session.get_stack_trace(thread, start_frame=99, frame_count=1)["body"]["stackFrames"] == []
+    older = last["stackFrames"][0]["id"]
+    scopes = session.get_scopes(older)["body"]["scopes"]
+    local = next(scope["variablesReference"] for scope in scopes if scope["name"] == "Locals")
+    variables = session.get_variables(local)["body"]["variables"]
+    assert next(v["value"] for v in variables if v["name"] == "depth") == "20"
+    assert session.evaluate_expression("depth", older)["result"] == "20"
+    assert session.get_status()["frame_id"] == stop["frame_id"]
+    assert session.evaluate_expression("depth", stop["frame_id"])["result"] == "0"
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 9
+    with pytest.raises(RuntimeError, match="expired frame_id"):
+        session.get_scopes(older)

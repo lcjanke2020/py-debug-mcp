@@ -43,7 +43,7 @@ from raw MCP tool schemas:
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
 > MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (38 registered
-> tools). See `CHANGELOG.md` for recent tool contract details, and check
+> tools on this branch, 35 in 0.1.4). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
 > **Repository paths:** Paths in this skill that start with `src/` or
@@ -332,10 +332,10 @@ A normal debugging session looks like this:
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
    - On `"timeout"`, check `get_status`. Each stop is reported once. If a zero-timeout check overlapped another debugger call, retry after that call finishes. If the program is running, wait again or interrupt it with `pause`.
 4. **Inspect state** with `get_stack_trace`, `get_threads`, `get_scopes`, `get_variables`, `evaluate_expression`, and watch tools. Logpoint messages appear in `get_status` under `debugger_output` (last 2000 characters), not in program `stdout`.
+   - For a deeper stack, page `get_stack_trace` with `start_frame` (default 0) and `frame_count` (default 20). Advance by the number of frames in `data.body.stackFrames` until reaching `data.body.totalFrames` or an empty page. Inspect older frames by `id` during the same pause.
    - Read `evaluate_expression`'s display string or error in `data.result` and the optional `data.type`. To inspect a result without repeating the expression, pass a positive `data.variables_reference` to `get_variables`. Follow each child's positive `variablesReference` the same way. Skip missing or zero references and refresh them at each stop.
    - To change a variable, use `set_variable` with its exact name and a fresh reference. Evaluation-only references and their children are read-only because assignment could repeat the expression. After a container changes, list its entries again with `get_variables` on the container itself. For a new or rebound variable, list it through Locals or Globals first. This also refreshes a path debugpy remembered from a watch. Check `data.body.value` on success. A failed expression may have side effects, so inspect the state before retrying.
    - For a line with several calls, list `get_step_in_targets(session_id, frame_id)` for the top frame. Pick a label from `data.body.targets` and pass its `id` as `target_id` to `step_in` on the same thread. Zero is valid. The list may include later lines. Refresh it at every pause.
-
 5. **Drive execution** with `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `pause`, or `goto`:
    - Resume, step, and `goto` require a paused program (they return an error if the program is running or has exited).
    - If `goto` refuses a jump because of unbound locals and `RuntimeWarning`, use `get_status` to inspect the current pause. Step through the code instead.

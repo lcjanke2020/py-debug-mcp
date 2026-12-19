@@ -236,10 +236,22 @@ def stacks_at(stop: Stop) -> Iterator[list[str]]:
 
 
 def stack_frames_at(stop: Stop) -> Iterator[list[dict[str, Any]]]:
-    """Yield the frames of every stack trace that was read at this stop."""
+    """Combine pages read at this stop, yielding only contiguous frames from the top."""
+    stacks: dict[int, dict[int, dict[str, Any]]] = {}
     for _, call in stop.calls:
-        if call.tool == "get_stack_trace":
-            yield _body_list(call, "stackFrames")
+        if call.tool != "get_stack_trace":
+            continue
+        thread = call.arguments.get("thread_id")
+        start = call.arguments.get("start_frame", 0)
+        if type(thread) is not int or type(start) is not int or start < 0:
+            continue
+        stack = stacks.setdefault(thread, {})
+        stack.update(enumerate(_body_list(call, "stackFrames"), start))
+        frames = []
+        while len(frames) in stack:
+            frames.append(stack[len(frames)])
+        if frames:
+            yield frames
 
 
 def frame_file(frame: dict[str, Any]) -> str | None:

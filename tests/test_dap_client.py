@@ -1604,3 +1604,46 @@ def test_invalid_exception_names_never_reach_debugpy(wired, name) -> None:
     client, _ = wired
     with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(ValueError, match="exception"):
         client.set_exception_breakpoints([], {name: "always"})
+
+
+@pytest.mark.parametrize("total", [{}, {"totalFrames": 100}])
+def test_stack_page_registers_only_the_returned_frames(wired, total) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1, supportsDelayedStackTraceLoading=True) + _reply(2, stackFrames=[{"id": 42}], **total) + _reply(3, scopes=[]))
+    client.initialize()
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        assert client.stack_trace(1, start_frame=21, frame_count=4)["body"] == {"stackFrames": [{"id": 42}], **total}
+        send.assert_called_once_with("stackTrace", {"threadId": 1, "startFrame": 21, "levels": 4})
+    client.scopes(42, require_current=True)
+    with pytest.raises(RuntimeError, match="expired frame_id"):
+        client.scopes(41, require_current=True)
+
+
+def test_later_page_does_not_hide_an_uncollected_stops_top_frame(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1, supportsDelayedStackTraceLoading=True) + _stopped() + _reply(2, stackFrames=[{"id": 42}]) + _reply(3, stackFrames=[{"id": 11}]))
+    client.initialize()
+    client.stack_trace(1, start_frame=20)
+    client.read_pending_stacks()
+    for seq, frame_id in enumerate((11, 42), start=4):
+        peer.sendall(_reply(seq, scopes=[]))
+        client.scopes(frame_id, require_current=True)
+    assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+
+
+def test_missing_pagination_support_preserves_the_default_lookup(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1) + _reply(2, stackFrames=[{"id": 11}]))
+    client.initialize()
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        with pytest.raises(RuntimeError, match="does not support stack trace pagination"):
+            client.stack_trace(1, start_frame=20)
+        assert client.stack_trace(1)["body"]["stackFrames"] == [{"id": 11}]
+        send.assert_called_once_with("stackTrace", {"threadId": 1, "startFrame": 0, "levels": 20})
+
+
+@pytest.mark.parametrize(("start", "count"), [(-1, 1), (0, -1), (0, 0), (True, 1), (0, False), (1.5, 3)])
+def test_invalid_stack_pages_send_nothing(wired, start, count) -> None:
+    client, _ = wired
+    with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(ValueError, match="integer"):
+        client.stack_trace(1, start_frame=start, frame_count=count)
