@@ -42,8 +42,8 @@ assignment path. Callers may need to list Locals again to restore a
 writable name.
 
 References listed before an evaluation keep their paths. We don't track
-which containers an expression changed. Callers list a changed container
-again before writing through its entries.
+which containers an expression changed or which names it rebound. Callers
+list them again before writing through their entries.
 
 ## 2026-12-18 · Which threads resumed
 

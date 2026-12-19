@@ -366,8 +366,9 @@ class DAPClient:
         for refs in owners.values():
             known = refs.get(reference)
             # debugpy keeps the assignment path an object already has. A
-            # variable name still identifies it after the expression ran.
-            # An index such as items[0] can name the next element.
+            # variable name still identifies it unless the expression
+            # rebound that name. An index such as items[0] can name the
+            # next element.
             if known is None or (read_only and known.scope is None and not known.named):
                 refs[reference] = _VariableReference(read_only=read_only, named=named)
         if read_only:
