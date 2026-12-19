@@ -306,7 +306,7 @@ Scripted runs cannot show a rule that withholds credit from honest work, because
 ## Where the evals run
 
 - **Linux**: a dedicated virtual machine, for the reason given under "Server and safety". Inspect counts tokens with a tokenizer file that it downloads on first use and keeps in the temporary directory. A machine that reaches only the API of the model needs that file put in place once, in a directory that lasts (`TIKTOKEN_CACHE_DIR`).
-- **macOS**: the same commands on a Mac. The runner uses nothing that is specific to an operating system, apart from process cleanup. Its tests have run on Linux only so far. They have to pass on a Mac before a run there is relied on: the scan reads the environment of other processes and skips a process that it may not read, so a system that refuses the read would make the scan find nothing.
+- **macOS**: the same commands on a Mac. The eval suite has passed on macOS 27.2.1 (arm64). Run the process cleanup tests before relying on results on a new machine. The scan skips processes whose environment it cannot read, so the tests check that it finds a live process with the sample marker.
 - **GitHub Actions**: later, a workflow started by hand only, with the key as a secret of that workflow. It skips with a clear warning when the secret is missing. No schedule and no pull request trigger.
 
 Run logs stay out of the repository. A short results table for each baseline goes into `evals/README.md`.
