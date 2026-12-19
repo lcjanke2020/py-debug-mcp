@@ -34,7 +34,8 @@ owner has only an evaluation path. debugpy keeps the path an object
 already has when an evaluation returns it. Keep the object writable only
 if that path is a variable name from Locals or Globals. An index such as
 `items[0]` names the next element after `items.pop(0)`, so that result
-becomes read-only until a listing gives it a new path. Rejecting every
+becomes read-only in every paused thread until a listing gives it a new
+path. Rejecting every
 earlier path would be simpler, but a client would then list Locals again
 after each evaluation. Listing children can also replace debugpy's
 assignment path. Callers may need to list Locals again to restore a

@@ -370,6 +370,13 @@ class DAPClient:
             # An index such as items[0] can name the next element.
             if known is None or (read_only and known.scope is None and not known.named):
                 refs[reference] = _VariableReference(read_only=read_only, named=named)
+        if read_only:
+            # Another paused thread can hold the same object under an index.
+            # Its record outlives the thread that evaluated the expression.
+            for refs in self._variable_refs.values():
+                known = refs.get(reference)
+                if known is not None and known.scope is None and not known.named:
+                    refs[reference] = _VariableReference(read_only=True)
 
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""

@@ -571,6 +571,27 @@ class TestEvaluationReferences:
         peer.sendall(_continued(thread_id=2, all_threads=False) + _reply(5, value="7"))
         assert client.set_variable(42, "0", "7")["body"]["value"] == "7"
 
+    def test_evaluation_makes_an_index_read_only_in_every_thread(self, wired) -> None:
+        client, peer = wired
+        listing = _reply(2, variables=[{"name": "marker", "variablesReference": 12}]) + _reply(3, variables=[{"name": "0", "variablesReference": 42}])
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + listing)
+        client.stack_trace(1)
+        client.variables(11)
+        client.variables(12)
+        peer.sendall(_reply(4, stackFrames=[{"id": 21}]) + _reply(5, result="[[1]]", variablesReference=42))
+        client.stack_trace(2)
+        client.evaluate("shared.pop(0)", 21)
+        # marker[0] names the next element now, also after thread 2 resumes.
+        peer.sendall(_continued(thread_id=2, all_threads=False))
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="read-only"):
+            client.set_variable(42, "0", "[[99]]")
+        # A fresh listing names the element that is first now.
+        peer.sendall(_reply(6, variables=[{"name": "0", "variablesReference": 43}]) + _reply(7, value="[[99]]"))
+        client.variables(12)
+        assert client.set_variable(43, "0", "[[99]]")["body"]["value"] == "[[99]]"
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="read-only"):
+            client.set_variable(42, "0", "[[99]]")
+
     def test_evaluation_keeps_a_name_writable_but_not_an_index(self, wired) -> None:
         client, peer = wired
         listed = [{"name": "items", "variablesReference": 12}, {"name": "last", "variablesReference": 14}]
