@@ -355,7 +355,7 @@ class DAPClient:
         self.poll()
         return self.execution_state in ("exited", "disconnected") or any(self._variable_refs.get(tid) is not refs for tid, refs in owners.items())
 
-    def _register_result(self, body: dict[str, Any], owners: dict[int | None, _References], *, read_only: bool) -> None:
+    def _register_result(self, body: dict[str, Any], owners: dict[int | None, _References], *, read_only: bool, named: bool = False) -> None:
         reference = body.get("variablesReference")
         if type(reference) is not int or reference <= 0:
             return
@@ -369,7 +369,7 @@ class DAPClient:
             # variable name still identifies it after the expression ran.
             # An index such as items[0] can name the next element.
             if known is None or (read_only and known.scope is None and not known.named):
-                refs[reference] = _VariableReference(read_only=read_only)
+                refs[reference] = _VariableReference(read_only=read_only, named=named)
 
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""
@@ -741,7 +741,8 @@ class DAPClient:
             if scope is not None and detail.startswith("Error executing:"):
                 detail = f"Check the expression {value!r} and the selected scope."
             raise RuntimeError(f"set_variable: could not assign {name!r}. {detail}")
-        self._register_result(resp["body"], owners, read_only=False)
+        # debugpy records a new value under the variable that was assigned.
+        self._register_result(resp["body"], owners, read_only=False, named=scope is not None)
         return resp
 
     def pause(self, thread_id: int) -> dict[str, Any]:

@@ -597,6 +597,17 @@ def test_evaluation_makes_an_indexed_path_read_only(manager, tmp_path) -> None:
     assert session.evaluate("(original[0][0][0], original[1][0][0])", frame) == "(99, 2)"
 
 
+def test_an_assigned_variable_stays_writable_after_evaluating_it(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("last = None\nprint(last)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    # debugpy assigns through the name that set_variable gave the new list.
+    assigned = session.set_variable(frame, "last", "[[1]]")["body"]["variablesReference"]
+    assert session.evaluate_expression("last", frame)["variables_reference"] == assigned
+    session.set_variable(assigned, "0", "[7]")
+    assert session.evaluate("last", frame) == "[[7]]"
+
+
 def test_children_of_an_evaluated_value_omit_the_expression(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("items = [[1, 2], [3, 4]]\nprint(items)\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
