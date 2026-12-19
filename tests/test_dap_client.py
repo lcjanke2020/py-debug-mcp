@@ -571,6 +571,17 @@ class TestEvaluationReferences:
         client.variables(12)
         assert client.set_variable(13, "0", "9")["body"]["value"] == "9"
 
+    def test_a_variable_that_holds_a_frame_keeps_the_frame_current(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}, {"id": 12}]) + _reply(2, variables=[{"name": "caller", "variablesReference": 12}]))
+        client.stack_trace(1)
+        client.variables(11)
+        peer.sendall(_reply(3, scopes=[{"name": "Locals", "variablesReference": 13}]) + _reply(4, result="True") + _reply(5, value="5"))
+        assert client.scopes(12, require_current=True)["body"]["scopes"]
+        with patch.object(client, "send_request", wraps=client.send_request) as send:
+            client.set_variable(12, "n", "5")
+        assert [request.args[0] for request in send.call_args_list] == ["evaluate", "setExpression"]
+
     def test_shared_value_and_children_survive_until_the_last_owner_resumes(self, wired) -> None:
         client, peer = wired
         for tid in (1, 2):

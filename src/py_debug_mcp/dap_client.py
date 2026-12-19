@@ -983,6 +983,9 @@ class DAPClient:
             # a container lists indexes and attributes.
             child = _VariableReference(read_only=parent.read_only, named=parent.scope is not None)
             for variable in resp["body"]["variables"]:
-                if reference := variable.get("variablesReference"):
+                reference = variable.get("variablesReference")
+                # A variable can hold a frame object. debugpy gives it the
+                # frame's own ID, which must remain a current frame.
+                if reference and refs.get(reference) != _VariableReference((reference, "Locals")):
                     refs[reference] = parent if variable.get("name") in _VARIABLE_GROUPS else child
         return resp

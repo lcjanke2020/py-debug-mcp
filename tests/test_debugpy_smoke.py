@@ -632,6 +632,21 @@ def test_inspect_after_a_step_before_collecting_its_stop(manager, tmp_path) -> N
     assert session.evaluate("(n, items)", frame) == "(5, [9, 2])"
 
 
+def test_get_scopes_for_a_frame_that_a_local_holds(manager, tmp_path) -> None:
+    source = "import sys\ndef helper():\n    caller = sys._getframe(1)\n    here = 1\n    return here\ndef run():\n    n = 1\n    helper()\nrun()\n"
+    (tmp_path / "app.py").write_text(source, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frames = session.get_stack_trace(stop["thread_id"])["body"]["stackFrames"]
+    caller = next(frame["id"] for frame in frames if frame["name"] == "run")
+    # debugpy gives the local `caller` the same number as the frame it holds.
+    listed = {v["name"]: v for v in session.get_variables(stop["frame_id"])["body"]["variables"]}
+    assert listed["caller"]["variablesReference"] == caller
+    local = next(scope["variablesReference"] for scope in session.get_scopes(caller)["body"]["scopes"] if scope["name"] == "Locals")
+    session.set_variable(local, "n", "5")
+    assert session.evaluate("n", caller) == "5"
+
+
 def test_set_variable_accepts_the_stopped_frame_as_locals(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("def run():\n    n = 42\n    print(n)\nrun()\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
