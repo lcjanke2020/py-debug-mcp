@@ -97,7 +97,8 @@ class _VariableReference(NamedTuple):
 
 
 type _References = dict[int, _VariableReference]
-type ExceptionTypes = dict[str, Literal["always", "unhandled", "userUnhandled"]]
+# Keep the mode choices inline in the MCP schema for clients without $ref support.
+ExceptionTypes = dict[str, Literal["always", "unhandled", "userUnhandled"]]
 
 
 def validate_exception_types(filters: list[str] | None, exception_types: ExceptionTypes) -> None:
@@ -728,15 +729,48 @@ class DAPClient:
             raise RuntimeError(f"The adapter returned incomplete exceptionInfo for thread {thread_id}.")
         return resp
 
+    def _check_target_exceptions(self, exception_types: ExceptionTypes) -> None:
+        """Check the whole selection before debugpy removes the previous one.
+
+        A missing attribute can disconnect debugpy and let the target run.
+        A frame-less evaluation works even before configurationDone and does
+        not use the program's locals. Look up names as data in loaded modules.
+        Use a statement that fails on invalid input because debugpy 1.8.20
+        returns an empty result even for a false frame-less expression.
+        """
+        names = []
+        parents = []
+        for name in exception_types:
+            module, _, attribute = name.rpartition(".")
+            names.append((module or "builtins", attribute))
+            # debugpy walks the attributes from the top package. A package
+            # can shadow a submodule that still exists in sys.modules.
+            while "." in module:
+                parent, _, child = module.rpartition(".")
+                parents.append((parent, child, module))
+                module = parent
+        check = (
+            "if not all(vars(modules[parent])[child] is modules[path] "
+            f"for modules in [__import__('sys').modules] for parent, child, path in {parents!r}): raise TypeError('Expected a module')\n"
+            "if not all(issubclass(vars(__import__('sys').modules[module])[attr], BaseException) "
+            f"for module, attr in {names!r}): raise TypeError('Expected an exception class')"
+        )
+        seq = self.send_request("evaluate", {"expression": check, "context": "watch"})
+        if not self.wait_for_response(seq).get("success"):
+            raise ValueError(
+                f"Could not verify exception classes in the target: {', '.join(exception_types)}. "
+                "Use built-in exceptions available in its Python version or classes defined in an already loaded module.",
+            )
+
     def set_exception_breakpoints(self, filters: list[str], exception_types: ExceptionTypes | None = None) -> dict[str, Any]:
         """Replace all exception breakpoints using one of debugpy's two forms."""
         arguments: dict[str, Any] = {"filters": filters}
         if exception_types:
             validate_exception_types(filters, exception_types)
             self._require_support("supportsExceptionOptions", "exceptionOptions")
+            self._check_target_exceptions(exception_types)
             arguments["exceptionOptions"] = [
-                {"path": [{"names": ["Python Exceptions"]}, {"names": [name]}], "breakMode": mode}
-                for name, mode in exception_types.items()
+                {"path": [{"names": ["Python Exceptions"]}, {"names": [name]}], "breakMode": mode} for name, mode in exception_types.items()
             ]
         seq = self.send_request("setExceptionBreakpoints", arguments)
         resp = self.wait_for_response(seq)

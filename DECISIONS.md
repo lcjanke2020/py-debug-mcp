@@ -18,6 +18,12 @@ type while a save is selected. Callers must select application classes
 again after their definitions run. This keeps a saved configuration from
 claiming to restore a breakpoint that can silently disappear.
 
+Even a live typo can disconnect debugpy and let a paused program run.
+Check the whole selection with a frame-less DAP evaluation before sending
+any names. This costs one request and requires an already loaded module.
+It also checks saved built-ins against the interpreter that will run the
+program, which can be older than the server's Python.
+
 A type selection replaces the general filters. Reject two nonempty
 selections because debugpy silently ignores general filters as soon as
 it receives exception options.

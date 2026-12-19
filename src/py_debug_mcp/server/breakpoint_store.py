@@ -31,7 +31,8 @@ def validate_function_names(names: list[str]) -> list[str]:
     return names
 
 
-def check_saved_exception_types(exception_types: ExceptionTypes) -> None:
+def check_saved_exception_types(filters: list[str] | None, exception_types: ExceptionTypes) -> None:
+    validate_exception_types(filters, exception_types)
     # At configurationDone the target's imports and even its sys.path
     # may not exist yet. debugpy can silently drop unresolved names.
     if any("." in name.removeprefix("builtins.") for name in exception_types):
@@ -61,8 +62,7 @@ class _Settings(BaseModel, extra="forbid"):
 
     @model_validator(mode="after")
     def _check_exceptions(self) -> Self:
-        validate_exception_types(self.exception_filters, self.exception_types)
-        check_saved_exception_types(self.exception_types)
+        check_saved_exception_types(self.exception_filters, self.exception_types)
         return self
 
 
@@ -245,6 +245,7 @@ class BreakpointConfig:
         function_names: list[str] | None = None,
         exception_types: ExceptionTypes | None = None,
     ) -> None:
+        check_saved_exception_types(exception_filters, exception_types or {})
         self.check_paths(lines)
         files = {}
         for file, requested in lines.items():

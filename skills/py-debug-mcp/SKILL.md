@@ -43,7 +43,7 @@ from raw MCP tool schemas:
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
 > MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (38 registered
-> tools on this branch, 35 in 0.1.4). See `CHANGELOG.md` for recent tool contract details, and check
+> tools for 0.1.5, 35 in 0.1.4). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
 > **Repository paths:** Paths in this skill that start with `src/` or
@@ -274,8 +274,8 @@ A service restart ends the sessions and requires a fresh launch.
 To reuse breakpoints, launch with an explicit project `cwd` containing
 the sources. Call `save_breakpoint_config(session_id, name)` with a new
 name. Further edits to lines, conditions, hit conditions, log messages,
-function names and exception filters update that save. If an edit succeeds only in the
-debugger, the tool reports it. Save under a new name to keep your edits.
+function names, exception filters and built-in exception types update
+that save. If an edit succeeds only in the debugger, the tool reports it. Save under a new name to keep your edits.
 
 Use `list_breakpoint_configs(cwd)` to find saved names. Only restore a
 trusted configuration because its expressions can run Python. Pass the
@@ -298,7 +298,9 @@ filters=[], exception_types={"KeyError": "always"})`. Other modes are
 `unhandled` and `userUnhandled`. Each request replaces the selection.
 Use `filters=[]` alone to clear it. Only built-ins can be saved. Deselect
 before using a name such as `myapp.BadInput` and pause after the class
-is defined. debugpy can import modules in the program.
+is defined. The server checks the whole selection in the target before
+replacing it. Use a loaded module and built-ins available in that Python
+version. debugpy can import modules in the program.
 
 If the project directory changed or its identity is uncertain, call
 `get_breakpoint_config(cwd, name)`. Inspect `data.files`, `data.function_names`,

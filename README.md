@@ -39,7 +39,7 @@ To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.4" p
 
 ### From a local checkout
 
-Use this checkout to try the unreleased function breakpoints, targeted stepping, exception-type filters and stack pagination. The published 0.1.4 release has 35 tools.
+To try the 0.1.5 features before release, run the server from source. The 0.1.4 release has 35 tools.
 
 ```bash
 uv sync --dev
@@ -360,7 +360,9 @@ set_exception_breakpoints(session_id=session, filters=[])  # clear all exception
 
 Map each exception class to `always` (even if caught), `unhandled` (uncaught), or `userUnhandled` (unhandled in user code). A base class can also match subclasses. Pass `filters=[]` with a type selection. Each request replaces the whole selection. A general filter such as `filters=["uncaught"]` works as before and removes all type selections. Mixing nonempty filters and types or requesting types without adapter support fails before the change.
 
-Use built-in names such as `KeyError` or `builtins.KeyError` for saved configurations. As with `raised`, an `always` selection can catch exceptions in startup code. In a live session, you can also use a qualified name such as `myapp.errors.BadInput` or `__main__.BadInput`. First deselect any saved configuration and pause after the class has been defined. Use the class's actual module. debugpy can import modules in your program and may accept a name it cannot resolve. Only use trusted, known classes. Clear application types before saving.
+Use built-in names such as `KeyError` or `builtins.KeyError` for saved configurations. As with `raised`, an `always` selection can catch exceptions in startup code. In a live session, you can also use a qualified name such as `myapp.errors.BadInput` or `__main__.BadInput`. First deselect any saved configuration and pause after the class has been defined. Use the class's actual module. Clear application types before saving.
+
+The server uses one DAP `evaluate` request to check the entire selection against the target's loaded modules before sending it to debugpy. A misspelled name, an unloaded module, or an unavailable built-in leaves the previous selection in place. Restoring a saved type also requires the target's Python version to provide it. Only use trusted classes because debugpy can perform imports when setting breakpoints.
 
 ### Inspecting an exception
 

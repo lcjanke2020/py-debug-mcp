@@ -494,12 +494,14 @@ def test_store_inside_project_is_refused(session: DebugSession, project: Path, m
 
 def test_only_builtin_types_can_be_saved_before_imports(session, project, dap) -> None:
     session.save_breakpoint_config("example")
+    with pytest.raises(ValueError, match="filters="):
+        session.set_exception_breakpoints(["raised"], {"myapp.BadInput": "always"})
     with pytest.raises(ValueError, match="deselect_breakpoint_config"):
         session.set_exception_breakpoints([], {"myapp.BadInput": "always"})
     dap.set_exception_breakpoints.assert_not_called()
     session.deselect_breakpoint_config()
     session.set_exception_breakpoints([], {"__main__.BadInput": "always"})
-    with pytest.raises(ValueError, match="built-in"):
+    with pytest.raises(ValueError, match=r"^Only built-in"):
         session.save_breakpoint_config("copy")
     assert breakpoint_store.list_configs(str(project)) == ["example"]
 

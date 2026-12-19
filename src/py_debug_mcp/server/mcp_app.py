@@ -757,8 +757,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         - "userUnhandled": Break on exceptions unhandled in user code
 
         Alternatively, pass filters=[] and exception_types={"KeyError": "always"}.
-        Use built-in exception names or importable module.Class names. debugpy
-        can import modules in the target. Only built-ins can be saved.
+        Use built-in exceptions or module.Class names from loaded modules.
+        The server checks all classes in the target with DAP evaluate before
+        replacing the selection. Only built-in exceptions can be saved.
         Deselect a saved config before setting application exceptions,
         and wait until their module has loaded. Modes are always (even if caught),
         unhandled (uncaught) and userUnhandled (unhandled by user code).

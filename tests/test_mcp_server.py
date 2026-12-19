@@ -1212,6 +1212,8 @@ async def test_exception_type_modes(mock_manager, mock_session) -> None:
     mock_session.set_exception_breakpoints.return_value = {"success": True}
     args = {"session_id": "abc123", "filters": []}
     async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        schema = next(tool.inputSchema for tool in (await client.list_tools()).tools if tool.name == "set_exception_breakpoints")
+        assert "$defs" not in schema
         for mode in ("raised", "uncaught", "sometimes"):
             assert (await client.call_tool("set_exception_breakpoints", {**args, "exception_types": {"KeyError": mode}})).isError
         selected = {"KeyError": "always", "ValueError": "unhandled"}

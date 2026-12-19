@@ -1253,6 +1253,33 @@ def test_step_into_the_second_call(manager, tmp_path) -> None:
         session.step_in(thread, second)
 
 
+def test_invalid_exception_types_preserve_the_pause_and_previous_selection(manager, tmp_path) -> None:
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("from . import errors\nerrors = None\n", encoding="utf-8")
+    (package / "errors.py").write_text("class LocalError(Exception): pass\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        "import json, pkg\n"
+        "class SelectedError(Exception): pass\n"
+        "n = 1\n"
+        "try: raise SelectedError()\n"
+        "except SelectedError: pass\n"
+        "print(n)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3, 6], python_executable=sys.executable)
+    first = session.wait_for_stopped(timeout=15)
+    session.set_exception_breakpoints([], {"__main__.SelectedError": "always"})
+    for name in ("__main__.SelectedEror", "json.NoSuchError", "json.dumps", "json.JSONDecoder", "missing_module.Error", "pkg.errors.LocalError"):
+        with pytest.raises(ValueError, match="exception"):
+            session.set_exception_breakpoints([], {"KeyError": "always", name: "always"})
+        assert session.get_status()["line"] == 3
+    session.continue_execution(first["thread_id"])
+    assert session.wait_for_stopped(timeout=15)["line"] == 4
+    session.continue_execution(first["thread_id"])
+    assert session.wait_for_stopped(timeout=15)["line"] == 6
+
+
 def test_exception_types_select_change_clear_and_restore(manager, tmp_path, isolated_state) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -1273,7 +1300,7 @@ def test_exception_types_select_change_clear_and_restore(manager, tmp_path, isol
     launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
     session = manager.create_session(**launch, breakpoint_lines=[2, 11])
     thread = session.wait_for_stopped(timeout=15)["thread_id"]
-    session.set_exception_breakpoints([], {"KeyError": "always"})
+    session.set_exception_breakpoints([], {"builtins.KeyError": "always"})
     session.remove_breakpoints([2])
     session.save_breakpoint_config("errors")
     session.deselect_breakpoint_config()
@@ -1288,7 +1315,7 @@ def test_exception_types_select_change_clear_and_restore(manager, tmp_path, isol
     assert session.wait_for_stopped(timeout=15)["line"] == 11
 
     review = BreakpointConfig(str(project), "errors").inspect()
-    assert review["exception_types"] == {"KeyError": "always"}
+    assert review["exception_types"] == {"builtins.KeyError": "always"}
     restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="errors", breakpoint_confirmation=review["confirmation"])
     stop = restored.wait_for_stopped(timeout=15)
     assert (stop["line"], stop["exception_text"]) == (5, "KeyError")

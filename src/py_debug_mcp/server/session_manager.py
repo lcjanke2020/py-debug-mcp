@@ -268,6 +268,7 @@ class DebugSession:
         # Keep adapter IDs in the live answers, separate from saved requests.
         self._results_by_file: dict[str, list[dict[str, Any]]] = {}
         self._startup_breakpoint_results: list[dict[str, Any]] = []
+        self._startup_function_results: list[dict[str, Any]] = []
         self._function_names: list[str] = []
         self._function_results: list[dict[str, Any]] = []
 
@@ -970,7 +971,7 @@ class DebugSession:
         dap = self._require_dap()
         with self._dap_lock:
             if self._selection is not None and exception_types:
-                check_saved_exception_types(exception_types)
+                check_saved_exception_types(filters, exception_types)
             response = dap.set_exception_breakpoints(filters, exception_types)
             self._exception_filters = list(filters)
             self._exception_types = dict(exception_types or {})

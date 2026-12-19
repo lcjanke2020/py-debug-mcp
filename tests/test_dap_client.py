@@ -1572,11 +1572,13 @@ class TestStepInTargets:
 
 def test_typed_exception_options_replace_general_filters(wired) -> None:
     client, peer = wired
-    peer.sendall(_reply(1, supportsExceptionOptions=True) + _reply(2) + _reply(3) + _reply(4))
+    peer.sendall(_reply(1, supportsExceptionOptions=True) + _reply(2, result="") + _reply(3) + _reply(4) + _reply(5))
     client.initialize()
     with patch.object(client, "send_request", wraps=client.send_request) as send:
         client.set_exception_breakpoints([], {"KeyError": "always", "myapp.BadInput": "unhandled", "OSError": "userUnhandled"})
-        send.assert_called_once_with(
+        assert send.call_args_list[0].args[0] == "evaluate"
+        assert "frameId" not in send.call_args_list[0].args[1]
+        send.assert_called_with(
             "setExceptionBreakpoints",
             {
                 "filters": [],
@@ -1591,6 +1593,19 @@ def test_typed_exception_options_replace_general_filters(wired) -> None:
         assert send.call_args.args == ("setExceptionBreakpoints", {"filters": ["raised"]})
         client.set_exception_breakpoints([])
         assert send.call_args.args == ("setExceptionBreakpoints", {"filters": []})
+
+
+def test_rejected_target_check_never_replaces_the_exception_selection(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1, supportsExceptionOptions=True) + _frame({"type": "response", "request_seq": 2, "success": False}))
+    client.initialize()
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        with pytest.raises(ValueError, match=r"builtins\.ExceptionGroup"):
+            client.set_exception_breakpoints([], {"KeyError": "always", "builtins.ExceptionGroup": "unhandled"})
+        assert [request.args[0] for request in send.call_args_list] == ["evaluate"]
+        expression = send.call_args.args[1]["expression"]
+        assert "('builtins', 'KeyError')" in expression
+        assert "('builtins', 'ExceptionGroup')" in expression
 
 
 def test_missing_exception_options_never_broadens_a_selection(wired) -> None:
