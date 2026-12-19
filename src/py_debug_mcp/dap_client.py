@@ -346,6 +346,18 @@ class DAPClient:
         self.poll()
         return self.execution_state in ("exited", "disconnected") or any(self._variable_refs.get(tid) is not refs for tid, refs in owners.items())
 
+    def _register_result(self, body: dict[str, Any], owners: dict[int | None, _References], *, read_only: bool) -> None:
+        reference = body.get("variablesReference")
+        if type(reference) is not int or reference <= 0:
+            return
+        if self._reference_expired(owners):
+            # Keep the acknowledgement so callers need not repeat a side effect.
+            del body["variablesReference"]
+            return
+        # debugpy keeps an existing assignment path for a direct alias.
+        for refs in owners.values():
+            refs.setdefault(reference, _VariableReference(read_only=read_only))
+
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""
         if self.execution_state in ("exited", "disconnected"):
@@ -697,6 +709,8 @@ class DAPClient:
                 or self.evaluate(f"{name!r} in {bindings}", frame_id, track_reference=False)["body"]["result"] != "True"
             ):
                 raise RuntimeError(f"set_variable: no variable {name!r} in {kind}. Check get_variables for the exact name.")
+            if self._reference_expired(owners):
+                raise RuntimeError("set_variable: frame expired before assignment.")
             target = f"{bindings}[{name!r}]" if kind == "Globals" else name
             # setExpression wraps the value in parentheses. Parse the
             # original text as one expression in the target interpreter so
@@ -714,9 +728,7 @@ class DAPClient:
             if scope is not None and detail.startswith("Error executing:"):
                 detail = f"Check the expression {value!r} and the selected scope."
             raise RuntimeError(f"set_variable: could not assign {name!r}. {detail}")
-        if reference := resp["body"].get("variablesReference"):
-            for refs in owners.values():
-                refs.setdefault(reference, _VariableReference())
+        self._register_result(resp["body"], owners, read_only=False)
         return resp
 
     def pause(self, thread_id: int) -> dict[str, Any]:
@@ -838,6 +850,7 @@ class DAPClient:
         return self._resume("stepOut", {"threadId": thread_id})
 
     def stack_trace(self, thread_id: int) -> dict[str, Any]:
+        refs = self._variable_refs.setdefault(thread_id, {})
         seq = self.send_request(
             "stackTrace",
             {
@@ -849,7 +862,8 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
-        refs = self._variable_refs.setdefault(thread_id, {})
+        if self._reference_expired({thread_id: refs}):
+            raise RuntimeError("get_stack_trace: thread's pause expired while reading frames.")
         # debugpy also accepts a frame ID directly as its Locals handle.
         for frame in resp["body"]["stackFrames"]:
             frame_id = frame["id"]
@@ -889,18 +903,8 @@ class DAPClient:
         resp = self.wait_for_response(seq, timeout=15)
         if not resp.get("success"):
             raise RuntimeError(f"DAP evaluate failed: {resp}")
-        body = resp.get("body", {})
-        reference = body.get("variablesReference")
-        if track_reference and type(reference) is int and reference > 0:
-            if self._reference_expired(owners):
-                # The frame resumed during evaluation. Keep the result text
-                # so the caller need not repeat a side effect.
-                del body["variablesReference"]
-            else:
-                # debugpy keeps an existing assignment path for a direct
-                # alias, e.g. a previously listed local pointing at the result.
-                for refs in owners.values():
-                    refs.setdefault(reference, _VariableReference(read_only=True))
+        if track_reference:
+            self._register_result(resp.get("body", {}), owners, read_only=True)
         return resp
 
     def threads(self) -> dict[str, Any]:

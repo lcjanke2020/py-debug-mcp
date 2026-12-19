@@ -454,6 +454,48 @@ def _reply(seq: int, **body: Any) -> bytes:
 
 
 class TestEvaluationReferences:
+    def test_resume_during_stack_trace_discards_the_frames(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_continued() + _reply(1, stackFrames=[{"id": 11}]))
+        with pytest.raises(RuntimeError, match="expired"):
+            client.stack_trace(1)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
+            client.variables(11)
+
+    def test_resume_during_membership_check_prevents_assignment(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]))
+        client.stack_trace(1)
+        wait = client.wait_for_response
+
+        def resume(seq, **kwargs):
+            peer.sendall(_continued() + _reply(seq, result="True"))
+            return wait(seq, **kwargs)
+
+        with (
+            patch.object(client, "wait_for_response", side_effect=resume),
+            patch.object(client, "send_request", wraps=client.send_request) as send,
+            pytest.raises(RuntimeError, match="expired"),
+        ):
+            client.set_variable(11, "rate", "7")
+        assert [call.args[0] for call in send.call_args_list] == ["evaluate"]
+
+    def test_resume_during_assignment_preserves_the_value_without_a_stale_handle(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + _reply(2, variables=[{"name": "items", "variablesReference": 12}]))
+        client.stack_trace(1)
+        client.variables(11)
+        wait = client.wait_for_response
+
+        def resume(seq):
+            peer.sendall(_continued() + _reply(seq, value="[2]", variablesReference=23))
+            return wait(seq)
+
+        with patch.object(client, "wait_for_response", side_effect=resume):
+            assert client.set_variable(12, "0", "[2]")["body"] == {"value": "[2]"}
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
+            client.variables(23)
+
     def test_writable_alias_does_not_authorize_a_write_on_another_thread(self, wired) -> None:
         client, peer = wired
         peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + _reply(2, variables=[{"name": "shared", "variablesReference": 42}]))
@@ -562,7 +604,9 @@ class TestEvaluationReferences:
         peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + _reply(2, scopes=[{"name": "Locals", "variablesReference": 12}]))
         client.stack_trace(1)
         client.scopes(11)
-        peer.sendall(_continued() + _stopped() + _reply(3, stackFrames=[{"id": 11}]))
+        peer.sendall(_continued() + _stopped())
+        assert client.wait_for_event("stopped", timeout=2)
+        peer.sendall(_reply(3, stackFrames=[{"id": 11}]))
         client.stack_trace(1)
         peer.sendall(_reply(4, scopes=[{"name": "Locals", "variablesReference": 13}]))
         with patch.object(client, "send_request", wraps=client.send_request) as send, pytest.raises(RuntimeError, match="stale"):
