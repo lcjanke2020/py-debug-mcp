@@ -57,6 +57,11 @@ def _read[T](read: Callable[[], T]) -> T:
         return read()
 
 
+def process_marker(process: psutil.Process) -> str | None:
+    """Read the sample marker of a process, if it has one."""
+    return _read(process.environ).get(MARKER_VARIABLE)
+
+
 def marked_processes(marker: str, *, prefix: bool = False) -> list[psutil.Process]:
     """Return the live processes whose environment carries the marker.
 
@@ -66,7 +71,7 @@ def marked_processes(marker: str, *, prefix: bool = False) -> list[psutil.Proces
     found: list[psutil.Process] = []
     for process in psutil.process_iter():
         try:
-            value = _read(process.environ).get(MARKER_VARIABLE)
+            value = process_marker(process)
             if value is None or process.status() == psutil.STATUS_ZOMBIE:
                 continue
         except psutil.Error:
@@ -92,7 +97,7 @@ def kill_leftovers(processes: list[psutil.Process], timeout: float = 5.0) -> lis
     described: list[tuple[psutil.Process, str, str]] = []
     for process in processes:
         try:
-            marker = _read(process.environ).get(MARKER_VARIABLE, "")
+            marker = process_marker(process) or ""
             command = " ".join(_read(process.cmdline))[:COMMAND_LENGTH] or _read(process.name)
             process.kill()
         except psutil.NoSuchProcess:
