@@ -446,6 +446,10 @@ class DebugSession:
             self._replace_functions(self._function_names)
         self._startup_function_results = self._function_results
         if self._exception_filters is not None:
+            # An evaluation after installing "raised" can itself stop
+            # the debugger before configurationDone.
+            if "raised" in self._exception_filters or "always" in self._exception_types.values():
+                dap.quiet_debugpy_startup()
             dap.set_exception_breakpoints(self._exception_filters, self._exception_types)
         self._check_restore_paths()
         self._check_shutdown()

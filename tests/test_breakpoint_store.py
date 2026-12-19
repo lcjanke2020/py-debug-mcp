@@ -83,6 +83,20 @@ def test_restore_order_and_options(session: DebugSession, project: Path, dap: Ma
     dap.set_breakpoints.assert_not_called()
 
 
+def test_only_restore_quiets_startup_before_enabling_raised(session, project, dap) -> None:
+    session.set_exception_breakpoints(["raised", "uncaught"])
+    session.save_breakpoint_config("example")
+    dap.quiet_debugpy_startup.assert_not_called()
+    dap.reset_mock()
+
+    _restore(project)
+    assert dap.method_calls[-3:] == [
+        call.quiet_debugpy_startup(),
+        call.set_exception_breakpoints(["raised", "uncaught"], {}),
+        call.configuration_done(),
+    ]
+
+
 def test_only_breakpoint_requests_reach_storage(session: DebugSession, project: Path, tmp_path: Path) -> None:
     session.add_watch("private expression")
     edited = session.add_breakpoints([4], {4: {"condition": "flag"}})

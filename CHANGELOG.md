@@ -6,6 +6,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
+- **Fixed.** Restoring `raised` or an `always` exception type skips stops in debugpy 1.8's pre-launch package scan. Exceptions in your program can still stop on the first line. When enabling either setting in a live session, wait for a program breakpoint first.
 - **Additive.** `get_stack_trace` takes optional `start_frame` and `frame_count` arguments. The default remains the first 20 frames. Use any page's frame IDs at the same pause.
 - **Additive.** `set_exception_breakpoints` accepts `filters=[]` with `exception_types`, a map from exception classes to break modes. Each successful call replaces the previous selection. Only built-in exceptions can be saved. Select application classes by a module-level name in a live session once the module and its parent packages have finished loading. If the server cannot verify a class in the target, it rejects the entire edit and keeps the previous selection.
 - **Additive.** `get_step_in_targets(session_id, frame_id)` lists calls in `data.body.targets`. Pass an optional `target_id` to `step_in` to choose one at the current pause.

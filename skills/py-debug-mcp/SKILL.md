@@ -289,9 +289,11 @@ To stop saving edits in a live session, call
 filters and saved copy intact. Deselect before setting breakpoints outside
 the project or to continue locally after deleting the selected name.
 
-Save without the `raised` exception filter to avoid repeated stops in
-Python startup code. At the first program breakpoint, deselect the
-configuration before enabling `raised` so the saved copy stays unchanged.
+Restore `raised` or a built-in type with `always` to catch exceptions
+from the first line. The server skips tracing debugpy 1.8's pre-launch
+package scan during restore. Imports and test discovery can still stop.
+For a live edit, wait for a program breakpoint before enabling either
+setting. Enabling it immediately after launch can catch startup exceptions.
 
 To catch just one type, use `set_exception_breakpoints(session_id,
 filters=[], exception_types={"KeyError": "always"})`. Other modes are

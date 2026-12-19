@@ -63,6 +63,35 @@ EVALUATOR = (
 )
 _VARIABLE_GROUPS = frozenset({"special variables", "protected variables", "function variables", "class variables"})
 
+# After configurationDone, debugpy 1.8 logs its environment before
+# running the target. Even with logging off it scans every distribution,
+# raising and catching hundreds of exceptions. Wrap only that one call
+# in the target. Keep the log output and restore tracing before user code.
+_QUIET_DEBUGPY_STARTUP = """\
+def _quiet_debugpy_startup(modules):
+    debugpy = modules["debugpy"]
+    if not debugpy.__version__.startswith("1.8."):
+        return
+    log = modules["debugpy.server.cli"].log
+    describe = log.describe_environment
+    trace = debugpy.trace_this_thread
+
+    def describe_once(header):
+        log.describe_environment = describe
+        if header != "Pre-launch environment:":
+            return describe(header)
+        trace(False)
+        try:
+            return describe(header)
+        finally:
+            trace(True)
+
+    log.describe_environment = describe_once
+
+_quiet_debugpy_startup(__import__("sys").modules)
+del _quiet_debugpy_startup
+"""
+
 # debugpy 1.8.22 rejects packets over 0xFFFFFF bytes. The exception
 # message can appear three times. Leave about 1 MiB for frames and metadata.
 _DEBUGPY_MESSAGE_BYTES = 5 * 1024 * 1024
@@ -864,6 +893,20 @@ class DAPClient:
     def goto(self, thread_id: int, target_id: int) -> dict[str, Any]:
         """Jump execution to a goto target."""
         return self._resume("goto", {"threadId": thread_id, "targetId": target_id})
+
+    def quiet_debugpy_startup(self) -> None:
+        """Keep a restored exception selection out of debugpy's own package scan."""
+        # With no line or function breakpoints, this may be the first
+        # read since attach. debugpy identifies itself before initialized.
+        if not self._debugpy:
+            self.wait_for_event("initialized")
+        if not self._debugpy:
+            return
+        seq = self.send_request("evaluate", {"expression": _QUIET_DEBUGPY_STARTUP, "context": "watch"})
+        if not self.wait_for_response(seq).get("success"):
+            # A custom debugger may not have the same CLI. Preserve the
+            # requested breakpoints even if we cannot suppress the noise.
+            logger.warning("Could not disable tracing for debugpy's package scan. Startup exceptions may cause stops.")
 
     def configuration_done(self) -> dict[str, Any]:
         seq = self.send_request("configurationDone")

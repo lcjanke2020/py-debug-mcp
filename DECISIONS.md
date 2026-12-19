@@ -1,5 +1,21 @@
 # Design decisions
 
+## 2026-12-19 · Keep saved exception breakpoints active from the first line
+
+After configuration, debugpy 1.8 scans installed packages for its log.
+It can raise and catch hundreds of exceptions before running the program.
+For a saved `raised` filter or `always` type, use a frame-less DAP evaluation
+to wrap that single log call with `debugpy.trace_this_thread`. Install the
+wrapper before enabling exception stops. The evaluation itself can otherwise
+stall during setup.
+
+Waiting for a program breakpoint would miss earlier exceptions and fail
+for saves with no line breakpoints. A filename filter would hide real
+exceptions in the same libraries. We depend on a private debugpy logging
+hook and skip tracing any code the scan calls. If the hook is unavailable,
+keep the saved selection and allow startup stops. Live edits take effect
+immediately and can still catch the scan.
+
 ## 2026-12-19 · Page stack traces without changing the current stop
 
 Keep the first 20 frames for pause summaries. On the first default

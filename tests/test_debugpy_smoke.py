@@ -1147,6 +1147,47 @@ def test_a_hit_count_starts_again_when_the_breakpoints_of_the_file_change(manage
     assert _passes_that_stop(session, stop) == [6]
 
 
+@pytest.mark.parametrize("target", [{"script": "app.py"}, {"module": "app", "primary_file": "app.py"}])
+def test_restore_raised_skips_debugger_metadata_scan(manager, tmp_path, isolated_state, target) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    script = project / "app.py"
+    script.write_text("import threading, time\ntry: raise FileNotFoundError('from app')\nexcept FileNotFoundError: pass\n", encoding="utf-8")
+    launch = {**target, "cwd": str(project), "python_executable": sys.executable}
+    session = manager.create_session(**launch, breakpoint_lines=[2])
+    assert session.wait_for_stopped(timeout=15)["line"] == 2
+    session.set_exception_breakpoints(["raised"])
+    session.save_breakpoint_config("raised")
+    manager.terminate_session(session.session_id)
+
+    review = BreakpointConfig(str(project), "raised").inspect()
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="raised", breakpoint_confirmation=review["confirmation"])
+    stop = restored.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["file"], stop["line"]) == ("breakpoint", str(script), 2)
+    restored.continue_execution(stop["thread_id"])
+    stop = restored.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["exception_text"], stop["exception_description"]) == ("exception", "FileNotFoundError", "from app")
+
+
+def test_restore_always_catches_first_line_without_line_breakpoints(manager, tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    script = project / "app.py"
+    script.write_text("try: raise FileNotFoundError('from app')\nexcept FileNotFoundError: pass\n", encoding="utf-8")
+    launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
+    session = manager.create_session(**launch, breakpoint_lines=[1])
+    assert session.wait_for_stopped(timeout=15)["line"] == 1
+    session.remove_breakpoints([1])
+    session.set_exception_breakpoints([], {"FileNotFoundError": "always"})
+    session.save_breakpoint_config("errors")
+    manager.terminate_session(session.session_id)
+
+    review = BreakpointConfig(str(project), "errors").inspect()
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="errors", breakpoint_confirmation=review["confirmation"])
+    stop = restored.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["file"], stop["line"], stop["exception_description"]) == ("exception", str(script), 1, "from app")
+
+
 def test_a_raised_exception_stops_in_every_function_it_reaches(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text(
         "def inner():\n"
