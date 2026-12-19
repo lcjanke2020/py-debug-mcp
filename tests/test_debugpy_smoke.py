@@ -575,6 +575,28 @@ def test_evaluation_writes_require_a_safe_local_path(manager, tmp_path) -> None:
     assert session.evaluate("(last_a[0], last_b[0], last_c[0], len(a), len(b), len(c))", frame) == "(7, 8, 9, 1, 1, 1)"
 
 
+def test_evaluation_makes_an_indexed_path_read_only(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[[1]], [[2]]]\noriginal = items.copy()\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+
+    def child(ref, name):
+        return next(v["variablesReference"] for v in session.get_variables(ref)["body"]["variables"] if v["name"] == name)
+
+    # After the pop, items[0] names the element that remains.
+    first = child(child(frame, "items"), "0")
+    popped = session.evaluate_expression("items.pop(0)", frame)["variables_reference"]
+    assert popped == first
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(popped, "0", "[99]")
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(child(popped, "0"), "0", "99")
+    assert session.evaluate("(original[0][0][0], original[1][0][0])", frame) == "(1, 2)"
+    # A fresh listing gives the removed element a path that still names it.
+    session.set_variable(child(child(child(frame, "original"), "0"), "0"), "0", "99")
+    assert session.evaluate("(original[0][0][0], original[1][0][0])", frame) == "(99, 2)"
+
+
 def test_set_variable_accepts_the_stopped_frame_as_locals(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("def run():\n    n = 42\n    print(n)\nrun()\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)

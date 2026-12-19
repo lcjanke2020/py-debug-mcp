@@ -20,9 +20,19 @@ one extra `scopes` request. Each thread loses its references when it moves.
 
 debugpy can turn an assignment into `items.pop()[0] = 99`, removing
 another list and changing the wrong object. Reject writes if any paused
-owner has only an evaluation path. A direct evaluation preserves an
-existing local alias, but listing children can replace debugpy's assignment
-path. Callers may need to list Locals again to restore a writable name.
+owner has only an evaluation path. debugpy keeps the path an object
+already has when an evaluation returns it. Keep the object writable only
+if that path is a variable name from Locals or Globals. An index such as
+`items[0]` names the next element after `items.pop(0)`, so that result
+becomes read-only until a listing gives it a new path. Rejecting every
+earlier path would be simpler, but a client would then list Locals again
+after each evaluation. Listing children can also replace debugpy's
+assignment path. Callers may need to list Locals again to restore a
+writable name.
+
+References listed before an evaluation keep their paths. We don't track
+which containers an expression changed. Callers list a changed container
+again before writing through its entries.
 
 ## 2026-12-18 · Which threads resumed
 

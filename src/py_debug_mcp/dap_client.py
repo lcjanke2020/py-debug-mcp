@@ -90,6 +90,8 @@ class _ExceptionStop(NamedTuple):
 class _VariableReference(NamedTuple):
     scope: tuple[int, str] | None = None
     read_only: bool = False
+    # debugpy assigns through a variable name listed in Locals or Globals.
+    named: bool = False
 
 
 type _References = dict[int, _VariableReference]
@@ -361,9 +363,13 @@ class DAPClient:
             # Keep the acknowledgement so callers need not repeat a side effect.
             del body["variablesReference"]
             return
-        # debugpy keeps an existing assignment path for a direct alias.
         for refs in owners.values():
-            refs.setdefault(reference, _VariableReference(read_only=read_only))
+            known = refs.get(reference)
+            # debugpy keeps the assignment path an object already has. A
+            # variable name still identifies it after the expression ran.
+            # An index such as items[0] can name the next element.
+            if known is None or (read_only and known.scope is None and not known.named):
+                refs[reference] = _VariableReference(read_only=read_only)
 
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""
@@ -952,8 +958,9 @@ class DAPClient:
         for refs in owners.values():
             parent = refs[variables_reference]
             # Unlike evaluate, listing children replaces debugpy's assignment
-            # path. Groups share the scope, other children are containers.
-            child = _VariableReference(read_only=parent.read_only)
+            # path. Groups share the scope. A scope lists variable names,
+            # a container lists indexes and attributes.
+            child = _VariableReference(read_only=parent.read_only, named=parent.scope is not None)
             for variable in resp["body"]["variables"]:
                 if reference := variable.get("variablesReference"):
                     refs[reference] = parent if variable.get("name") in _VARIABLE_GROUPS else child
