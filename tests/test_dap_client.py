@@ -589,7 +589,8 @@ class TestEvaluationReferences:
             client.set_variable(12, "n", "5")
         assert [request.args[0] for request in send.call_args_list] == ["evaluate", "setExpression"]
 
-    def test_shared_value_and_children_survive_until_the_last_owner_resumes(self, wired) -> None:
+    @pytest.mark.parametrize(("first", "last"), [(2, 1), (1, 2)])
+    def test_shared_value_and_children_survive_until_the_last_owner_resumes(self, wired, first, last) -> None:
         client, peer = wired
         for tid in (1, 2):
             peer.sendall(_stopped(thread_id=tid) + _reply(2 * tid - 1, stackFrames=[{"id": 10 * tid}]))
@@ -598,15 +599,47 @@ class TestEvaluationReferences:
             client.evaluate("shared", 10 * tid)
         peer.sendall(_reply(5, variables=[{"name": "0", "variablesReference": 43}]))
         client.variables(42)
-        peer.sendall(_continued(thread_id=2, all_threads=False) + _reply(6, variables=[{"name": "0", "value": "3"}]))
+        peer.sendall(_continued(thread_id=first, all_threads=False) + _reply(6, variables=[{"name": "0", "value": "3"}]))
         assert client.variables(43)["body"]["variables"][0]["value"] == "3"
         peer.sendall(_reply(7, variables=[{"name": "0", "variablesReference": 43}]))
         client.variables(42)
-        peer.sendall(_continued(thread_id=1, all_threads=False))
+        peer.sendall(_continued(thread_id=last, all_threads=False))
         with patch.object(client, "send_request", side_effect=AssertionError):
             for ref in (42, 43):
                 with pytest.raises(RuntimeError, match="stale"):
                     client.variables(ref)
+
+    def test_a_listing_fails_when_one_of_two_owners_resumes(self, wired) -> None:
+        client, peer = wired
+        for tid in (1, 2):
+            peer.sendall(_stopped(thread_id=tid) + _reply(2 * tid - 1, stackFrames=[{"id": 10 * tid}]))
+            client.stack_trace(tid)
+            peer.sendall(_reply(2 * tid, result="[[3]]", variablesReference=42))
+            client.evaluate("shared", 10 * tid)
+        wait = client.wait_for_response
+
+        def resume(seq):
+            peer.sendall(_continued(thread_id=2, all_threads=False) + _reply(seq, variables=[{"name": "0", "variablesReference": 43}]))
+            return wait(seq)
+
+        # debugpy registers the children with one owner and does not say which.
+        with patch.object(client, "wait_for_response", side_effect=resume), pytest.raises(RuntimeError, match="Retry if another paused thread"):
+            client.variables(42)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
+            client.variables(43)
+        # The thread that is still paused can list the value again.
+        peer.sendall(_reply(6, variables=[{"name": "0", "variablesReference": 43}]) + _reply(7, variables=[{"name": "0", "value": "3"}]))
+        client.variables(42)
+        assert client.variables(43)["body"]["variables"][0]["value"] == "3"
+
+    def test_a_partial_resume_retires_a_value_without_a_known_thread(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, result="[3]", variablesReference=12) + _reply(2, variables=[]))
+        client.evaluate("items", 11)
+        client.variables(12)
+        peer.sendall(_continued(thread_id=2, all_threads=False))
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
+            client.variables(12)
 
     @pytest.fixture
     def evaluated(self, wired) -> tuple[DAPClient, socket.socket]:
