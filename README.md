@@ -28,18 +28,16 @@ The server requires Python 3.14+. [uv](https://docs.astral.sh/uv/) can install i
 
 On Windows 11 x64, run these commands in PowerShell. Windows process tree cleanup requires 0.1.3 or later.
 
-Use 0.1.4 or later for breakpoint IDs, exception summaries and tracebacks, and expandable evaluation results. Stop any running server before upgrading. The install command replaces an older version pin.
+Use 0.1.5 or later to break on a function by name, step into a chosen call, select exception types and inspect stack frames beyond the first 20. Stop any running server before upgrading. The install command replaces an older version pin.
 
 ```bash
-uv tool install --python 3.14 "py-debug-mcp>=0.1.4"
+uv tool install --python 3.14 "py-debug-mcp>=0.1.5"
 py-debug-mcp
 ```
 
-To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.4" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.4"`.
+To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.5" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.5"`.
 
 ### From a local checkout
-
-To try the 0.1.5 features before release, run the server from source. The 0.1.4 release has 35 tools.
 
 ```bash
 uv sync --dev

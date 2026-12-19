@@ -4,13 +4,23 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
-## Unreleased
+## 0.1.5
 
-- **Fixed.** Restoring `raised` or an `always` exception type skips stops in debugpy 1.8's pre-launch package scan. Exceptions in your program can still stop on the first line. When enabling either setting in a live session, wait for a program breakpoint first.
-- **Additive.** `get_stack_trace` takes optional `start_frame` and `frame_count` arguments. The default remains the first 20 frames. Use any page's frame IDs at the same pause.
+### Breakpoints and exceptions
+
+- **Additive.** `set_function_breakpoints(session_id, names)` replaces the session's function breakpoints. Pass `names=[]` to clear them without changing line breakpoints. `list_function_breakpoints` returns the latest results. Named configurations save `function_names`, and `create_session` returns fresh `function_results` on restore. Older servers can still read saves that use only the earlier features.
 - **Additive.** `set_exception_breakpoints` accepts `filters=[]` with `exception_types`, a map from exception classes to break modes. Each successful call replaces the previous selection. Only built-in exceptions can be saved. Select application classes by a module-level name in a live session once the module and its parent packages have finished loading. If the server cannot verify a class in the target, it rejects the entire edit and keeps the previous selection.
-- **Additive.** `get_step_in_targets(session_id, frame_id)` lists calls in `data.body.targets`. Pass an optional `target_id` to `step_in` to choose one at the current pause.
-- **Additive.** `set_function_breakpoints(session_id, names)` replaces the session's function breakpoints. `list_function_breakpoints` returns the latest results. Named configurations save `function_names`, and `create_session` returns fresh `function_results` on restore. Older servers can still read saves that use only the earlier features.
+- **Fixed.** Restoring `raised` or an `always` exception type skips stops in debugpy 1.8's pre-launch package scan. Exceptions in your program can still stop on the first line. When enabling either setting in a live session, wait for a program breakpoint first.
+
+### Stepping and stack frames
+
+- **Additive.** `get_step_in_targets(session_id, frame_id)` lists calls in `data.body.targets`. Pass an optional `target_id` to `step_in` to choose one. Use the latest list for the paused thread. Refresh it at every stop because IDs can be reused.
+- **Additive.** `get_stack_trace` takes optional `start_frame` and `frame_count` arguments. The default remains the first 20 frames. Use any page's frame IDs at the same pause.
+
+### Known limitations
+
+- A lone Unicode surrogate in a custom `__repr__` can still cause a serialization error after an expression runs. Check for side effects before retrying. Use `get_status` to recover a pause if a watch causes this error.
+- After changing a container, list its entries again before writing through an index. If a watch inspected an object that you later assigned to a variable, look up the variable in Locals or Globals first. A stale assignment path can change the wrong element.
 
 ## 0.1.4
 
