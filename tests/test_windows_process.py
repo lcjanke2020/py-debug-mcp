@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
@@ -69,10 +70,36 @@ def manager() -> Iterator[SessionManager]:
         sessions.terminate_all()
 
 
+def _read_pid(path: Path, timeout: float = 20) -> int:
+    # The renamed file can be visible before Windows lets us open it.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return int(path.read_text())
+        except (FileNotFoundError, PermissionError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+def test_read_pid_waits_for_read_access() -> None:
+    path = Mock(spec=Path)
+    path.read_text.side_effect = [FileNotFoundError(), PermissionError(), "123"]
+    assert _read_pid(path) == 123
+
+
+def test_read_pid_reports_persistent_denial_and_invalid_data() -> None:
+    path = Mock(spec=Path)
+    path.read_text.side_effect = [PermissionError("denied"), "invalid"]
+    with pytest.raises(PermissionError, match="denied"):
+        _read_pid(path, timeout=0)
+    with pytest.raises(ValueError, match="invalid"):
+        _read_pid(path)
+
+
 @contextmanager
 def _watch(path: Path) -> Iterator[int]:
-    assert wait_until(path.exists, timeout=20), f"no PID recorded in {path}"
-    pid = int(path.read_text())
+    pid = _read_pid(path)
     handle = win._open(0x100000, 0, pid)  # noqa: SLF001 - SYNCHRONIZE
     if not handle:
         raise ct.WinError(ct.get_last_error())
@@ -277,7 +304,7 @@ def test_capture_precedes_debugger_disconnect(manager, tmp_path: Path, monkeypat
     assert session.dap is not None
     child_pid = project / "child.pid"
     with _watch(child_pid) as child:
-        pid = int(child_pid.read_text())
+        pid = _read_pid(child_pid)
         events = []
         original = win._open  # noqa: SLF001
         original_disconnect = session.dap.disconnect
@@ -330,7 +357,7 @@ def test_denied_child_handle_still_stops_job(manager, tmp_path: Path, monkeypatc
     session = manager.create_session(cwd=str(tmp_path), script="app.py", breakpoint_lines=[], python_executable=sys.executable)
     child_pid = tmp_path / "child.pid"
     with _watch(child_pid) as child:
-        denied = int(child_pid.read_text())
+        denied = _read_pid(child_pid)
         original = win._open  # noqa: SLF001
 
         def open_except_child(access, inherit, pid):
