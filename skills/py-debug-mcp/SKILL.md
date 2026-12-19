@@ -71,7 +71,7 @@ Use this skill when you need to:
 ### 1. Install `py-debug-mcp`
 
 ```bash
-uv tool install --python 3.14 "py-debug-mcp>=0.1.3"
+uv tool install --python 3.14 "py-debug-mcp>=0.1.4"
 ```
 
 > The server supplies debugpy for local launches. Set `cwd` to the target
@@ -167,7 +167,7 @@ flowchart LR
 ### Install via `uv tool install` (recommended)
 
 ```bash
-uv tool install --python 3.14 "py-debug-mcp>=0.1.3"
+uv tool install --python 3.14 "py-debug-mcp>=0.1.4"
 ```
 
 This installs `py-debug-mcp` as a globally available command in an

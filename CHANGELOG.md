@@ -4,13 +4,24 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
-## Unreleased
+## 0.1.4
+
+### Breakpoints and exceptions
+
+- **Additive.** `create_session`, `add_breakpoints` and `remove_breakpoints` include `breakpoint_id` in each result when available. Match it to `hit_breakpoint_ids` from `wait_for_stopped` or paused `get_status`. Zero is a valid breakpoint ID. Use `list_breakpoints(include_results=True)` to recover current IDs after reconnecting.
+- **Additive.** On exception stops, `wait_for_stopped` and `get_status` include the debugger's `exception_text` (usually the type) and `exception_description` (usually the message) when supplied. Each field escapes lone surrogates and includes a truncation notice if it exceeds 2,000 characters.
+- **Additive.** `get_exception_info(session_id, thread_id)` returns the adapter's `exceptionInfo` response in `data`. Read `data.body.exceptionId`, `breakMode` and the optional description and nested details, including `details.stackTrace`. Each text field allows 32,000 characters including any truncation notice. Long tracebacks keep both ends. The thread must still be paused on an exception.
+
+### Inspecting values
 
 - **Additive.** `evaluate_expression` keeps the `data.result` string and includes `data.type` and `data.variables_reference` when available. Pass a positive reference to `get_variables` to inspect children without evaluating the expression again. Zero means no children. References obtained only through evaluation are read-only, and their entries omit `evaluateName`. Watch results are unchanged.
 - **Fixed.** `get_scopes` rejects expired frames and `get_variables` rejects unknown or expired references. Use a frame from the current pause or `get_stack_trace`.
-- **Additive.** `get_exception_info(session_id, thread_id)` returns the adapter's `exceptionInfo` response in `data`. Read `data.body.exceptionId`, `breakMode` and the optional description and nested details, including `details.stackTrace`. Each text field allows 32,000 characters including any truncation notice. Long tracebacks keep both ends. The thread must still be paused on an exception.
-- **Additive.** `create_session`, `add_breakpoints` and `remove_breakpoints` include `breakpoint_id` in each result when available. Match it to `hit_breakpoint_ids` from `wait_for_stopped` or paused `get_status`. Use `list_breakpoints(include_results=True)` to recover current IDs after reconnecting.
-- **Additive.** On exception stops, `wait_for_stopped` and `get_status` include the debugger's `exception_text` (usually the type) and `exception_description` (usually the message) when supplied. Each field escapes lone surrogates and includes a truncation notice if it exceeds 2,000 characters.
+
+### Known limitations
+
+- Restoring the `raised` exception filter can cause repeated stops in Python startup code. Save the configuration without `raised`. At the first program breakpoint, call `deselect_breakpoint_config` before enabling `raised` so the filter stays out of the saved copy.
+- A lone Unicode surrogate in a custom `__repr__` can prevent the server from returning a value. An expression may already have run when the client sees a serialization error. Check the program state before retrying.
+- After a container changes, `set_variable` can write to the wrong element through an earlier reference, including one whose path came from a watch. List the container or the new variable again through Locals or Globals before writing.
 
 ## 0.1.3
 
