@@ -608,6 +608,35 @@ def test_an_assigned_variable_stays_writable_after_evaluating_it(manager, tmp_pa
     assert session.evaluate("last", frame) == "[[7]]"
 
 
+def test_assignment_result_keeps_the_path_an_evaluation_gave(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[1, 2], [3, 4]]\nalias = None\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    # debugpy knows [3, 4] as items[-1] and keeps that path after the assignment.
+    evaluated = session.evaluate_expression("items[-1]", frame)["variables_reference"]
+    assert session.set_variable(frame, "alias", "items.pop()")["body"]["variablesReference"] == evaluated
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(evaluated, "0", "99")
+    assert session.evaluate("(items[0][0], alias[0], len(items))", frame) == "(1, 3, 1)"
+    # A fresh listing names the list through alias.
+    listed = {v["name"]: v for v in session.get_variables(frame)["body"]["variables"]}
+    session.set_variable(listed["alias"]["variablesReference"], "0", "99")
+    assert session.evaluate("(items[0][0], alias[0], len(items))", frame) == "(1, 99, 1)"
+
+
+def test_evaluation_makes_an_assigned_element_read_only(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[[1]], [[2]]]\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    listed = {v["name"]: v for v in session.get_variables(frame)["body"]["variables"]}
+    # debugpy knows the new list as items[0], which is an index and not a name.
+    assigned = session.set_variable(listed["items"]["variablesReference"], "0", "[[5]]")["body"]["variablesReference"]
+    assert session.evaluate_expression("items.pop(0)", frame)["variables_reference"] == assigned
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(assigned, "0", "[99]")
+    assert session.evaluate("(items[0][0][0], len(items))", frame) == "(2, 1)"
+
+
 def test_children_of_an_evaluated_value_omit_the_expression(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("items = [[1, 2], [3, 4]]\nprint(items)\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
