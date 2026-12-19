@@ -454,6 +454,25 @@ def _reply(seq: int, **body: Any) -> bytes:
 
 
 class TestEvaluationReferences:
+    def test_shared_value_and_children_survive_until_the_last_owner_resumes(self, wired) -> None:
+        client, peer = wired
+        for tid in (1, 2):
+            peer.sendall(_stopped(thread_id=tid) + _reply(2 * tid - 1, stackFrames=[{"id": 10 * tid}]))
+            client.stack_trace(tid)
+            peer.sendall(_reply(2 * tid, result="[[3]]", variablesReference=42))
+            client.evaluate("shared", 10 * tid)
+        peer.sendall(_reply(5, variables=[{"name": "0", "variablesReference": 43}]))
+        client.variables(42)
+        peer.sendall(_continued(thread_id=2, all_threads=False) + _reply(6, variables=[{"name": "0", "value": "3"}]))
+        assert client.variables(43)["body"]["variables"][0]["value"] == "3"
+        peer.sendall(_reply(7, variables=[{"name": "0", "variablesReference": 43}]))
+        client.variables(42)
+        peer.sendall(_continued(thread_id=1, all_threads=False))
+        with patch.object(client, "send_request", side_effect=AssertionError):
+            for ref in (42, 43):
+                with pytest.raises(RuntimeError, match="stale"):
+                    client.variables(ref)
+
     @pytest.fixture
     def evaluated(self, wired) -> tuple[DAPClient, socket.socket]:
         client, peer = wired
@@ -497,14 +516,22 @@ class TestEvaluationReferences:
                 with pytest.raises(RuntimeError, match="unknown variables_reference"):
                     client.set_variable(ref, "0", "4")
 
-    def test_resume_during_evaluation_keeps_only_the_display_data(self, wired) -> None:
+    @pytest.mark.parametrize("tracked", [True, False])
+    def test_resume_during_evaluation_keeps_only_the_display_data(self, wired, tracked) -> None:
         client, peer = wired
-        peer.sendall(_reply(1, stackFrames=[{"id": 11}]))
-        client.stack_trace(1)
-        peer.sendall(_continued() + _reply(2, result="[3]", type="list", variablesReference=12))
+        if tracked:
+            peer.sendall(_reply(1, stackFrames=[{"id": 11}]))
+            client.stack_trace(1)
+        peer.sendall(_continued() + _reply(2 if tracked else 1, result="[3]", type="list", variablesReference=12))
         assert client.evaluate("items.pop()", 11)["body"] == {"result": "[3]", "type": "list"}
         with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
             client.variables(12)
+
+    def test_resume_during_scopes_without_a_stack_trace(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_continued() + _reply(1, scopes=[{"name": "Locals", "variablesReference": 12}]))
+        with pytest.raises(RuntimeError, match="expired"):
+            client.scopes(11)
 
     def test_other_scopes_remain_readable_and_scalars_are_not_expandable(self, wired) -> None:
         client, peer = wired
