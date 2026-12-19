@@ -28,14 +28,14 @@ The server requires Python 3.14+. [uv](https://docs.astral.sh/uv/) can install i
 
 On Windows 11 x64, run these commands in PowerShell. Windows process tree cleanup requires 0.1.3 or later.
 
-Stop any running server before upgrading. The install command replaces an older version pin.
+Use 0.1.4 or later for breakpoint IDs, exception summaries and tracebacks, and expandable evaluation results. Stop any running server before upgrading. The install command replaces an older version pin.
 
 ```bash
-uv tool install --python 3.14 "py-debug-mcp>=0.1.3"
+uv tool install --python 3.14 "py-debug-mcp>=0.1.4"
 py-debug-mcp
 ```
 
-To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.3" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.3"`.
+To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.4" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.4"`.
 
 ### From a local checkout
 
@@ -266,6 +266,7 @@ delete_breakpoint_config(cwd=project, name="hello")
 ```
 
 - **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages and exception filters. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
+- **Startup exceptions.** Restoring `raised` can stop repeatedly in Python startup code before the first line of your program. Save without `raised`. At your first program breakpoint, call `deselect_breakpoint_config(session_id=session)` before enabling `raised` with `set_exception_breakpoints`. This keeps the filter out of the saved copy.
 - **Changed files.** Check `created["data"]["results"]` for each requested line. A missing source file may be unverified and a line may move to nearby code. The saved request stays at the original line until you edit it.
 - **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths before launch and again during debugger setup. Only use wrappers that see the same project at the same paths. The server checks the directory's filesystem identifier on Linux or its creation time and file ID where available on macOS and Windows. These checks cannot distinguish changes made within the same directory, such as switching branches.
 - **Stop saving edits.** `list_sessions` shows the selected `breakpoint_config`. Call `deselect_breakpoint_config(session_id=session)` to return to session-only edits with all live breakpoints and filters intact. This leaves the saved copy unchanged. Deselect before adding breakpoints in libraries outside the project.
@@ -359,11 +360,16 @@ if ref > 0:
 
 `data.result` is the display string, including `<error: ...>` on evaluation failure. The debugger can omit `data.type` or `data.variables_reference`. Zero means there are no children. To go deeper, pass a child's positive `variablesReference` to `get_variables`.
 
+If the client reports `Error serializing to JSON`, the expression may already have run. Check for side effects before retrying. If a watch caused this error during `wait_for_stopped`, use `get_status` to recover the pause. A second wait can time out because the first call already collected the stop.
+
 Entries under an evaluation result omit `evaluateName`, unless the object is already known by a variable name from Locals or Globals. debugpy otherwise builds that name from the expression, such as `items.pop()[0]`, so evaluating it would remove the other list. debugpy can include groups and `len()` alongside the numbered entries. Use references while the same thread is paused. Get fresh ones after a resume, step or jump. Expressions can change the program even if they fail.
 
 ### Changing a variable
 
-Evaluation results and their children are for inspection. Writing through `items.pop()` could remove another list. To change a named variable that points to the same object, list it again through Locals or Globals and use the reference from that listing. After an expression changes a container or rebinds a variable, list it again before writing through its entries. debugpy assigns through a path such as `items[0]`, which names the next element after `items.pop(0)`. After `(x := y)`, the path `x` names the other object.
+Evaluation results and their children are for inspection. Writing through `items.pop()` could remove another list. Before writing, refresh the path debugpy will use for the assignment.
+
+- **Changed container.** After `items.pop(0)`, the path `items[0]` names the next element. Call `get_variables` on `items` again and select the entry you want. Listing Locals alone leaves old indices in place.
+- **New or rebound variable.** After `(x := y)`, look up `x` again through Locals or Globals and use its current reference. A watch on `items[-1]` returns only text, but debugpy can remember that path. If you then assign `items.pop()` to `last`, writing through the assignment result can change the remaining list. Look up `last` in Locals first.
 
 Use `get_scopes` and `get_variables` at the current stop. Pass `set_variable` the scope or container's `variables_reference`, the exact name of an existing variable and a Python expression for the new value. For example, `name="rate", value="rate + 2"` adds two to the current rate. A misspelled local or a value such as `"rate +"` fails the call. A valid assignment can leave the value unchanged.
 

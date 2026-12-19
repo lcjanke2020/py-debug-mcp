@@ -41,9 +41,10 @@ $launcher = Join-Path $serviceDir 'serve.py'
 $log = Join-Path $serviceDir 'server.log'
 ```
 
-Use [uv](https://docs.astral.sh/uv/) and py-debug-mcp 0.1.3 or later.
-Older releases can leave child processes running when the task stops.
-For a fresh install, run `uv tool install --python 3.14 "py-debug-mcp>=0.1.3"`
+Use [uv](https://docs.astral.sh/uv/). Windows process tree cleanup requires
+py-debug-mcp 0.1.3 or later. Earlier releases can leave child processes
+running when the task stops.
+For a fresh install, run `uv tool install --python 3.14 "py-debug-mcp>=0.1.4"`
 or run `uv tool install --python 3.14 .` from a trusted checkout with
 [Windows Job Object cleanup](https://github.com/lcjanke2020/py-debug-mcp/pull/21).
 If you already have the tool installed, check it below before replacing anything.
@@ -67,7 +68,7 @@ Check the interpreter and cleanup implementation. If either import fails,
 stop here. If you already registered a task, follow the
 [upgrade instructions](#6-stop-update-or-remove). Otherwise, stop any
 running server before replacing an older tool. For PyPI, run
-`uv tool install --python 3.14 "py-debug-mcp>=0.1.3"`. This also replaces
+`uv tool install --python 3.14 "py-debug-mcp>=0.1.4"`. This also replaces
 an older pin. For a source install, run `uv tool install --reinstall --python 3.14 .`
 in the updated checkout. Then repeat the checks below.
 
@@ -242,8 +243,8 @@ Stopping leaves the sign-in trigger in place.
 - **Upgrade** while stopped. For a tool installed from source, run
   `uv tool install --reinstall --python 3.14 .` in the updated checkout.
   For PyPI, `uv tool upgrade py-debug-mcp` respects the original version
-  constraints. To replace a pin below 0.1.3, run
-  `uv tool install --python 3.14 "py-debug-mcp>=0.1.3"` instead.
+  constraints. To replace a pin below 0.1.4, run
+  `uv tool install --python 3.14 "py-debug-mcp>=0.1.4"` instead.
   For a development environment rerun `uv sync --dev`.
   Repeat [step 1](#1-identify-the-account-and-installation)
   with the same port, then [preview the task](#3-preview-the-task).

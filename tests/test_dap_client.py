@@ -477,16 +477,24 @@ class TestEvaluationReferences:
         peer.sendall(_reply(3, scopes=[]))
         client.scopes(11, require_current=True)
 
-    def test_frames_below_the_returned_page_are_current(self, wired) -> None:
+    def test_a_complete_stack_needs_only_one_request(self, wired) -> None:
+        client, peer = wired
+        # Answer an unexpected second request too so the assertion fails without a timeout.
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}], totalFrames=1) + _reply(2, stackFrames=[]))
+        with patch.object(client, "send_request", wraps=client.send_request) as send:
+            client.stack_trace(1)
+        send.assert_called_once_with("stackTrace", {"threadId": 1, "startFrame": 0, "levels": 20})
+
+    def test_frames_on_both_pages_are_current(self, wired) -> None:
         client, peer = wired
         peer.sendall(_reply(1, stackFrames=[{"id": 11}], totalFrames=3) + _reply(2, stackFrames=[{"id": 12}, {"id": 13}]))
         with patch.object(client, "send_request", wraps=client.send_request) as send:
             # The caller still gets the page it asked for.
             assert client.stack_trace(1)["body"]["stackFrames"] == [{"id": 11}]
         assert send.call_args_list[1].args == ("stackTrace", {"threadId": 1, "startFrame": 1})
-        peer.sendall(_reply(3, scopes=[]) + _reply(4, scopes=[]))
-        client.scopes(12, require_current=True)
-        client.scopes(13, require_current=True)
+        for seq, frame_id in enumerate((11, 12, 13), start=3):
+            peer.sendall(_reply(seq, scopes=[]))
+            client.scopes(frame_id, require_current=True)
 
     def test_a_failed_read_of_deeper_frames_leaves_them_unknown(self, wired) -> None:
         client, peer = wired

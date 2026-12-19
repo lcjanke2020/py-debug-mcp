@@ -103,6 +103,19 @@ Common clues in the error:
 3. Confirm the target actually executes through that code path and is not inside a child process spawned via `subprocess` or `multiprocessing` (child processes run without the debugger).
 4. If you set a **logpoint** (`log_messages` in `add_breakpoints`), remember logpoints do not pause execution. Read their output from `get_status` under `debugger_output`, not program `stdout`.
 
+## Error serializing to JSON
+
+A custom `__repr__` that returns a lone Unicode surrogate can cause a
+`UnicodeEncodeError` while the server prepares the reply.
+
+- For `evaluate_expression`, check for side effects before retrying. The
+  expression may already have run.
+- For `get_variables`, one such object can prevent the entire scope from
+  displaying. Inspect individual values with simple expressions instead.
+- For `wait_for_stopped`, a watch can trigger the error after the stop
+  has been collected. Call `get_status` to inspect the pause without
+  evaluating watches. Remove the offending watch before continuing.
+
 ## Resume, step, or goto rejected ("The program is not paused")
 
 The error starts with `The program is not paused, so it cannot be

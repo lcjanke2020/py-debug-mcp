@@ -608,6 +608,16 @@ def test_an_assigned_variable_stays_writable_after_evaluating_it(manager, tmp_pa
     assert session.evaluate("last", frame) == "[[7]]"
 
 
+def test_write_through_the_reference_returned_by_a_container_assignment(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[1], [2]]\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    listed = {v["name"]: v for v in session.get_variables(frame)["body"]["variables"]}
+    assigned = session.set_variable(listed["items"]["variablesReference"], "0", "[5]")["body"]["variablesReference"]
+    session.set_variable(assigned, "0", "9")
+    assert session.evaluate("items", frame) == "[[9], [2]]"
+
+
 def test_assignment_result_keeps_the_path_an_evaluation_gave(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("items = [[1, 2], [3, 4]]\nalias = None\nprint(items)\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
@@ -720,6 +730,28 @@ def test_inspect_a_live_frame_below_the_frames_that_get_stack_trace_returns(mana
     assert session.evaluate_expression("items", outer)["variables_reference"] > 0
     session.set_variable(entries(second["frame_id"])["items"]["variablesReference"], "0", "9")
     assert session.evaluate("items", second["frame_id"]) == "[9, 2]"
+
+
+def test_evaluating_another_threads_frame_keeps_its_scopes_available(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "import sys, threading\n"
+        "main_frame = sys._getframe()\n"
+        "def worker():\n"
+        "    print('worker')\n"
+        "t = threading.Thread(target=worker)\n"
+        "t.start()\n"
+        "t.join()\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    main = next(t["id"] for t in session.get_threads()["body"]["threads"] if t["name"] == "MainThread")
+    assert main != stop["thread_id"]
+    frames = session.get_stack_trace(main)["body"]["stackFrames"]
+    module = next(frame["id"] for frame in frames if frame["name"] == "<module>")
+    # debugpy uses the frame ID as the evaluation result's reference too.
+    assert session.evaluate_expression("main_frame", stop["frame_id"])["variables_reference"] == module
+    assert any(scope["name"] == "Locals" for scope in session.get_scopes(module)["body"]["scopes"])
 
 
 def test_get_scopes_for_a_frame_that_a_local_holds(manager, tmp_path) -> None:
