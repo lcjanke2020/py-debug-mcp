@@ -1253,6 +1253,40 @@ def test_step_into_the_second_call(manager, tmp_path) -> None:
         session.step_in(thread, second)
 
 
+@pytest.mark.parametrize("parent_import", [False, True])
+def test_exception_selection_during_partial_import(manager, tmp_path, parent_import) -> None:
+    # A pause here still holds the import lock for errors or its parent.
+    module = "errors"
+    source = "errors.py"
+    definition = "class BadInput(Exception): pass\n"
+    if parent_import:
+        package = tmp_path / "pkg"
+        package.mkdir()
+        (package / "errors.py").write_text(definition, encoding="utf-8")
+        module = "pkg.errors"
+        source = "pkg/__init__.py"
+        definition = "from . import errors\n"
+    (tmp_path / source).write_text(definition + "print('loading')\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        f"import {module}\nprint('loaded')\ntry: raise {module}.BadInput()\nexcept {module}.BadInput: pass\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", primary_file=source, cwd=str(tmp_path), python_executable=sys.executable, breakpoint_lines=[2])
+    first = session.wait_for_stopped(timeout=15)
+    session.add_breakpoints([2], file="app.py")
+    selection = {f"{module}.BadInput": "always"}
+    with pytest.raises(ValueError, match="import"):
+        session.set_exception_breakpoints([], selection)
+    assert session.get_status()["frame_id"] == first["frame_id"]
+    session.continue_execution(first["thread_id"])
+    loaded = session.wait_for_stopped(timeout=15)
+    assert loaded["line"] == 2
+    session.set_exception_breakpoints([], selection)
+    session.continue_execution(loaded["thread_id"])
+    stop = session.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["line"]) == ("exception", 3)
+
+
 def test_invalid_exception_types_preserve_the_pause_and_previous_selection(manager, tmp_path) -> None:
     package = tmp_path / "pkg"
     package.mkdir()

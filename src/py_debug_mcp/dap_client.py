@@ -749,7 +749,12 @@ class DAPClient:
                 parent, _, child = module.rpartition(".")
                 parents.append((parent, child, module))
                 module = parent
+        # A paused import still holds its module lock. debugpy's reader
+        # would block trying to import the same module or parent package.
+        paths = sorted({module for module, _ in names} | {parent for parent, _, _ in parents})
         check = (
+            "if any(getattr(vars(__import__('sys').modules[path]).get('__spec__'), '_initializing', False) "
+            f"for path in {paths!r}): raise ValueError('Import in progress')\n"
             "if not all(vars(modules[parent])[child] is modules[path] "
             f"for modules in [__import__('sys').modules] for parent, child, path in {parents!r}): raise TypeError('Expected a module')\n"
             "if not all(issubclass(vars(__import__('sys').modules[module])[attr], BaseException) "
@@ -759,7 +764,8 @@ class DAPClient:
         if not self.wait_for_response(seq).get("success"):
             raise ValueError(
                 f"Could not verify exception classes in the target: {', '.join(exception_types)}. "
-                "Use built-in exceptions available in its Python version or classes defined in an already loaded module.",
+                "Use built-in exceptions available in its Python version or wait until the class is defined "
+                "and its module and parent packages have finished importing.",
             )
 
     def set_exception_breakpoints(self, filters: list[str], exception_types: ExceptionTypes | None = None) -> dict[str, Any]:

@@ -761,8 +761,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         The server checks all classes in the target with DAP evaluate before
         replacing the selection. Only built-in exceptions can be saved.
         Deselect a saved config before setting application exceptions,
-        and wait until their module has loaded. Modes are always (even if caught),
-        unhandled (uncaught) and userUnhandled (unhandled by user code).
+        and wait for the module and its parent packages to finish importing.
+        Modes are always (even if caught), unhandled (uncaught) and
+        userUnhandled (unhandled by user code).
         Each call replaces the whole selection. Pass filters=[] alone to clear it.
         """
         return await service.set_exception_breakpoints(

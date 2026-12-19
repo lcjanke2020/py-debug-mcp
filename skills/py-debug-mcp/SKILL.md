@@ -298,9 +298,10 @@ filters=[], exception_types={"KeyError": "always"})`. Other modes are
 `unhandled` and `userUnhandled`. Each request replaces the selection.
 Use `filters=[]` alone to clear it. Only built-ins can be saved. Deselect
 before using a name such as `myapp.BadInput` and pause after the class
-is defined. The server checks the whole selection in the target before
-replacing it. Use a loaded module and built-ins available in that Python
-version. debugpy can import modules in the program.
+is defined and its module and parent packages have finished importing.
+The server checks the whole selection in the target before replacing it.
+Use built-ins available in that Python version. debugpy can import modules
+in the program.
 
 If the project directory changed or its identity is uncertain, call
 `get_breakpoint_config(cwd, name)`. Inspect `data.files`, `data.function_names`,
