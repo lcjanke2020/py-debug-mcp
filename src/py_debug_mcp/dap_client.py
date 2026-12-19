@@ -318,10 +318,12 @@ class DAPClient:
             self.current_stop = msg
             self.execution_state = "stopped"
             self._record_exception_stop(body)
-            if "threadId" in body:
-                self._step_targets.pop(body["threadId"], None)
+            if (thread_id := body.get("threadId")) is not None:
+                self._step_targets.pop(thread_id, None)
+                self._registered_stacks.discard(thread_id)
             else:
                 self._step_targets.clear()
+                self._registered_stacks.clear()
         elif event == "thread" and body.get("reason") == "exited" and "threadId" in body:
             self._exception_stops.pop(body["threadId"], None)
             self._scope_hints.pop(body["threadId"], None)
@@ -966,6 +968,7 @@ class DAPClient:
         else:
             # An adapter that ignores startFrame can repeat page one forever.
             self._require_support("supportsDelayedStackTraceLoading", "stack trace pagination")
+        stop = self.current_stop
         refs = self._variable_refs.setdefault(thread_id, {})
         seq = self.send_request(
             "stackTrace",
@@ -980,7 +983,7 @@ class DAPClient:
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
         frames = list(resp["body"]["stackFrames"])
         total = resp["body"].get("totalFrames")
-        register_stack = default_page or (start_frame == 0 and total == len(frames))
+        register_stack = default_page or (start_frame == 0 and type(total) is int and total == len(frames))
         if default_page and thread_id not in self._registered_stacks and type(total) is int and total > len(frames):
             # At the first default lookup, register deeper live frames too.
             # A client can hold an ID from an earlier stop in the same frame.
@@ -995,7 +998,9 @@ class DAPClient:
         for frame in frames:
             frame_id = frame["id"]
             refs[frame_id] = _VariableReference((frame_id, "Locals"))
-        if register_stack:
+        # debugpy can return a snapshot while running, even if a stop
+        # arrives before we read the reply. Keep the next lookup pending.
+        if register_stack and self.execution_state in ("stopped", "partial") and self.current_stop is stop:
             self._registered_stacks.add(thread_id)
             if hints := self._scope_hints.get(thread_id):
                 self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}

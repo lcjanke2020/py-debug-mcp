@@ -345,7 +345,7 @@ stop = wait_for_stopped(session_id=session)["data"]
 
 The list can be empty or include calls on later lines. debugpy 1.8.22 on Python 3.14 can omit calls with keyword arguments. Each entry keeps the adapter's `id`, `label` and any source range. Use the top frame. When you list an older frame, debugpy can accept the target and stop on the return to that frame.
 
-Use only the latest list for the thread at this pause. A new lookup can reuse the same numbers, starting at zero. Refresh after any movement. If the adapter lacks support or rejects a target, the server reports an error. Check `get_status` before retrying. Omit `target_id` for ordinary stepping.
+Use only the latest list for the thread at this pause. A new lookup can reuse the same numbers, starting at zero. Refresh after each new stop, even if another pause reports the same line. If the adapter lacks support or rejects a target, the server reports an error. Check `get_status` before retrying. Omit `target_id` for ordinary stepping.
 
 ### Break on a Python exception type
 

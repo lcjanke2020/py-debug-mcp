@@ -1512,6 +1512,14 @@ class TestStepInTargets:
         with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired target_id"):
             client.step_in(1, 0)
 
+    def test_stop_without_an_owner_expires_all_targets(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_reply(3, targets=[{"id": 0, "label": "first"}]))
+        client.step_in_targets(11)
+        peer.sendall(_frame({"type": "event", "event": "stopped", "body": {"threadId": None}}))
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired target_id"):
+            client.step_in(1, 0)
+
     def test_only_the_latest_list_on_the_right_thread_is_usable(self, paused) -> None:
         client, peer = paused
         peer.sendall(_reply(3, targets=[{"id": 0, "label": "first"}]) + _reply(4, targets=[]))
@@ -1617,6 +1625,26 @@ def test_stack_page_registers_only_the_returned_frames(wired, total) -> None:
     client.scopes(42, require_current=True)
     with pytest.raises(RuntimeError, match="expired frame_id"):
         client.scopes(41, require_current=True)
+
+
+def test_running_snapshot_does_not_hide_a_deep_caller_at_the_next_stop(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1, stackFrames=[{"id": 1}], totalFrames=1))
+    client.stack_trace(1)
+    peer.sendall(_stopped() + _reply(2, stackFrames=[{"id": 2}], totalFrames=2) + _reply(3, stackFrames=[{"id": 3}]))
+    client.stack_trace(1)
+    peer.sendall(_reply(4, scopes=[]))
+    client.scopes(3, require_current=True)
+
+
+def test_malformed_total_does_not_mark_a_short_page_complete(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1, supportsDelayedStackTraceLoading=True) + _stopped() + _reply(2, stackFrames=[{"id": 1}], totalFrames=True))
+    client.initialize()
+    client.stack_trace(1, frame_count=1)
+    peer.sendall(_reply(3, stackFrames=[{"id": 1}, {"id": 2}]) + _reply(4, scopes=[]))
+    client.read_pending_stacks()
+    client.scopes(2, require_current=True)
 
 
 def test_later_page_does_not_hide_an_uncollected_stops_top_frame(wired) -> None:
