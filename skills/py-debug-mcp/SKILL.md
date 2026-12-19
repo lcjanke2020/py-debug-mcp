@@ -42,8 +42,8 @@ from raw MCP tool schemas:
 
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
-> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (35 registered
-> tools). See `CHANGELOG.md` for recent tool contract details, and check
+> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (38 registered
+> tools for 0.1.5, 35 in 0.1.4). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
 > **Repository paths:** Paths in this skill that start with `src/` or
@@ -144,7 +144,7 @@ flowchart LR
     Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
 ```
 
-- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 35 debugging tools.
+- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 38 debugging tools.
 - **SessionManager** (`py_debug_mcp.server.session_manager`) owns active debug sessions and their subprocesses.
 - **DebugSession** wraps a single `debugpy` subprocess plus its DAP TCP connection.
 - **Service layer** (`py_debug_mcp.server.service`) bridges MCP tool calls to the session manager.
@@ -273,9 +273,9 @@ A service restart ends the sessions and requires a fresh launch.
 
 To reuse breakpoints, launch with an explicit project `cwd` containing
 the sources. Call `save_breakpoint_config(session_id, name)` with a new
-name. Further edits to lines, conditions, hit conditions, log messages
-and exception filters update that save. If an edit succeeds only in the
-debugger, the tool reports it. Save under a new name to keep your edits.
+name. Further edits to lines, conditions, hit conditions, log messages,
+function names, exception filters and built-in exception types update
+that save. If an edit succeeds only in the debugger, the tool reports it. Save under a new name to keep your edits.
 
 Use `list_breakpoint_configs(cwd)` to find saved names. Only restore a
 trusted configuration because its expressions can run Python. Pass the
@@ -293,13 +293,29 @@ Save without the `raised` exception filter to avoid repeated stops in
 Python startup code. At the first program breakpoint, deselect the
 configuration before enabling `raised` so the saved copy stays unchanged.
 
+To catch just one type, use `set_exception_breakpoints(session_id,
+filters=[], exception_types={"KeyError": "always"})`. Other modes are
+`unhandled` and `userUnhandled`. Each request replaces the selection.
+Use `filters=[]` alone to clear it. Only built-ins can be saved. Deselect
+before using a name such as `myapp.BadInput` and pause after the class
+is defined. The server checks the whole selection in the target before
+replacing it. Use a loaded module and built-ins available in that Python
+version. debugpy can import modules in the program.
+
 If the project directory changed or its identity is uncertain, call
-`get_breakpoint_config(cwd, name)`. Inspect `data.files` and
-`data.exception_filters` without running them. When
+`get_breakpoint_config(cwd, name)`. Inspect `data.files`, `data.function_names`,
+`data.exception_filters` and `data.exception_types` without running them. When
 `data.confirmation_required` is true, show the user the project and
 saved requests and ask for approval. Only after approval, retry the
 launch with `breakpoint_confirmation=data.confirmation`. Never supply
 a confirmation automatically or reuse one on another launch.
+
+To stop when a function runs, pause before the call and use
+`set_function_breakpoints(session_id, names=["parse"])`. This replaces
+all function names. Use bare names across classes and modules, and
+`names=[]` to clear them. Line breakpoints stay in place. Check
+`list_function_breakpoints(session_id)` for current results or
+`data.function_results` on restore.
 
 A normal debugging session looks like this:
 
@@ -318,8 +334,10 @@ A normal debugging session looks like this:
    - On `"exited"`, check `get_status` for `stdout`, `stderr`, and `debugger_output`.
    - On `"timeout"`, check `get_status`. Each stop is reported once. If a zero-timeout check overlapped another debugger call, retry after that call finishes. If the program is running, wait again or interrupt it with `pause`.
 4. **Inspect state** with `get_stack_trace`, `get_threads`, `get_scopes`, `get_variables`, `evaluate_expression`, and watch tools. Logpoint messages appear in `get_status` under `debugger_output` (last 2000 characters), not in program `stdout`.
+   - For a deeper stack, page `get_stack_trace` with `start_frame` (default 0) and `frame_count` (default 20). Advance by the number of frames in `data.body.stackFrames` until reaching `data.body.totalFrames` or an empty page. Inspect older frames by `id` during the same pause.
    - Read `evaluate_expression`'s display string or error in `data.result` and the optional `data.type`. To inspect a result without repeating the expression, pass a positive `data.variables_reference` to `get_variables`. Follow each child's positive `variablesReference` the same way. Skip missing or zero references and refresh them at each stop.
    - To change a variable, use `set_variable` with its exact name and a fresh reference. Evaluation-only references and their children are read-only because assignment could repeat the expression. After a container changes, list its entries again with `get_variables` on the container itself. For a new or rebound variable, list it through Locals or Globals first. This also refreshes a path debugpy remembered from a watch. Check `data.body.value` on success. A failed expression may have side effects, so inspect the state before retrying.
+   - For a line with several calls, list `get_step_in_targets(session_id, frame_id)` for the top frame. Pick a label from `data.body.targets` and pass its `id` as `target_id` to `step_in` on the same thread. Zero is valid. The list may include later lines. Refresh it at every pause.
 5. **Drive execution** with `continue_execution`, `step_over`, `step_in`, `step_out`, `add_breakpoints`, `remove_breakpoints`, `pause`, or `goto`:
    - Resume, step, and `goto` require a paused program (they return an error if the program is running or has exited).
    - If `goto` refuses a jump because of unbound locals and `RuntimeWarning`, use `get_status` to inspect the current pause. Step through the code instead.
@@ -440,5 +458,5 @@ for detailed troubleshooting including:
 Use these sources, in this order:
 
 1. **Live MCP tool docs** in the agent runtime: best source for exact parameters and return shapes.
-2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 35 registered tools and their docstrings.
+2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 38 registered tools and their docstrings.
 3. **`CHANGELOG.md`**: breaking and additive changes to tool behavior.

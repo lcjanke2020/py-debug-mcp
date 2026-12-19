@@ -131,6 +131,9 @@ class TraceBuilder:
         held = {name: list(lines) for name, lines in self._breakpoints.items() if lines}
         self._ok("list_breakpoints", {}, {"breakpoints": held if inventory is None else inventory})
 
+    def set_function_breakpoints(self, names: list[str]) -> None:
+        self._ok("set_function_breakpoints", {"names": names}, {"results": [{"name": name, "verified": True} for name in names]})
+
     def exception_breakpoints(self, filters: list[str]) -> None:
         self._filters = list(filters)
         self._ok("set_exception_breakpoints", {"filters": filters}, {"success": True, "command": "setExceptionBreakpoints"})
@@ -168,13 +171,15 @@ class TraceBuilder:
         frame = self.frame if frame_id is None else frame_id
         self._ok("evaluate_watches", {"frame_id": frame}, {"results": [{"expression": expression, "result": result} for expression, result in results.items()]})
 
-    def stack(self, frames: list[tuple[str, str]]) -> None:
-        """Read the stack trace: `(function, file)` for each frame, the top frame first."""
+    def stack(self, frames: list[tuple[str, str]], *, start_frame: int = 0, frame_count: int = 20, thread_id: int = 1) -> None:
+        """Read one page of a stack given as (function, file) pairs, top frame first."""
         entries = [
             {"id": FRAME + position, "name": name, "line": 1, "column": 1, "source": {"path": file, "sourceReference": 0}}
             for position, (name, file) in enumerate(frames)
         ]
-        self._ok("get_stack_trace", {"thread_id": 1}, {"body": {"stackFrames": entries, "totalFrames": len(entries)}})
+        page = entries[start_frame : start_frame + frame_count]
+        arguments = {"thread_id": thread_id, "start_frame": start_frame, "frame_count": frame_count}
+        self._ok("get_stack_trace", arguments, {"body": {"stackFrames": page, "totalFrames": len(entries)}})
 
     # --- failing and submitting ---
 

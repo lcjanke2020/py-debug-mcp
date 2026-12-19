@@ -319,7 +319,8 @@ class TestResume:
         # collected goes when the client reads the confirmation of this
         # request, so it stays when debugpy rejects the request.
         dap.discard_events.assert_called_once_with("continued")
-        getattr(dap, method).assert_called_once_with(1)
+        expected_args = (1, None) if method == "step_in" else (1,)
+        getattr(dap, method).assert_called_once_with(*expected_args)
 
     @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out"])
     def test_a_resume_is_refused_while_the_program_is_not_paused(self, session: DebugSession, dap: MagicMock, method: str) -> None:
@@ -572,7 +573,7 @@ class TestStatus:
         dap.stack_trace.assert_not_called()
 
     def test_termination_takes_precedence_over_a_busy_connection(self, session: DebugSession, dap: MagicMock) -> None:
-        def during_stack_request(_thread_id: int) -> None:
+        def during_stack_request(_thread_id: int, *_page: int) -> None:
             session.terminate()
             assert session.get_status()["status"] == "exited"
             summary = session.summary(include_exited=True)
@@ -685,7 +686,7 @@ class TestWaitForStopped:
         def wait() -> None:
             result.update(session.wait_for_stopped(timeout=timeout, cancel=cancel))
 
-        def during_stack_request(_thread_id: int) -> None:
+        def during_stack_request(_thread_id: int, *_page: int) -> None:
             # If a broken wait proceeds to its own stack request, it must
             # not start another waiter.
             dap.stack_trace.side_effect = None
@@ -815,3 +816,28 @@ class TestWaitForStopped:
 
         with pytest.raises(ConnectionError):
             session.wait_for_stopped(timeout=5)
+
+
+def test_function_bindings_survive_a_rejected_replacement(session: DebugSession, dap: MagicMock) -> None:
+    dap.set_function_breakpoints.side_effect = [
+        {"body": {"breakpoints": [{"verified": True, "id": 0}, {"verified": False, "message": "unknown"}]}},
+        RuntimeError("rejected"),
+    ]
+    result = session.set_function_breakpoints(["first", "second", "third"])
+    assert result["results"] == [
+        {"name": "first", "verified": True, "breakpoint_id": 0},
+        {"name": "second", "verified": False, "message": "unknown"},
+        {"name": "third", "verified": False},
+    ]
+    with pytest.raises(RuntimeError, match="rejected"):
+        session.set_function_breakpoints([])
+    assert session.list_function_breakpoints() == result
+    result["results"][0].clear()
+    assert session.list_function_breakpoints()["results"][0]["name"] == "first"
+
+
+@pytest.mark.parametrize("names", [[""], ["obj.run"], ["first", "first"], ["def"], ["run()"]])
+def test_invalid_function_names_never_replace_a_list(session: DebugSession, dap: MagicMock, names) -> None:
+    with pytest.raises(ValueError, match="function"):
+        session.set_function_breakpoints(names)
+    dap.set_function_breakpoints.assert_not_called()

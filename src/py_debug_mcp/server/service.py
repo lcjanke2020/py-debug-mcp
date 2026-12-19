@@ -13,9 +13,11 @@ import logging
 import threading
 from typing import Any, TYPE_CHECKING
 
+from py_debug_mcp.dap_client import DEFAULT_FRAME_COUNT
 from py_debug_mcp.server import breakpoint_store
 
 if TYPE_CHECKING:
+    from py_debug_mcp.dap_client import ExceptionTypes
     from py_debug_mcp.server.session_manager import DebugSession, SessionManager
 
 logger = logging.getLogger(__name__)
@@ -202,10 +204,12 @@ async def get_stack_trace(
     manager: SessionManager,
     session_id: str,
     thread_id: int,
+    start_frame: int = 0,
+    frame_count: int = DEFAULT_FRAME_COUNT,
 ) -> dict[str, Any]:
     """Get the current stack trace for a specific thread."""
     session = _require_session(manager, session_id)
-    trace = await asyncio.to_thread(session.get_stack_trace, thread_id)
+    trace = await asyncio.to_thread(session.get_stack_trace, thread_id, start_frame, frame_count)
     return {"ok": True, "data": trace}
 
 
@@ -231,14 +235,20 @@ async def step_over(
     return {"ok": True}
 
 
+async def get_step_in_targets(manager: SessionManager, session_id: str, frame_id: int) -> dict[str, Any]:
+    session = _require_session(manager, session_id)
+    return {"ok": True, "data": await asyncio.to_thread(session.get_step_in_targets, frame_id)}
+
+
 async def step_in(
     manager: SessionManager,
     session_id: str,
     thread_id: int,
+    target_id: int | None = None,
 ) -> dict[str, Any]:
-    """Step into the function call on the current line."""
+    """Step into the next call or a selected target."""
     session = _require_session(manager, session_id)
-    await asyncio.to_thread(session.step_in, thread_id)
+    await asyncio.to_thread(session.step_in, thread_id, target_id)
     return {"ok": True}
 
 
@@ -355,6 +365,15 @@ async def list_breakpoints(
     return {"ok": True, "data": session.breakpoint_snapshot(include_results=include_results)}
 
 
+async def set_function_breakpoints(manager: SessionManager, session_id: str, names: list[str]) -> dict[str, Any]:
+    session = _require_session(manager, session_id)
+    return {"ok": True, "data": await asyncio.to_thread(session.set_function_breakpoints, names)}
+
+
+async def list_function_breakpoints(manager: SessionManager, session_id: str) -> dict[str, Any]:
+    return {"ok": True, "data": _require_session(manager, session_id).list_function_breakpoints()}
+
+
 # ---------------------------------------------------------------------------
 # Exception breakpoints
 # ---------------------------------------------------------------------------
@@ -375,10 +394,11 @@ async def set_exception_breakpoints(
     manager: SessionManager,
     session_id: str,
     filters: list[str],
+    exception_types: ExceptionTypes | None = None,
 ) -> dict[str, Any]:
-    """Set exception breakpoint filters (e.g. 'raised', 'uncaught')."""
+    """Replace the filters or class-specific break modes."""
     session = _require_session(manager, session_id)
-    result = await asyncio.to_thread(session.set_exception_breakpoints, filters)
+    result = await asyncio.to_thread(session.set_exception_breakpoints, filters, exception_types)
     return {"ok": True, "data": result}
 
 

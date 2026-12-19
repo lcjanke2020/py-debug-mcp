@@ -578,7 +578,7 @@ class TestStepIn:
         )
 
         assert result["ok"] is True
-        mock_session.step_in.assert_called_once_with(1)
+        mock_session.step_in.assert_called_once_with(1, None)
 
     @pytest.mark.asyncio
     async def test_step_in_session_not_found(
@@ -1025,9 +1025,7 @@ class TestSetExceptionBreakpoints:
             filters=["raised", "uncaught"],
         )
         assert result["ok"] is True
-        mock_session.set_exception_breakpoints.assert_called_once_with(
-            ["raised", "uncaught"],
-        )
+        mock_session.set_exception_breakpoints.assert_called_once_with(["raised", "uncaught"], None)
 
     @pytest.mark.asyncio
     async def test_set_exception_breakpoints_empty_clears(
@@ -1046,7 +1044,7 @@ class TestSetExceptionBreakpoints:
             filters=[],
         )
         assert result["ok"] is True
-        mock_session.set_exception_breakpoints.assert_called_once_with([])
+        mock_session.set_exception_breakpoints.assert_called_once_with([], None)
 
     @pytest.mark.asyncio
     async def test_set_exception_breakpoints_session_not_found(

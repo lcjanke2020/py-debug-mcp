@@ -48,6 +48,11 @@ class TestFunctionName:
         assert not self.RULE.observed("middle", timeline)
         assert not self.RULE.observed("main", timeline)
 
+    def test_the_top_frame_of_a_partial_stack(self):
+        trace = paused("different")
+        trace.stack([(name, PROGRAM) for name in STACK], frame_count=1)
+        assert self.RULE.observed("inner", timeline_of(trace))
+
     def test_a_stop_in_another_place_names_nothing(self):
         rule = FunctionName(Place(PROGRAM, line=LINE + 1))
         assert not rule.observed("inner", timeline_of(paused("inner")))
@@ -82,6 +87,17 @@ class TestFrameNames:
         trace = paused("middle", line=LINE + 5)
         read_stack(trace, STACK)
         assert not self.RULE.observed(STACK, timeline_of(trace))
+
+    @pytest.mark.parametrize(("end", "observed"), [(None, False), (len(STACK), True), (len(STACK) + 1, False)])
+    def test_without_a_total_the_next_page_must_be_empty(self, end, observed):
+        trace = paused()
+        read_stack(trace, STACK)
+        del trace.calls[-1].data["body"]["totalFrames"]
+        if end is not None:
+            trace.stack([(name, PROGRAM) for name in STACK], start_frame=end)
+            del trace.calls[-1].data["body"]["totalFrames"]
+        timeline = timeline_of(trace)
+        assert self.RULE.observed(STACK, timeline) is observed
 
     def test_a_frame_without_a_name_spoils_the_trace(self):
         trace = paused()
