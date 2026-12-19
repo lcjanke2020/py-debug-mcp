@@ -129,7 +129,7 @@ class DAPClient:
         self._variable_refs: dict[int | None, _References] = {}
         # debugpy can reuse a scope number when the same frame stops again.
         # Remember where to recheck it, never the contents of the scope.
-        self._scope_hints: dict[int, set[int]] = {}
+        self._scope_hints: dict[int, dict[int, set[int]]] = {}
         self.process_id: int | None = None
         self.debug = debug
 
@@ -294,6 +294,7 @@ class DAPClient:
             self._record_exception_stop(body)
         elif event == "thread" and body.get("reason") == "exited" and "threadId" in body:
             self._exception_stops.pop(body["threadId"], None)
+            self._scope_hints.pop(body["threadId"], None)
             self._retire_variable_refs(body["threadId"], all_threads=False)
         elif event == "capabilities":
             capabilities = body.get("capabilities") or {}
@@ -337,9 +338,15 @@ class DAPClient:
     def _owners(self, reference: int) -> dict[int | None, _References]:
         return {tid: refs for tid, refs in self._variable_refs.items() if reference in refs}
 
-    def _frame_owners(self, frame_id: int) -> dict[int | None, _References]:
+    def _frame_owners(self, frame_id: int, *, require_current: bool = False) -> dict[int | None, _References]:
+        frame = _VariableReference((frame_id, "Locals"))
+        owners = {tid: refs for tid, refs in self._variable_refs.items() if refs.get(frame_id) == frame}
+        if owners:
+            return owners
+        if require_current:
+            raise RuntimeError("get_scopes: unknown or expired frame_id. Get a fresh frame with get_stack_trace at this stop.")
         # A low-level DAP caller can request scopes before the first stack.
-        return self._owners(frame_id) or {None: self._variable_refs.setdefault(None, {})}
+        return {None: self._variable_refs.setdefault(None, {})}
 
     def _reference_expired(self, owners: dict[int | None, _References]) -> bool:
         """Check for motion during a request before registering its children."""
@@ -868,11 +875,13 @@ class DAPClient:
         for frame in resp["body"]["stackFrames"]:
             frame_id = frame["id"]
             refs[frame_id] = _VariableReference((frame_id, "Locals"))
-        self._scope_hints = {fid: hints for fid, hints in self._scope_hints.items() if self._owners(fid)}
+        if hints := self._scope_hints.get(thread_id):
+            self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}
         return resp
 
-    def scopes(self, frame_id: int) -> dict[str, Any]:
-        owners = self._frame_owners(frame_id)
+    def scopes(self, frame_id: int, *, require_current: bool = False) -> dict[str, Any]:
+        # debugpy will synthesize scopes even for a frame that has returned.
+        owners = self._frame_owners(frame_id, require_current=require_current)
         seq = self.send_request("scopes", {"frameId": frame_id})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
@@ -880,8 +889,9 @@ class DAPClient:
         if self._reference_expired(owners):
             raise RuntimeError("get_scopes: frame expired while reading scopes.")
         scopes = resp["body"]["scopes"]
-        if None not in owners:
-            self._scope_hints[frame_id] = {s["variablesReference"] for s in scopes}
+        for tid in owners:
+            if tid is not None:
+                self._scope_hints.setdefault(tid, {})[frame_id] = {s["variablesReference"] for s in scopes}
         for scope in scopes:
             name = scope["name"]
             binding = (frame_id, name) if name in ("Locals", "Globals") else None
@@ -915,17 +925,22 @@ class DAPClient:
             raise RuntimeError(f"DAP threads failed: {resp}")
         return resp
 
+    def _refresh_scope(self, reference: int) -> None:
+        # Only a fresh scopes response can validate a previous scope.
+        for tid, frames in self._scope_hints.items():
+            refs = self._variable_refs.get(tid, {})
+            for frame_id, hints in frames.items():
+                if reference in hints and refs.get(frame_id) == _VariableReference((frame_id, "Locals")):
+                    self.scopes(frame_id, require_current=True)
+                    return
+
     def variables(self, variables_reference: int) -> dict[str, Any]:
         """Request variables for a given variables reference (scope or compound variable)."""
         self.poll()
         owners = self._owners(variables_reference)
         if variables_reference > 0 and not owners:
-            # Only a fresh scopes response can validate a previous scope.
-            for frame_id, hints in self._scope_hints.items():
-                if variables_reference in hints and self._owners(frame_id):
-                    self.scopes(frame_id)
-                    owners = self._owners(variables_reference)
-                    break
+            self._refresh_scope(variables_reference)
+            owners = self._owners(variables_reference)
         if variables_reference <= 0 or not owners:
             raise RuntimeError("get_variables: unknown or stale variables_reference. Use a positive reference from the current stop.")
         seq = self.send_request("variables", {"variablesReference": variables_reference})

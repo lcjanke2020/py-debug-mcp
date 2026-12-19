@@ -925,7 +925,7 @@ class DebugSession:
         """Get the scopes (locals, globals, etc.) for a stack frame."""
         dap = self._require_dap()
         with self._dap_lock:
-            return dap.scopes(frame_id)
+            return dap.scopes(frame_id, require_current=True)
 
     def get_variables(self, variables_reference: int) -> dict[str, Any]:
         """Get variables for a scope or compound variable by its reference ID."""

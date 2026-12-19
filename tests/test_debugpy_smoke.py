@@ -532,6 +532,17 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
 
 
+def test_get_scopes_rejects_a_frame_that_has_returned(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("def work():\n    return 7\nn = work()\nprint(n)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2, 4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    assert session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15)["line"] == 4
+    with pytest.raises(RuntimeError, match="expired frame_id"):
+        session.get_scopes(stop["frame_id"])
+
+
 def test_evaluation_writes_require_a_safe_local_path(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text(
         "a = [[1], [2]]\nlast_a = a[-1]\n"

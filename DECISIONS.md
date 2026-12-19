@@ -6,8 +6,8 @@ Return the debugger's reference as `data.variables_reference`, matching the
 `get_variables` argument. A second evaluation could repeat a side effect.
 Track the value and its children for each paused thread that holds them.
 This works across client reconnects and partial resumes. The debugger
-can reuse a number at a later stop, so callers
-must refresh references whenever the thread moves. Text-only watches
+can reuse a number at a later stop, so callers must refresh references
+whenever the thread moves. Text-only watches
 and internal evaluations never register a number that a client could
 mistake for an earlier result.
 

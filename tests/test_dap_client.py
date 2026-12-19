@@ -599,6 +599,20 @@ class TestEvaluationReferences:
         with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="positive"):
             client.variables(0)
 
+    def test_refreshing_another_thread_keeps_the_previous_locals_hint(self, wired) -> None:
+        client, peer = wired
+        scopes = [{"name": "Locals", "variablesReference": 22}]
+        peer.sendall(_reply(1, stackFrames=[{"id": 21}]) + _reply(2, scopes=scopes))
+        client.stack_trace(2)
+        client.scopes(21)
+        peer.sendall(_continued() + _stopped())
+        assert client.wait_for_event("stopped", timeout=2)
+        peer.sendall(_reply(3, stackFrames=[{"id": 11}]) + _reply(4, stackFrames=[{"id": 21}]))
+        client.stack_trace(1)
+        client.stack_trace(2)
+        peer.sendall(_reply(5, scopes=scopes) + _reply(6, variables=[{"name": "n", "value": "7"}]))
+        assert client.variables(22)["body"]["variables"][0]["value"] == "7"
+
     def test_old_scope_needs_confirmation_even_when_the_frame_id_is_reused(self, wired) -> None:
         client, peer = wired
         peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + _reply(2, scopes=[{"name": "Locals", "variablesReference": 12}]))

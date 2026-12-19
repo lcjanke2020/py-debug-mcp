@@ -735,9 +735,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Get the variable scopes for a stack frame.
 
-        Returns the available scopes (e.g., Locals, Globals) for the given
-        frame. Each scope includes a variablesReference ID that can be passed
-        to get_variables to retrieve the actual variable names and values.
+        Use a frame_id from the current stop or get_stack_trace. Each
+        scope includes a variablesReference ID that can be passed to
+        get_variables to retrieve the variable names and values.
         """
         return await service.get_scopes(
             manager=mgr,
