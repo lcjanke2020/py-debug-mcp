@@ -13,8 +13,13 @@ depend on the eval framework, and it runs again after the whole run.
 
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import psutil
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 MARKER_VARIABLE = "DEBUG_EVALS_PROCESS_MARKER"
@@ -37,6 +42,21 @@ class Leftover:
         return f"pid {self.pid} ({state}), marker {self.marker}: {self.command}"
 
 
+def _read[T](read: Callable[[], T]) -> T:
+    """Read the environment or the command of a process that may exit during the read.
+
+    psutil 7.2.2 on macOS can then raise `SystemError`, which is no
+    `psutil.Error`.  A second read says that the process has gone, or
+    reads one that is still there.  Leaving the process out after the
+    first error could hide a leftover.  A psutil release with
+    https://github.com/giampaolo/psutil/pull/2854 will not need this.
+    """
+    try:
+        return read()
+    except SystemError:
+        return read()
+
+
 def marked_processes(marker: str, *, prefix: bool = False) -> list[psutil.Process]:
     """Return the live processes whose environment carries the marker.
 
@@ -46,7 +66,7 @@ def marked_processes(marker: str, *, prefix: bool = False) -> list[psutil.Proces
     found: list[psutil.Process] = []
     for process in psutil.process_iter():
         try:
-            value = process.environ().get(MARKER_VARIABLE)
+            value = _read(process.environ).get(MARKER_VARIABLE)
             if value is None or process.status() == psutil.STATUS_ZOMBIE:
                 continue
         except psutil.Error:
@@ -72,8 +92,8 @@ def kill_leftovers(processes: list[psutil.Process], timeout: float = 5.0) -> lis
     described: list[tuple[psutil.Process, str, str]] = []
     for process in processes:
         try:
-            marker = process.environ().get(MARKER_VARIABLE, "")
-            command = " ".join(process.cmdline())[:COMMAND_LENGTH] or process.name()
+            marker = _read(process.environ).get(MARKER_VARIABLE, "")
+            command = " ".join(_read(process.cmdline))[:COMMAND_LENGTH] or process.name()
             process.kill()
         except psutil.NoSuchProcess:
             continue
