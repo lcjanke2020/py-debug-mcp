@@ -20,7 +20,7 @@ import threading
 from typing import Annotated, Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field, WrapValidator
+from pydantic import Field, StrictInt, WrapValidator
 
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
@@ -468,20 +468,27 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         )
 
     @mcp.tool()
+    async def get_step_in_targets(session_id: str, frame_id: int) -> dict[str, Any]:
+        """List calls for a paused frame. Use the stop's frame_id.
+
+        data.body.targets contains id, label and any source ranges.
+        The list can be empty or include later lines. Use the latest
+        list for this thread at this stop. IDs can start at zero.
+        """
+        return await service.get_step_in_targets(mgr, session_id, frame_id)
+
+    @mcp.tool()
     async def step_in(
         session_id: str,
         thread_id: int,
+        target_id: StrictInt | None = None,
     ) -> dict[str, Any]:
-        """Step into the function call on the current line.
+        """Step into the next call, or pass an id from get_step_in_targets.
 
-        The program has to be paused, as for `continue_execution`.  Call
-        `wait_for_stopped` afterwards for the new position.
+        Use the same stopped thread. A rejected target never falls back
+        to an ordinary step. Call wait_for_stopped after a successful step.
         """
-        return await service.step_in(
-            manager=mgr,
-            session_id=session_id,
-            thread_id=thread_id,
-        )
+        return await service.step_in(mgr, session_id, thread_id, target_id)
 
     @mcp.tool()
     async def step_out(

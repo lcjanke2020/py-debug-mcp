@@ -1,5 +1,14 @@
 # Design decisions
 
+## 2026-12-19 · Keep only the latest step targets for each paused thread
+
+debugpy numbers targets from zero and replaces its choices on every
+lookup for a thread, even if a client selects a different frame. Keep
+the adapter's IDs so clients can use them directly. Reject an ID that
+is missing from the latest list or whose thread has moved. A later
+lookup can reuse a number for a different call, so clients sharing a
+session must coordinate their selections.
+
 ## 2026-12-18 · Expand evaluation results through the existing variable references
 
 Return the debugger's reference as `data.variables_reference`, matching the

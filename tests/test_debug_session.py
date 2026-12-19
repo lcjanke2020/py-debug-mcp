@@ -319,7 +319,8 @@ class TestResume:
         # collected goes when the client reads the confirmation of this
         # request, so it stays when debugpy rejects the request.
         dap.discard_events.assert_called_once_with("continued")
-        getattr(dap, method).assert_called_once_with(1)
+        expected_args = (1, None) if method == "step_in" else (1,)
+        getattr(dap, method).assert_called_once_with(*expected_args)
 
     @pytest.mark.parametrize("method", ["continue_execution", "step_over", "step_in", "step_out"])
     def test_a_resume_is_refused_while_the_program_is_not_paused(self, session: DebugSession, dap: MagicMock, method: str) -> None:

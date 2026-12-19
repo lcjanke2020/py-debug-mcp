@@ -721,9 +721,16 @@ class DebugSession:
         """Step over the current line (DAP 'next')."""
         return self._resume(lambda dap: dap.step_over(thread_id), step=True)
 
-    def step_in(self, thread_id: int) -> dict[str, Any]:
-        """Step into the function call on the current line."""
-        return self._resume(lambda dap: dap.step_in(thread_id), step=True)
+    def get_step_in_targets(self, frame_id: int) -> dict[str, Any]:
+        dap = self._require_dap()
+        with self._dap_lock:
+            self._require_paused(dap)
+            dap.read_pending_stacks()
+            return dap.step_in_targets(frame_id)
+
+    def step_in(self, thread_id: int, target_id: int | None = None) -> dict[str, Any]:
+        """Step into the next call or a specific call selected at this pause."""
+        return self._resume(lambda dap: dap.step_in(thread_id, target_id), step=True)
 
     def step_out(self, thread_id: int) -> dict[str, Any]:
         """Step out of the current function."""

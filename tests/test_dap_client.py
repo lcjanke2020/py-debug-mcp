@@ -1476,3 +1476,87 @@ def test_function_breakpoints_need_adapter_support(wired) -> None:
         with pytest.raises(RuntimeError, match="rejected"):
             client.set_function_breakpoints([])
         assert send.call_args.args == ("setFunctionBreakpoints", {"breakpoints": []})
+
+
+class TestStepInTargets:
+    @pytest.fixture
+    def paused(self, wired):
+        client, peer = wired
+        peer.sendall(_reply(1, supportsStepInTargetsRequest=True) + _stopped() + _reply(2, stackFrames=[{"id": 11}]))
+        client.initialize()
+        client.stack_trace(1)
+        return client, peer
+
+    def test_zero_and_ranges_then_a_rejected_step(self, paused) -> None:
+        client, peer = paused
+        target = {"id": 0, "label": "first(n)", "line": 3, "column": 5, "endLine": 3, "endColumn": 13}
+        peer.sendall(_reply(3, targets=[target]))
+        with patch.object(client, "send_request", wraps=client.send_request) as send:
+            assert client.step_in_targets(11)["body"]["targets"] == [target]
+            send.assert_called_once_with("stepInTargets", {"frameId": 11})
+            peer.sendall(_frame({"type": "response", "request_seq": 4, "success": False, "message": "target rejected"}))
+            with pytest.raises(RuntimeError, match="target rejected"):
+                client.step_in(1, 0)
+            assert send.call_count == 2
+            assert send.call_args.args == ("stepIn", {"threadId": 1, "targetId": 0})
+        assert client.wait_for_event("stopped", timeout=0) == client.current_stop
+        wait = client.wait_for_response
+
+        def accept(seq):
+            peer.sendall(_reply(seq) + _continued() + _stopped("step"))
+            return wait(seq)
+
+        with patch.object(client, "wait_for_response", side_effect=accept):
+            client.step_in(1, 0)
+        assert client.wait_for_event("stopped", timeout=1)["body"]["reason"] == "step"
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired target_id"):
+            client.step_in(1, 0)
+
+    def test_only_the_latest_list_on_the_right_thread_is_usable(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_reply(3, targets=[{"id": 0, "label": "first"}]) + _reply(4, targets=[]))
+        client.step_in_targets(11)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired target_id"):
+            client.step_in(2, 0)
+        assert client.step_in_targets(11)["body"]["targets"] == []
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired target_id"):
+            client.step_in(1, 0)
+
+    def test_partial_resume_then_step_without_continued(self, paused) -> None:
+        client, peer = paused
+        peer.sendall(_reply(3, targets=[{"id": 1, "label": "second"}]))
+        client.step_in_targets(11)
+        peer.sendall(_continued(thread_id=2, all_threads=False) + _reply(4))
+        client.step_in(1, 1)
+        with patch.object(client, "send_request", side_effect=AssertionError):
+            with pytest.raises(RuntimeError, match="expired target_id"):
+                client.step_in(1, 1)
+            with pytest.raises(RuntimeError, match="expired frame_id"):
+                client.step_in_targets(11)
+
+    def test_resume_during_lookup(self, paused) -> None:
+        client, peer = paused
+        wait = client.wait_for_response
+
+        def resume(seq):
+            peer.sendall(_continued() + _reply(seq, targets=[{"id": 0, "label": "first"}]))
+            return wait(seq)
+
+        with patch.object(client, "wait_for_response", side_effect=resume), pytest.raises(RuntimeError, match="pause changed"):
+            client.step_in_targets(11)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired target_id"):
+            client.step_in(1, 0)
+
+    def test_unsupported_adapter_still_accepts_an_ordinary_step(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1) + _stopped())
+        client.initialize()
+        with patch.object(client, "send_request", wraps=client.send_request) as send:
+            with pytest.raises(RuntimeError, match="does not support stepInTargets"):
+                client.step_in_targets(11)
+            with pytest.raises(RuntimeError, match="does not support stepInTargets"):
+                client.step_in(1, 0)
+            send.assert_not_called()
+            peer.sendall(_reply(2))
+            client.step_in(1)
+            send.assert_called_once_with("stepIn", {"threadId": 1})

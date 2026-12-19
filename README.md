@@ -206,7 +206,7 @@ Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on t
 
 ## MCP Tools
 
-The server exposes 37 tools over MCP covering session lifecycle, breakpoints (including function breakpoints, conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints and tracebacks, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 38 tools over MCP covering session lifecycle, breakpoints (including function breakpoints, conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints and tracebacks, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
@@ -309,6 +309,21 @@ Call `wait_for_stopped` after every request that sets the program running again.
 `continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger.
 
 On Python 3.12 and later, a jump can set unassigned local variables to `None` and trigger a `RuntimeWarning`. Before jumping, `goto` checks the paused frame and the program's warning filters. If the warning would raise an exception, the tool refuses the jump. At module or class scope, Python can hide temporary variables used by comprehensions. The tool also refuses a jump if one of those variables could trigger the exception. Use `get_status` to inspect the same pause, then step through the code.
+
+### Step into a particular call
+
+When paused on `result = first(n) + second(n)`, ask for the choices in the stopped frame. For example, if the list includes `second(n)`, use its ID to enter that call.
+
+```python
+targets = get_step_in_targets(session_id=session, frame_id=stop["frame_id"])["data"]["body"]["targets"]
+second = next(t for t in targets if t["label"] == "second(n)")
+step_in(session_id=session, thread_id=stop["thread_id"], target_id=second["id"])
+stop = wait_for_stopped(session_id=session)["data"]
+```
+
+The list can be empty or include calls on later lines. Each entry keeps the adapter's `id`, `label` and any source range. Use the top frame. When you list an older frame, debugpy can accept the target and stop on the return to that frame.
+
+Use only the latest list for the thread at this pause. A new lookup can reuse the same numbers, starting at zero. Refresh after any movement. If the adapter lacks support or rejects a target, the server reports an error. Check `get_status` before retrying. Omit `target_id` for ordinary stepping.
 
 ### Inspecting an exception
 

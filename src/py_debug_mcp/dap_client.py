@@ -129,6 +129,8 @@ class DAPClient:
         # debugpy can expose the same integer in multiple paused threads.
         # Each thread owns its own table until that thread moves.
         self._variable_refs: dict[int | None, _References] = {}
+        # debugpy replaces the numbered choices on every lookup for a thread.
+        self._step_targets: dict[int, set[int]] = {}
         # debugpy can reuse a scope number when the same frame stops again.
         # Remember where to recheck it, never the contents of the scope.
         self._scope_hints: dict[int, dict[int, set[int]]] = {}
@@ -174,7 +176,7 @@ class DAPClient:
                 sock.close()
 
     def _connection_lost(self) -> None:
-        self._variable_refs.clear()
+        self._retire_pause_handles(None, all_threads=True)
         self._scope_hints.clear()
         self._exception_stops.clear()
         # A normal end is often immediately followed by EOF.
@@ -294,19 +296,23 @@ class DAPClient:
             self.current_stop = msg
             self.execution_state = "stopped"
             self._record_exception_stop(body)
+            if "threadId" in body:
+                self._step_targets.pop(body["threadId"], None)
+            else:
+                self._step_targets.clear()
         elif event == "thread" and body.get("reason") == "exited" and "threadId" in body:
             self._exception_stops.pop(body["threadId"], None)
             self._scope_hints.pop(body["threadId"], None)
-            self._retire_variable_refs(body["threadId"], all_threads=False)
+            self._retire_pause_handles(body["threadId"], all_threads=False)
         elif event == "capabilities":
             self._update_capabilities(body.get("capabilities") or {})
         elif event == _CONTINUED_EVENT:
             thread_id = body.get("threadId")
             all_threads = body.get("allThreadsContinued", True)
-            self._retire_variable_refs(thread_id, all_threads=all_threads)
+            self._retire_pause_handles(thread_id, all_threads=all_threads)
             self._continued(thread_id, all_threads=all_threads)
         elif event in _END_EVENTS:
-            self._variable_refs.clear()
+            self._retire_pause_handles(None, all_threads=True)
             self._scope_hints.clear()
             self._exception_stops.clear()
             self.current_stop = None
@@ -325,12 +331,14 @@ class DAPClient:
             # Actual motion retires the record even without a continued event.
             self._exception_stops.pop(thread_id, None)
 
-    def _retire_variable_refs(self, thread_id: int | None, *, all_threads: bool) -> None:
+    def _retire_pause_handles(self, thread_id: int | None, *, all_threads: bool) -> None:
         if all_threads or thread_id is None:
             self._variable_refs.clear()
+            self._step_targets.clear()
         else:
             # A partial resume leaves other threads paused. Retire handles
             # without a known owner too, since they could now be stale.
+            self._step_targets.pop(thread_id, None)
             self._variable_refs.pop(thread_id, None)
             self._variable_refs.pop(None, None)
 
@@ -343,7 +351,7 @@ class DAPClient:
         if owners:
             return owners
         if require_current:
-            raise RuntimeError("get_scopes: unknown or expired frame_id. Get a fresh frame with get_stack_trace at this stop.")
+            raise RuntimeError("unknown or expired frame_id. Get a fresh frame with get_stack_trace at this stop.")
         # A low-level DAP caller can request scopes before the first stack.
         return {None: self._variable_refs.setdefault(None, {})}
 
@@ -849,7 +857,7 @@ class DAPClient:
             all_threads = not (arguments.get("singleThread") or self._worker_still_paused(worker_was_paused, pending))
         else:
             all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
-        self._retire_variable_refs(thread_id, all_threads=all_threads)
+        self._retire_pause_handles(thread_id, all_threads=all_threads)
         # A resume can be acknowledged without a continued event. Retire
         # only old pauses, even if a fresh stop arrived before the reply.
         for tid, stop in exceptions.items():
@@ -877,9 +885,40 @@ class DAPClient:
         """Send DAP 'next' request (step over current line)."""
         return self._resume("next", {"threadId": thread_id})
 
-    def step_in(self, thread_id: int) -> dict[str, Any]:
-        """Send DAP 'stepIn' request (step into function call)."""
-        return self._resume("stepIn", {"threadId": thread_id})
+    def step_in_targets(self, frame_id: int) -> dict[str, Any]:
+        """Keep only the latest choices for the frame's paused thread."""
+        self._require_support("supportsStepInTargetsRequest", "stepInTargets")
+        owners = self._frame_owners(frame_id, require_current=True)
+        thread_id = next(iter(owners))
+        if thread_id is None or len(owners) != 1:
+            raise RuntimeError("get_step_in_targets: cannot identify the thread for this frame.")
+        # Even a lost reply can replace debugpy's list. Invalidate old IDs
+        # before sending, and discard the reply if a new stop intervened.
+        choices: set[int] = set()
+        self._step_targets[thread_id] = choices
+        seq = self.send_request("stepInTargets", {"frameId": frame_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP stepInTargets failed: {resp}")
+        if self._reference_expired(owners) or self._step_targets.get(thread_id) is not choices:
+            raise RuntimeError("get_step_in_targets: the pause changed during the lookup.")
+        targets = (resp.get("body") or {}).get("targets")
+        if not isinstance(targets, list) or any(
+            not isinstance(target, dict) or type(target.get("id")) is not int or not isinstance(target.get("label"), str) for target in targets
+        ):
+            raise RuntimeError("The adapter returned incomplete stepInTargets.")
+        choices.update(target["id"] for target in targets)
+        return resp
+
+    def step_in(self, thread_id: int, target_id: int | None = None) -> dict[str, Any]:
+        """Take an ordinary step or enter a call from this pause's target list."""
+        arguments = {"threadId": thread_id}
+        if target_id is not None:
+            self._require_support("supportsStepInTargetsRequest", "stepInTargets")
+            if type(target_id) is not int or target_id not in self._step_targets.get(thread_id, ()):
+                raise RuntimeError("step_in: unknown or expired target_id. Call get_step_in_targets for this thread at the current stop.")
+            arguments["targetId"] = target_id
+        return self._resume("stepIn", arguments)
 
     def step_out(self, thread_id: int) -> dict[str, Any]:
         """Send DAP 'stepOut' request (step out of current function)."""

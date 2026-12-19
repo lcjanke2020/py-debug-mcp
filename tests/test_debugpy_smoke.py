@@ -1234,3 +1234,20 @@ def test_function_breakpoints_replace_clear_and_restore(manager, tmp_path, isola
     restored.set_function_breakpoints([])
     assert restored.startup_breakpoints()["function_results"] == bindings
     assert BreakpointConfig(str(project), "functions").inspect()["function_names"] == []
+
+
+def test_step_into_the_second_call(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(TWO_CALLS, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[6], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    thread = stop["thread_id"]
+    targets = session.get_step_in_targets(stop["frame_id"])["body"]["targets"]
+    second = next(t["id"] for t in targets if t["label"] == "second(n)")
+    with pytest.raises(RuntimeError, match="expired target_id"):
+        session.step_in(thread, max(t["id"] for t in targets) + 1)
+    assert session.get_status()["line"] == 6
+    session.step_in(thread, second)
+    stepped = session.wait_for_stopped(timeout=15)
+    assert (stepped["reason"], stepped["function"]) == ("step", "second")
+    with pytest.raises(RuntimeError, match="expired target_id"):
+        session.step_in(thread, second)

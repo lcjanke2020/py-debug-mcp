@@ -6,6 +6,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
+- **Additive.** `get_step_in_targets(session_id, frame_id)` lists calls in `data.body.targets`. Pass an optional `target_id` to `step_in` to choose one at the current pause.
 - **Additive.** `set_function_breakpoints(session_id, names)` replaces the session's function breakpoints. `list_function_breakpoints` returns the latest results. Named configurations save `function_names`, and `create_session` returns fresh `function_results` on restore. Older servers can still read saves that use only the earlier features.
 
 ## 0.1.4

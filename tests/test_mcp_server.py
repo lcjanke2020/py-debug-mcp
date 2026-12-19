@@ -554,7 +554,7 @@ class TestStepInTool:
             )
             data = _parse_tool_result(result)
             assert data["ok"] is True
-            mock_session.step_in.assert_called_once_with(1)
+            mock_session.step_in.assert_called_once_with(1, None)
 
 
 class TestStepOutTool:
@@ -633,6 +633,7 @@ class TestToolListing:
                 "get_stack_trace",
                 "continue_execution",
                 "step_over",
+                "get_step_in_targets",
                 "step_in",
                 "step_out",
                 "evaluate_expression",
@@ -1187,3 +1188,19 @@ async def test_function_breakpoint_tools(mock_manager, mock_session) -> None:
             assert _parse_tool_result(result) == {"ok": True, "data": data}
         mock_session.set_function_breakpoints.assert_called_once_with(["second"])
         mock_session.list_function_breakpoints.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_targeted_step_tools(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    data = {"body": {"targets": [{"id": 0, "label": "first(n)", "column": 5}]}}
+    mock_session.get_step_in_targets.return_value = data
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        result = await client.call_tool("get_step_in_targets", {"session_id": "abc123", "frame_id": 12})
+        assert _parse_tool_result(result) == {"ok": True, "data": data}
+        mock_session.get_step_in_targets.assert_called_once_with(12)
+        args = {"session_id": "abc123", "thread_id": 1}
+        assert (await client.call_tool("step_in", {**args, "target_id": False})).isError
+        result = await client.call_tool("step_in", {**args, "target_id": 0})
+        assert _parse_tool_result(result) == {"ok": True}
+        mock_session.step_in.assert_called_once_with(1, 0)

@@ -231,14 +231,20 @@ async def step_over(
     return {"ok": True}
 
 
+async def get_step_in_targets(manager: SessionManager, session_id: str, frame_id: int) -> dict[str, Any]:
+    session = _require_session(manager, session_id)
+    return {"ok": True, "data": await asyncio.to_thread(session.get_step_in_targets, frame_id)}
+
+
 async def step_in(
     manager: SessionManager,
     session_id: str,
     thread_id: int,
+    target_id: int | None = None,
 ) -> dict[str, Any]:
-    """Step into the function call on the current line."""
+    """Step into the next call or a selected target."""
     session = _require_session(manager, session_id)
-    await asyncio.to_thread(session.step_in, thread_id)
+    await asyncio.to_thread(session.step_in, thread_id, target_id)
     return {"ok": True}
 
 

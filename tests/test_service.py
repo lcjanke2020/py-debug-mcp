@@ -578,7 +578,7 @@ class TestStepIn:
         )
 
         assert result["ok"] is True
-        mock_session.step_in.assert_called_once_with(1)
+        mock_session.step_in.assert_called_once_with(1, None)
 
     @pytest.mark.asyncio
     async def test_step_in_session_not_found(
