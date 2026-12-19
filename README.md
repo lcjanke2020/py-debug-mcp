@@ -363,7 +363,10 @@ Entries under an evaluation result omit `evaluateName`, unless the object is alr
 
 ### Changing a variable
 
-Evaluation results and their children are for inspection. Writing through `items.pop()` could remove another list. To change a named variable that points to the same object, list it again through Locals or Globals and use the reference from that listing. After an expression changes a container or rebinds a variable, list it again before writing through its entries. debugpy assigns through a path such as `items[0]`, which names the next element after `items.pop(0)`. After `(x := y)`, the path `x` names the other object.
+Evaluation results and their children are for inspection. Writing through `items.pop()` could remove another list. Before writing, refresh the path debugpy will use for the assignment.
+
+- **Changed container.** After `items.pop(0)`, the path `items[0]` names the next element. Call `get_variables` on `items` again and select the entry you want. Listing Locals alone leaves old indices in place.
+- **New or rebound variable.** After `(x := y)`, look up `x` again through Locals or Globals and use its current reference. A watch on `items[-1]` returns only text, but debugpy can remember that path. If you then assign `items.pop()` to `last`, writing through the assignment result can change the remaining list. Look up `last` in Locals first.
 
 Use `get_scopes` and `get_variables` at the current stop. Pass `set_variable` the scope or container's `variables_reference`, the exact name of an existing variable and a Python expression for the new value. For example, `name="rate", value="rate + 2"` adds two to the current rate. A misspelled local or a value such as `"rate +"` fails the call. A valid assignment can leave the value unchanged.
 

@@ -21,7 +21,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 - Restoring the `raised` exception filter can cause repeated stops in Python startup code. Save the configuration without `raised`. At the first program breakpoint, call `deselect_breakpoint_config` before enabling `raised` so the filter stays out of the saved copy.
 - A lone Unicode surrogate in a custom `__repr__` can prevent the server from returning a value. An expression may already have run when the client sees a serialization error. Check the program state before retrying.
-- After a container changes, `set_variable` can write to the wrong element through an earlier reference, including one whose path came from a watch. List the container or the new variable again through Locals or Globals before writing.
+- After a container changes, `set_variable` can write to the wrong element through a stale index. List the container's entries again before writing. If a watch inspected an element that you later assigned to a variable, debugpy can reuse the watch's path for the assignment result. List the new variable through Locals or Globals first.
 
 ## 0.1.3
 
