@@ -21,8 +21,11 @@ claiming to restore a breakpoint that can silently disappear.
 Even a live typo can disconnect debugpy and let a paused program run.
 Check the whole selection with a frame-less DAP evaluation before sending
 any names. This costs one request and requires an already loaded module.
-It also checks saved built-ins against the interpreter that will run the
-program, which can be older than the server's Python.
+The same check verifies saved built-ins against the target's Python version.
+Wait for imports to finish because a paused import can hold the lock
+debugpy needs. Look up classes in module dictionaries to avoid invoking
+module-level `__getattr__`. Names exposed only through that hook are
+unavailable for selection.
 
 A type selection replaces the general filters. Reject two nonempty
 selections because debugpy silently ignores general filters as soon as

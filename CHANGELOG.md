@@ -7,7 +7,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 ## Unreleased
 
 - **Additive.** `get_stack_trace` takes optional `start_frame` and `frame_count` arguments. The default remains the first 20 frames. Use any page's frame IDs at the same pause.
-- **Additive.** `set_exception_breakpoints` accepts `filters=[]` with `exception_types`, a map from exception classes to break modes. Each call replaces the previous selection. Saved configurations support built-in exception types. Select application types in a live session after their definitions run.
+- **Additive.** `set_exception_breakpoints` accepts `filters=[]` with `exception_types`, a map from exception classes to break modes. Each successful call replaces the previous selection. Only built-in exceptions can be saved. Select application classes in a live session once their module and its parent packages have finished loading. If the server cannot verify a class in the target, it rejects the entire edit and keeps the previous selection.
 - **Additive.** `get_step_in_targets(session_id, frame_id)` lists calls in `data.body.targets`. Pass an optional `target_id` to `step_in` to choose one at the current pause.
 - **Additive.** `set_function_breakpoints(session_id, names)` replaces the session's function breakpoints. `list_function_breakpoints` returns the latest results. Named configurations save `function_names`, and `create_session` returns fresh `function_results` on restore. Older servers can still read saves that use only the earlier features.
 
