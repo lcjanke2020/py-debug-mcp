@@ -65,7 +65,10 @@ class Variable:
       too: the debugger answers it with the same entries.  The owner has
       to be listed at this stop;
     - `evaluate_expression` whose expression is the reference alone, or a
-      tuple or list that has it as an element, such as `(checksum, peak)`.
+      tuple or list that has it as an element, such as `(checksum, peak)`;
+    - for an attribute: `get_variables` on the reference that
+      `evaluate_expression` gave at this stop for the owner alone
+      (`data.variables_reference` of the answer to `order`).
     """
 
     reference: str
@@ -81,8 +84,8 @@ class Variable:
             return
         *owners, name = self.reference.split(".")
         references = local_scope_references(stop)
-        for owner in owners:
-            references = _references_of(stop, references, owner)
+        for depth, owner in enumerate(owners, start=1):
+            references = _references_of(stop, references, owner) | _evaluated_references(stop, ".".join(owners[:depth]))
         own = written_forms(self.reference)
         for position, call in stop.calls:
             if stop.written_by(position) & own:
@@ -281,6 +284,33 @@ def _references_of(stop: Stop, references: set[int], name: str) -> set[int]:
             reference = variable.get("variablesReference")
             if variable.get("name") == name and isinstance(reference, int) and reference > 0:
                 found.add(reference)
+    return found
+
+
+def _evaluated_references(stop: Stop, reference: str) -> set[int]:
+    """References that `evaluate_expression` gave at this stop for *reference* alone, in the frame of the stop.
+
+    The answer names the object in `data.variables_reference`, and
+    `get_variables` on that number lists the variables of the object, as
+    it does for the entry that the Locals scope has for the same
+    variable.  Any other expression may give another object, and a tuple
+    gives the reference of the tuple.
+    """
+    wanted = ast.dump(ast.parse(reference, mode="eval").body)
+    found: set[int] = set()
+    for _, call in stop.calls:
+        expression = call.arguments.get("expression")
+        given = call.data.get("variables_reference")
+        if call.tool != "evaluate_expression" or call.arguments.get("frame_id") != stop.frame_id:
+            continue
+        if not isinstance(expression, str) or type(given) is not int or given <= 0:
+            continue
+        try:
+            node = ast.parse(expression.strip(), mode="eval").body
+        except UNREADABLE:
+            continue
+        if ast.dump(node) == wanted:
+            found.add(given)
     return found
 
 
