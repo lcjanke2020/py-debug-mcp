@@ -222,6 +222,17 @@ class TestCredit:
         trace.submit(EXPECTED)
         assert score(trace).answers["frames"] == credit
 
+    def test_a_prefix_proves_the_top_frame_but_not_the_whole_stack(self):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.step_in()
+        trace.read_the_arguments()
+        trace.stack([(name, HELPER) for name in [*FRAMES, "extra"]], frame_count=len(FRAMES))
+        trace.submit(EXPECTED)
+        result = score(trace)
+        assert checks(result) == [True, True, True]
+        assert result.answers["frames"] == NOT_OBSERVED
+
     def test_the_start_of_a_later_page_is_not_the_top_frame(self):
         trace = Run()
         trace.stop_at_the_call()

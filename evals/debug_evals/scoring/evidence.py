@@ -154,7 +154,7 @@ class FunctionName:
             return
         if isinstance(stop.function, str):
             yield stop.function
-        for names in stacks_at(stop):
+        for names in stacks_at(stop, complete=False):
             yield from names[:1]
 
     def observed(self, expected: Any, timeline: Timeline) -> bool:
@@ -227,17 +227,19 @@ class AnyOf:
 Evidence = Variable | Watch | FunctionName | FrameNames | BreakpointLines | AnyOf
 
 
-def stacks_at(stop: Stop) -> Iterator[list[str]]:
-    """Yield the frame names of every stack trace that was read at this stop, the top frame first."""
-    for frames in stack_frames_at(stop):
+def stacks_at(stop: Stop, *, complete: bool = True) -> Iterator[list[str]]:
+    """Yield frame names from the top, requiring the end unless only the top matters."""
+    for frames in stack_frames_at(stop, complete=complete):
         names = [name for frame in frames if isinstance(name := frame.get("name"), str)]
         if names and len(names) == len(frames):
             yield names
 
 
-def stack_frames_at(stop: Stop) -> Iterator[list[dict[str, Any]]]:
-    """Combine pages read at this stop, yielding only contiguous frames from the top."""
+def stack_frames_at(stop: Stop, *, complete: bool = False) -> Iterator[list[dict[str, Any]]]:
+    """Combine contiguous pages from the top of each thread's stack at this stop."""
     stacks: dict[int, dict[int, dict[str, Any]]] = {}
+    totals: dict[int, int] = {}
+    empty_pages: dict[int, set[int]] = {}
     for _, call in stop.calls:
         if call.tool != "get_stack_trace":
             continue
@@ -245,12 +247,25 @@ def stack_frames_at(stop: Stop) -> Iterator[list[dict[str, Any]]]:
         start = call.arguments.get("start_frame", 0)
         if type(thread) is not int or type(start) is not int or start < 0:
             continue
+        body = call.data.get("body")
+        if not isinstance(body, dict):
+            continue
+        page = body.get("stackFrames")
+        if not isinstance(page, list) or not all(isinstance(frame, dict) for frame in page):
+            continue
         stack = stacks.setdefault(thread, {})
-        stack.update(enumerate(_body_list(call, "stackFrames"), start))
+        stack.update(enumerate(page, start))
+        # A short page alone does not prove that the stack ended. Without
+        # a total, require an empty page immediately after the last frame.
+        if type(total := body.get("totalFrames")) is int:
+            totals[thread] = total
+        elif not page:
+            empty_pages.setdefault(thread, set()).add(start)
         frames = []
         while len(frames) in stack:
             frames.append(stack[len(frames)])
-        if frames:
+        at_end = len(frames) == totals[thread] if thread in totals else len(frames) in empty_pages.get(thread, ())
+        if frames and (not complete or at_end):
             yield frames
 
 

@@ -65,6 +65,8 @@ MUTATIONS = [
     ),
     ("frames in any order", E, "return any(names == list(expected) for stop", "return any(sorted(names) == sorted(expected) for stop"),
     ("a prefix of the frames is enough", E, "return any(names == list(expected) for stop", "return any(names[: len(expected)] == list(expected) for stop"),
+    ("a page prefix counts as the complete stack", E, "if frames and (not complete or at_end):", "if frames:"),
+    ("an empty page at any offset proves the end", E, "len(frames) in empty_pages.get(thread, ())", "thread in empty_pages"),
     ("stack traces of any stop", E, "        if self.place.holds(stop):\n            yield from stacks_at(stop)", "        yield from stacks_at(stop)"),
     (
         "add_breakpoints is a listing",
