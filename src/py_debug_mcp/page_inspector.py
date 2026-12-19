@@ -43,6 +43,7 @@ class PageInspector:
             result: dict[str, Any] = self.dap.evaluate(
                 "callable(getattr(page, 'locator', None))",
                 frame_id,
+                track_reference=False,
             )
         except (RuntimeError, ConnectionError, TimeoutError) as e:
             message = str(e)
@@ -63,7 +64,7 @@ class PageInspector:
         """
         # Non-fatal — timeouts may fire during long pauses
         with suppress(Exception):
-            self.dap.evaluate("(page.set_default_timeout(0), page.set_default_navigation_timeout(0))", frame_id)
+            self.dap.evaluate("(page.set_default_timeout(0), page.set_default_navigation_timeout(0))", frame_id, track_reference=False)
 
     def inspect(self, frame_id: int) -> dict[str, Any]:
         """Extract page state at the current breakpoint.
@@ -92,7 +93,7 @@ class PageInspector:
     def _eval(self, frame_id: int, expr: str) -> str:
         """Evaluate an expression via DAP and return the result string."""
         try:
-            result: dict[str, Any] = self.dap.evaluate(expr, frame_id)
+            result: dict[str, Any] = self.dap.evaluate(expr, frame_id, track_reference=False)
             return str(result["body"]["result"])
         except (RuntimeError, ConnectionError, TimeoutError, KeyError) as e:
             return f"<error: {e}>"

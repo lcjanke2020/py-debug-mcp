@@ -532,6 +532,211 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
 
 
+def test_get_scopes_rejects_a_frame_that_has_returned(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("def work():\n    return 7\nn = work()\nprint(n)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2, 4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    assert session.get_scopes(stop["frame_id"])["body"]["scopes"]
+    session.continue_execution(stop["thread_id"])
+    assert session.wait_for_stopped(timeout=15)["line"] == 4
+    with pytest.raises(RuntimeError, match="expired frame_id"):
+        session.get_scopes(stop["frame_id"])
+
+
+def test_evaluation_writes_require_a_safe_local_path(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "a = [[1], [2]]\nlast_a = a[-1]\n"
+        "b = [[1], [2]]\nlast_b = b[-1]\n"
+        "c = [[[1]], [[2]]]\nlast_c = c[-1][0]\n"
+        "print(a, b, c)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[7], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+
+    def child(ref, name):
+        return next(v["variablesReference"] for v in session.get_variables(ref)["body"]["variables"] if v["name"] == name)
+
+    # Listing Locals before or after a direct evaluation gives a safe target.
+    a = session.evaluate_expression("a.pop()", frame)["variables_reference"]
+    assert a == child(frame, "last_a")
+    session.set_variable(a, "0", "7")
+    b = child(frame, "last_b")
+    assert b == session.evaluate_expression("b.pop()", frame)["variables_reference"]
+    session.set_variable(b, "0", "8")
+
+    # Listing the nested child replaces debugpy's assignment path with c.pop()[0].
+    c = child(frame, "last_c")
+    assert c == child(session.evaluate_expression("c.pop()", frame)["variables_reference"], "0")
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(c, "0", "9")
+    assert session.evaluate("(last_c[0], len(c), c[0][0][0])", frame) == "(2, 1, 1)"
+    session.set_variable(child(frame, "last_c"), "0", "9")
+    assert session.evaluate("(last_a[0], last_b[0], last_c[0], len(a), len(b), len(c))", frame) == "(7, 8, 9, 1, 1, 1)"
+
+
+def test_evaluation_makes_an_indexed_path_read_only(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[[1]], [[2]]]\noriginal = items.copy()\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+
+    def child(ref, name):
+        return next(v["variablesReference"] for v in session.get_variables(ref)["body"]["variables"] if v["name"] == name)
+
+    # After the pop, items[0] names the element that remains.
+    first = child(child(frame, "items"), "0")
+    popped = session.evaluate_expression("items.pop(0)", frame)["variables_reference"]
+    assert popped == first
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(popped, "0", "[99]")
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(child(popped, "0"), "0", "99")
+    assert session.evaluate("(original[0][0][0], original[1][0][0])", frame) == "(1, 2)"
+    # A fresh listing gives the removed element a path that still names it.
+    session.set_variable(child(child(child(frame, "original"), "0"), "0"), "0", "99")
+    assert session.evaluate("(original[0][0][0], original[1][0][0])", frame) == "(99, 2)"
+
+
+def test_an_assigned_variable_stays_writable_after_evaluating_it(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("last = None\nprint(last)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    # debugpy assigns through the name that set_variable gave the new list.
+    assigned = session.set_variable(frame, "last", "[[1]]")["body"]["variablesReference"]
+    assert session.evaluate_expression("last", frame)["variables_reference"] == assigned
+    session.set_variable(assigned, "0", "[7]")
+    assert session.evaluate("last", frame) == "[[7]]"
+
+
+def test_assignment_result_keeps_the_path_an_evaluation_gave(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[1, 2], [3, 4]]\nalias = None\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    # debugpy knows [3, 4] as items[-1] and keeps that path after the assignment.
+    evaluated = session.evaluate_expression("items[-1]", frame)["variables_reference"]
+    assert session.set_variable(frame, "alias", "items.pop()")["body"]["variablesReference"] == evaluated
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(evaluated, "0", "99")
+    assert session.evaluate("(items[0][0], alias[0], len(items))", frame) == "(1, 3, 1)"
+    # A fresh listing names the list through alias.
+    listed = {v["name"]: v for v in session.get_variables(frame)["body"]["variables"]}
+    session.set_variable(listed["alias"]["variablesReference"], "0", "99")
+    assert session.evaluate("(items[0][0], alias[0], len(items))", frame) == "(1, 99, 1)"
+
+
+def test_evaluation_makes_an_assigned_element_read_only(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[[1]], [[2]]]\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    listed = {v["name"]: v for v in session.get_variables(frame)["body"]["variables"]}
+    # debugpy knows the new list as items[0], which is an index and not a name.
+    assigned = session.set_variable(listed["items"]["variablesReference"], "0", "[[5]]")["body"]["variablesReference"]
+    assert session.evaluate_expression("items.pop(0)", frame)["variables_reference"] == assigned
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(assigned, "0", "[99]")
+    assert session.evaluate("(items[0][0][0], len(items))", frame) == "(2, 1)"
+
+
+def test_children_of_an_evaluated_value_omit_the_expression(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[1, 2], [3, 4]]\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    popped = session.evaluate_expression("items.pop()", frame)["variables_reference"]
+    # debugpy names the first entry items.pop()[0]. Evaluating that would pop again.
+    assert not any("evaluateName" in entry for entry in session.get_variables(popped)["body"]["variables"])
+    listed = {entry["name"]: entry for entry in session.get_variables(frame)["body"]["variables"]}
+    assert listed["items"]["evaluateName"] == "items"
+    entries = session.get_variables(listed["items"]["variablesReference"])["body"]["variables"]
+    assert next(entry for entry in entries if entry["name"] == "0")["evaluateName"] == "items[0]"
+    assert session.evaluate("len(items)", frame) == "1"
+
+
+def _step_and_leave_the_stop_uncollected(session: DebugSession, thread_id: int) -> None:
+    session.step_over(thread_id)
+    # The step has finished, but no tool has read the new stop or its frames.
+    assert session.dap is not None
+    assert session.dap.wait_until_paused(15)
+
+
+def test_inspect_after_a_step_before_collecting_its_stop(manager, tmp_path) -> None:
+    source = "def run():\n    items = [1, 2]\n    n = 1\n    n += 1\n    n += 1\n    n += 1\n    n += 1\n    print(n, items)\nrun()\n"
+    (tmp_path / "app.py").write_text(source, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame, thread = stop["frame_id"], stop["thread_id"]
+    local = next(scope["variablesReference"] for scope in session.get_scopes(frame)["body"]["scopes"] if scope["name"] == "Locals")
+
+    def entries(ref):
+        return {v["name"]: v for v in session.get_variables(ref)["body"]["variables"]}
+
+    _step_and_leave_the_stop_uncollected(session, thread)
+    assert entries(local)["n"]["value"] == "2"
+    _step_and_leave_the_stop_uncollected(session, thread)
+    assert session.get_scopes(frame)["body"]["scopes"]
+    _step_and_leave_the_stop_uncollected(session, thread)
+    assert session.get_stack_trace(thread)["body"]["stackFrames"][0]["line"] == 7
+
+    # An evaluation before the stop is collected must not block a later write.
+    session.step_over(thread)
+    assert session.dap is not None
+    assert session.dap.wait_until_paused(15)
+    assert session.evaluate_expression("items", frame)["variables_reference"] > 0
+    assert session.wait_for_stopped(timeout=15)["line"] == 8
+    session.set_variable(entries(frame)["items"]["variablesReference"], "0", "9")
+    assert session.evaluate("(n, items)", frame) == "(5, [9, 2])"
+
+
+DEEP_STACK = """\
+def walk(depth, items):
+    if depth == 0:
+        return len(items)
+    return walk(depth - 1, items)
+def run():
+    items = [1, 2]
+    total = 0
+    total += walk(25, items)
+    print(total)
+run()
+"""
+
+
+def test_inspect_a_live_frame_below_the_frames_that_get_stack_trace_returns(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(DEEP_STACK, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3, 7], python_executable=sys.executable)
+    first = session.wait_for_stopped(timeout=15)
+    session.continue_execution(first["thread_id"])
+    second = session.wait_for_stopped(timeout=15)
+    assert (first["line"], second["line"]) == (7, 3)
+    # run() is still live, 26 calls below the stop. The tool returns 20 frames.
+    outer = first["frame_id"]
+    assert outer not in [frame["id"] for frame in session.get_stack_trace(second["thread_id"])["body"]["stackFrames"]]
+
+    def entries(ref):
+        return {v["name"]: v for v in session.get_variables(ref)["body"]["variables"]}
+
+    local = next(scope["variablesReference"] for scope in session.get_scopes(outer)["body"]["scopes"] if scope["name"] == "Locals")
+    assert entries(local)["total"]["value"] == "0"
+    # An evaluation in that frame must not block a write through a listing.
+    assert session.evaluate_expression("items", outer)["variables_reference"] > 0
+    session.set_variable(entries(second["frame_id"])["items"]["variablesReference"], "0", "9")
+    assert session.evaluate("items", second["frame_id"]) == "[9, 2]"
+
+
+def test_get_scopes_for_a_frame_that_a_local_holds(manager, tmp_path) -> None:
+    source = "import sys\ndef helper():\n    caller = sys._getframe(1)\n    here = 1\n    return here\ndef run():\n    n = 1\n    helper()\nrun()\n"
+    (tmp_path / "app.py").write_text(source, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frames = session.get_stack_trace(stop["thread_id"])["body"]["stackFrames"]
+    caller = next(frame["id"] for frame in frames if frame["name"] == "run")
+    # debugpy gives the local `caller` the same number as the frame it holds.
+    listed = {v["name"]: v for v in session.get_variables(stop["frame_id"])["body"]["variables"]}
+    assert listed["caller"]["variablesReference"] == caller
+    local = next(scope["variablesReference"] for scope in session.get_scopes(caller)["body"]["scopes"] if scope["name"] == "Locals")
+    session.set_variable(local, "n", "5")
+    assert session.evaluate("n", caller) == "5"
+
+
 def test_set_variable_accepts_the_stopped_frame_as_locals(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("def run():\n    n = 42\n    print(n)\nrun()\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)

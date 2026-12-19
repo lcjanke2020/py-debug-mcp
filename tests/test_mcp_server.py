@@ -81,7 +81,7 @@ def mock_session() -> MagicMock:
         "body": {"threads": [{"id": 1, "name": "MainThread"}]},
     }
     session.get_stack_trace.return_value = {"body": {"stackFrames": []}}
-    session.evaluate.return_value = "'result_value'"
+    session.evaluate_expression.return_value = {"result": "'result_value'"}
     return session
 
 
@@ -602,7 +602,8 @@ class TestEvaluateExpressionTool:
                 },
             )
             data = _parse_tool_result(result)
-            assert data["data"]["result"] == "'result_value'"
+            assert data["data"] == {"result": "'result_value'"}
+            mock_session.evaluate_expression.assert_called_once_with("page.url", 42)
 
 
 # ---------------------------------------------------------------------------

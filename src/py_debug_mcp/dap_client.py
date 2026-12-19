@@ -88,8 +88,13 @@ class _ExceptionStop(NamedTuple):
 
 
 class _VariableReference(NamedTuple):
-    thread_id: int | None = None
     scope: tuple[int, str] | None = None
+    read_only: bool = False
+    # debugpy assigns through a variable name listed in Locals or Globals.
+    named: bool = False
+
+
+type _References = dict[int, _VariableReference]
 
 
 class DAPClient:
@@ -121,7 +126,12 @@ class DAPClient:
         self._exception_stops: dict[int, _ExceptionStop] = {}
         # DAP handles are valid only during a pause. A scope needs its
         # owning frame for setExpression. Nested containers use setVariable.
-        self._variable_refs: dict[int, _VariableReference] = {}
+        # debugpy can expose the same integer in multiple paused threads.
+        # Each thread owns its own table until that thread moves.
+        self._variable_refs: dict[int | None, _References] = {}
+        # debugpy can reuse a scope number when the same frame stops again.
+        # Remember where to recheck it, never the contents of the scope.
+        self._scope_hints: dict[int, dict[int, set[int]]] = {}
         self.process_id: int | None = None
         self.debug = debug
 
@@ -165,6 +175,7 @@ class DAPClient:
 
     def _connection_lost(self) -> None:
         self._variable_refs.clear()
+        self._scope_hints.clear()
         self._exception_stops.clear()
         # A normal end is often immediately followed by EOF.
         if self.execution_state != "exited":
@@ -285,6 +296,8 @@ class DAPClient:
             self._record_exception_stop(body)
         elif event == "thread" and body.get("reason") == "exited" and "threadId" in body:
             self._exception_stops.pop(body["threadId"], None)
+            self._scope_hints.pop(body["threadId"], None)
+            self._retire_variable_refs(body["threadId"], all_threads=False)
         elif event == "capabilities":
             capabilities = body.get("capabilities") or {}
             supports = capabilities.get("supportsExceptionInfoRequest")
@@ -297,6 +310,7 @@ class DAPClient:
             self._continued(thread_id, all_threads=all_threads)
         elif event in _END_EVENTS:
             self._variable_refs.clear()
+            self._scope_hints.clear()
             self._exception_stops.clear()
             self.current_stop = None
             self.execution_state = "exited"
@@ -320,7 +334,50 @@ class DAPClient:
         else:
             # A partial resume leaves other threads paused. Retire handles
             # without a known owner too, since they could now be stale.
-            self._variable_refs = {key: ref for key, ref in self._variable_refs.items() if ref.thread_id not in (None, thread_id)}
+            self._variable_refs.pop(thread_id, None)
+            self._variable_refs.pop(None, None)
+
+    def _owners(self, reference: int) -> dict[int | None, _References]:
+        return {tid: refs for tid, refs in self._variable_refs.items() if reference in refs}
+
+    def _frame_owners(self, frame_id: int, *, require_current: bool = False) -> dict[int | None, _References]:
+        frame = _VariableReference((frame_id, "Locals"))
+        owners = {tid: refs for tid, refs in self._variable_refs.items() if refs.get(frame_id) == frame}
+        if owners:
+            return owners
+        if require_current:
+            raise RuntimeError("get_scopes: unknown or expired frame_id. Get a fresh frame with get_stack_trace at this stop.")
+        # A low-level DAP caller can request scopes before the first stack.
+        return {None: self._variable_refs.setdefault(None, {})}
+
+    def _reference_expired(self, owners: dict[int | None, _References]) -> bool:
+        """Check for motion during a request before registering its children."""
+        self.poll()
+        return self.execution_state in ("exited", "disconnected") or any(self._variable_refs.get(tid) is not refs for tid, refs in owners.items())
+
+    def _register_result(self, body: dict[str, Any], owners: dict[int | None, _References], *, read_only: bool, named: bool = False) -> None:
+        reference = body.get("variablesReference")
+        if type(reference) is not int or reference <= 0:
+            return
+        if self._reference_expired(owners):
+            # Keep the acknowledgement so callers need not repeat a side effect.
+            del body["variablesReference"]
+            return
+        for refs in owners.values():
+            known = refs.get(reference)
+            # debugpy keeps the assignment path an object already has. A
+            # variable name still identifies it unless the expression
+            # rebound that name. An index such as items[0] can name the
+            # next element.
+            if known is None or (read_only and known.scope is None and not known.named):
+                refs[reference] = _VariableReference(read_only=read_only, named=named)
+        if read_only:
+            # Another paused thread can hold the same object under an index.
+            # Its record outlives the thread that evaluated the expression.
+            for refs in self._variable_refs.values():
+                known = refs.get(reference)
+                if known is not None and known.scope is None and not known.named:
+                    refs[reference] = _VariableReference(read_only=True)
 
     def _continued(self, thread_id: int | None, *, all_threads: bool) -> None:
         """Retire stops only for the threads that resumed."""
@@ -645,10 +702,16 @@ class DAPClient:
         value: str,
     ) -> dict[str, Any]:
         """Assign once, preserving debugpy's evaluation errors for frame variables."""
-        try:
-            owner, scope = self._variable_refs[variables_reference]
-        except KeyError:
-            raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.") from None
+        self.poll()
+        owners = self._owners(variables_reference)
+        if not owners:
+            raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.")
+        # setVariable has no thread selector. Every possible owner must
+        # provide a target that won't replay the evaluated expression.
+        targets = [refs[variables_reference] for refs in owners.values()]
+        if any(target.read_only for target in targets):
+            raise RuntimeError("set_variable: evaluation results are read-only. Find a named variable with get_scopes and get_variables at this stop.")
+        scope = targets[0].scope
         if not value.strip():
             raise RuntimeError("set_variable: expected a Python expression for value")
         if scope is None:
@@ -661,8 +724,14 @@ class DAPClient:
             # Listing variables renders every sibling and hides callables
             # and classes behind synthetic groups. Test membership directly.
             bindings = f"{EVALUATOR}.f_locals['frame'].f_{kind.lower()}"
-            if not name.isidentifier() or keyword.iskeyword(name) or self.evaluate(f"{name!r} in {bindings}", frame_id)["body"]["result"] != "True":
+            if (
+                not name.isidentifier()
+                or keyword.iskeyword(name)
+                or self.evaluate(f"{name!r} in {bindings}", frame_id, track_reference=False)["body"]["result"] != "True"
+            ):
                 raise RuntimeError(f"set_variable: no variable {name!r} in {kind}. Check get_variables for the exact name.")
+            if self._reference_expired(owners):
+                raise RuntimeError("set_variable: frame expired before assignment.")
             target = f"{bindings}[{name!r}]" if kind == "Globals" else name
             # setExpression wraps the value in parentheses. Parse the
             # original text as one expression in the target interpreter so
@@ -680,8 +749,8 @@ class DAPClient:
             if scope is not None and detail.startswith("Error executing:"):
                 detail = f"Check the expression {value!r} and the selected scope."
             raise RuntimeError(f"set_variable: could not assign {name!r}. {detail}")
-        if reference := resp["body"].get("variablesReference"):
-            self._variable_refs[reference] = _VariableReference(owner)
+        # debugpy records a new value under the variable that was assigned.
+        self._register_result(resp["body"], owners, read_only=False, named=scope is not None)
         return resp
 
     def pause(self, thread_id: int) -> dict[str, Any]:
@@ -803,6 +872,10 @@ class DAPClient:
         return self._resume("stepOut", {"threadId": thread_id})
 
     def stack_trace(self, thread_id: int) -> dict[str, Any]:
+        # A step can finish before the caller reads its events. Only motion
+        # during this request may discard the frames.
+        self.poll()
+        refs = self._variable_refs.setdefault(thread_id, {})
         seq = self.send_request(
             "stackTrace",
             {
@@ -814,24 +887,65 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
+        frames = list(resp["body"]["stackFrames"])
+        total = resp["body"].get("totalFrames")
+        if type(total) is int and total > len(frames):
+            # The caller gets 20 frames. Deeper live frames are current too,
+            # and a client can hold the ID of one from an earlier stop.
+            rest = self.wait_for_response(self.send_request("stackTrace", {"threadId": thread_id, "startFrame": len(frames)}))
+            if rest.get("success"):
+                frames += rest["body"]["stackFrames"]
+        if self._reference_expired({thread_id: refs}):
+            raise RuntimeError("get_stack_trace: thread's pause expired while reading frames.")
         # debugpy also accepts a frame ID directly as its Locals handle.
-        for frame in resp["body"]["stackFrames"]:
+        for frame in frames:
             frame_id = frame["id"]
-            self._variable_refs[frame_id] = _VariableReference(thread_id, (frame_id, "Locals"))
+            refs[frame_id] = _VariableReference((frame_id, "Locals"))
+        if hints := self._scope_hints.get(thread_id):
+            self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}
         return resp
 
-    def scopes(self, frame_id: int) -> dict[str, Any]:
+    def read_pending_stacks(self) -> None:
+        """Register the frames of stops whose stack no caller has read.
+
+        A client can inspect right after a step, before it collects the
+        new stop. One stackTrace request shows which frames are current.
+        """
+        self.poll()
+        if self.execution_state not in ("stopped", "partial"):
+            return
+        stops = [msg for msg in self._event_queue if msg.get("event") == _STOPPED_EVENT]
+        if self.current_stop is not None:
+            stops.append(self.current_stop)
+        for thread_id in dict.fromkeys(stop["body"].get("threadId") for stop in stops):
+            if thread_id is not None and not self._variable_refs.get(thread_id):
+                # The thread can move again before it answers.
+                with suppress(RuntimeError):
+                    self.stack_trace(thread_id)
+
+    def scopes(self, frame_id: int, *, require_current: bool = False) -> dict[str, Any]:
+        # debugpy will synthesize scopes even for a frame that has returned.
+        owners = self._frame_owners(frame_id, require_current=require_current)
         seq = self.send_request("scopes", {"frameId": frame_id})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP scopes failed: {resp}")
-        owner = self._variable_refs.get(frame_id, _VariableReference()).thread_id
-        for scope in resp["body"]["scopes"]:
-            if scope["name"] in ("Locals", "Globals"):
-                self._variable_refs[scope["variablesReference"]] = _VariableReference(owner, (frame_id, scope["name"]))
+        if self._reference_expired(owners):
+            raise RuntimeError("get_scopes: frame expired while reading scopes.")
+        scopes = resp["body"]["scopes"]
+        for tid in owners:
+            if tid is not None:
+                self._scope_hints.setdefault(tid, {})[frame_id] = {s["variablesReference"] for s in scopes}
+        for scope in scopes:
+            name = scope["name"]
+            binding = (frame_id, name) if name in ("Locals", "Globals") else None
+            for refs in owners.values():
+                refs[scope["variablesReference"]] = _VariableReference(binding)
         return resp
 
-    def evaluate(self, expression: str, frame_id: int) -> dict[str, Any]:
+    def evaluate(self, expression: str, frame_id: int, *, track_reference: bool = True) -> dict[str, Any]:
+        """Only register references exposed to the caller. A watch can reuse an expired ID."""
+        owners = self._frame_owners(frame_id)
         seq = self.send_request(
             "evaluate",
             {
@@ -843,6 +957,8 @@ class DAPClient:
         resp = self.wait_for_response(seq, timeout=15)
         if not resp.get("success"):
             raise RuntimeError(f"DAP evaluate failed: {resp}")
+        if track_reference:
+            self._register_result(resp.get("body", {}), owners, read_only=True)
         return resp
 
     def threads(self) -> dict[str, Any]:
@@ -853,16 +969,45 @@ class DAPClient:
             raise RuntimeError(f"DAP threads failed: {resp}")
         return resp
 
+    def _refresh_scope(self, reference: int) -> None:
+        # Only a fresh scopes response can validate a previous scope.
+        for tid, frames in self._scope_hints.items():
+            refs = self._variable_refs.get(tid, {})
+            for frame_id, hints in frames.items():
+                if reference in hints and refs.get(frame_id) == _VariableReference((frame_id, "Locals")):
+                    self.scopes(frame_id, require_current=True)
+                    return
+
     def variables(self, variables_reference: int) -> dict[str, Any]:
         """Request variables for a given variables reference (scope or compound variable)."""
+        self.poll()
+        owners = self._owners(variables_reference)
+        if variables_reference > 0 and not owners:
+            self._refresh_scope(variables_reference)
+            owners = self._owners(variables_reference)
+        if variables_reference <= 0 or not owners:
+            raise RuntimeError("get_variables: unknown or stale variables_reference. Use a positive reference from the current stop.")
         seq = self.send_request("variables", {"variablesReference": variables_reference})
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP variables failed: {resp}")
-        parent = self._variable_refs.get(variables_reference, _VariableReference())
-        for variable in resp["body"]["variables"]:
-            if reference := variable.get("variablesReference"):
-                # debugpy groups some names in the UI without introducing
-                # another Python scope. Ordinary children remain containers.
-                self._variable_refs[reference] = parent if variable.get("name") in _VARIABLE_GROUPS else _VariableReference(parent.thread_id)
+        if self._reference_expired(owners):
+            raise RuntimeError("get_variables: variables_reference expired while reading children. Retry if another paused thread still holds the value.")
+        if any(refs[variables_reference].read_only for refs in owners.values()):
+            # debugpy builds these names from the evaluated expression.
+            # A client that evaluates one would run the expression again.
+            for variable in resp["body"]["variables"]:
+                variable.pop("evaluateName", None)
+        for refs in owners.values():
+            parent = refs[variables_reference]
+            # Unlike evaluate, listing children replaces debugpy's assignment
+            # path. Groups share the scope. A scope lists variable names,
+            # a container lists indexes and attributes.
+            child = _VariableReference(read_only=parent.read_only, named=parent.scope is not None)
+            for variable in resp["body"]["variables"]:
+                reference = variable.get("variablesReference")
+                # A variable can hold a frame object. debugpy gives it the
+                # frame's own ID, which must remain a current frame.
+                if reference and refs.get(reference) != _VariableReference((reference, "Locals")):
+                    refs[reference] = parent if variable.get("name") in _VARIABLE_GROUPS else child
         return resp

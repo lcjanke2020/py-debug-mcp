@@ -506,8 +506,12 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Evaluate a Python expression in the debug frame context.
 
-        Useful for inspecting variables, checking page state, or running
-        arbitrary Python code in the debuggee's stack frame.
+        Runs code in the target. Read data.result for the display string
+        or evaluation error. The debugger may also supply data.type and
+        data.variables_reference. Pass a positive reference to get_variables
+        at this stop to inspect children without repeating the expression.
+        Zero means there are no children. References obtained only through
+        evaluation are read-only.
         """
         return await service.evaluate(
             manager=mgr,
@@ -731,9 +735,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Get the variable scopes for a stack frame.
 
-        Returns the available scopes (e.g., Locals, Globals) for the given
-        frame. Each scope includes a variablesReference ID that can be passed
-        to get_variables to retrieve the actual variable names and values.
+        Use a frame_id from the current stop or get_stack_trace. Each
+        scope includes a variablesReference ID that can be passed to
+        get_variables to retrieve the variable names and values.
         """
         return await service.get_scopes(
             manager=mgr,
@@ -748,9 +752,9 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     ) -> dict[str, Any]:
         """Get variables within a scope or compound variable.
 
-        Pass a variablesReference from get_scopes to list variables in that
-        scope, or from a previous get_variables call to drill into nested
-        objects (dicts, lists, object attributes).
+        Pass a positive data.variables_reference from evaluate_expression
+        or a variablesReference from get_scopes or a previous get_variables
+        call. Use references from the current pause only.
         """
         return await service.get_variables(
             manager=mgr,
@@ -771,6 +775,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         identified by variables_reference. The value is a string that
         will be parsed by the debugger (e.g., "42", "'hello'", "True").
 
+        Evaluation-only references and their children are read-only.
         Use get_scopes and get_variables at this stop. Pass the exact
         name of an existing variable and its scope or container reference.
         An invalid value expression fails the call. On success, check

@@ -261,8 +261,8 @@ async def evaluate(
 ) -> dict[str, Any]:
     """Evaluate a Python expression in the debug frame context."""
     session = _require_session(manager, session_id)
-    result = await asyncio.to_thread(session.evaluate, expression, frame_id)
-    return {"ok": True, "data": {"result": result}}
+    result = await asyncio.to_thread(session.evaluate_expression, expression, frame_id)
+    return {"ok": True, "data": result}
 
 
 # ---------------------------------------------------------------------------
@@ -405,8 +405,8 @@ async def get_variables(
 ) -> dict[str, Any]:
     """Get variables for a scope or compound variable.
 
-    Use the variablesReference from a get_scopes or previous get_variables
-    call to drill into nested objects.
+    Use a positive reference from evaluate_expression, get_scopes or
+    a previous get_variables call to drill into nested objects.
     """
     session = _require_session(manager, session_id)
     result = await asyncio.to_thread(session.get_variables, variables_reference)

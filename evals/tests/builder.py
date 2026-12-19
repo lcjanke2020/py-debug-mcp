@@ -141,9 +141,11 @@ class TraceBuilder:
         self._watches.append(expression)
         self._ok("add_watch", {"expression": expression}, {"watches": list(self._watches)})
 
-    def evaluate(self, expression: str, result: str, *, frame_id: int | None = None, same_turn: bool = False) -> None:
+    def evaluate(self, expression: str, result: str, *, frame_id: int | None = None, same_turn: bool = False, reference: int | None = None) -> None:
+        """Evaluate an expression.  With *reference* the answer names an object whose variables `get_variables` lists."""
         frame = self.frame if frame_id is None else frame_id
-        self._ok("evaluate_expression", {"expression": expression, "frame_id": frame}, {"result": result}, same_turn=same_turn)
+        data: dict[str, Any] = {"result": result} if reference is None else {"result": result, "type": "object", "variables_reference": reference}
+        self._ok("evaluate_expression", {"expression": expression, "frame_id": frame}, data, same_turn=same_turn)
 
     def scopes(self, *, frame_id: int | None = None) -> None:
         scopes = [{"name": "Locals", "variablesReference": LOCALS, "expensive": False}, {"name": "Globals", "variablesReference": GLOBALS, "expensive": False}]
