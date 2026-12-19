@@ -131,6 +131,9 @@ class TraceBuilder:
         held = {name: list(lines) for name, lines in self._breakpoints.items() if lines}
         self._ok("list_breakpoints", {}, {"breakpoints": held if inventory is None else inventory})
 
+    def set_function_breakpoints(self, names: list[str]) -> None:
+        self._ok("set_function_breakpoints", {"names": names}, {"results": [{"name": name, "verified": True} for name in names]})
+
     def exception_breakpoints(self, filters: list[str]) -> None:
         self._filters = list(filters)
         self._ok("set_exception_breakpoints", {"filters": filters}, {"success": True, "command": "setExceptionBreakpoints"})

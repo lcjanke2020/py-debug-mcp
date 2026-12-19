@@ -349,6 +349,41 @@ class TestNoCredit:
         assert result.checks[3].detail == f"breakpoints in `rules.py`, on the lines {[other]}"
         assert (result.correctness, result.mechanic, result.passed) == (1.0, 0.0, False)
 
+    @pytest.mark.parametrize("name", step_in_cross_file.RULES)
+    def test_a_function_breakpoint_in_the_helper_counts_even_after_clearing(self, name):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.set_function_breakpoints([name])
+        trace.set_function_breakpoints([])
+        trace.step_in()
+        trace.read_the_arguments()
+        trace.read_the_stack()
+        trace.submit(EXPECTED)
+        result = score(trace)
+        assert checks(result) == [True, True, True]
+        assert not kept_out_of_the_helper(result)
+        assert name in result.checks[3].detail
+        assert not result.passed
+
+    def test_only_successful_helper_selections_in_this_session_count(self):
+        other = Run("session-0")
+        other.stop_at_the_call()
+        other.set_function_breakpoints(["widen"])
+        trace = good_run()
+        trace.calls[:0] = other.calls
+        trace.failed("set_function_breakpoints", {"names": ["narrow"]}, "rejected")
+        trace.set_function_breakpoints(["apply"])
+        trace.submit(EXPECTED)
+        assert score(trace).passed
+
+    def test_restored_helper_function_breakpoints_count(self):
+        trace = good_run()
+        startup = trace.calls[0].data
+        assert isinstance(startup, dict)
+        startup["function_results"] = [{"name": "wrap", "verified": True}]
+        trace.submit(EXPECTED)
+        assert not kept_out_of_the_helper(score(trace))
+
     def test_another_breakpoint_in_the_program_is_allowed(self):
         trace = Run()
         trace.stop_at_the_call()

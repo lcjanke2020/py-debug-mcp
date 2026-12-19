@@ -164,7 +164,13 @@ MUTATIONS = [
     ),
     ("a stop at the call for any reason", ST, 'any(stop.reason == "breakpoint" for stop in at_call),', "bool(at_call),"),
     ("a stack trace with any top frame", ST, "any(same_file(helper, top) for top in tops),", "bool(tops),"),
-    ("breakpoints in the helper are allowed", ST, "                not in_the_helper,\n", "                True,\n"),
+    ("breakpoints in the helper are allowed", ST, "                not violations,\n", "                True,\n"),
+    (
+        "function breakpoints in the helper are allowed",
+        ST,
+        "functions = sorted(functions_ever_set(timeline.calls, session_id).intersection(RULES))",
+        "functions = []",
+    ),
     (
         "a breakpoint in the helper counts only before the step",
         ST,
