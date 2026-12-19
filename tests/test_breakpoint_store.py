@@ -70,7 +70,7 @@ def test_restore_order_and_options(session: DebugSession, project: Path, dap: Ma
         call.begin_attach(),
         call.set_breakpoints(app, [3, 4], breakpoint_options={4: {"condition": "flag", "hitCondition": "3"}}),
         call.set_breakpoints(helper, [8], breakpoint_options={8: {"logMessage": "n={n}"}}),
-        call.set_exception_breakpoints(["uncaught"]),
+        call.set_exception_breakpoints(["uncaught"], {}),
         call.configuration_done(),
     ]
     restored.remove_breakpoints([3, 4])
@@ -79,7 +79,7 @@ def test_restore_order_and_options(session: DebugSession, project: Path, dap: Ma
     assert restored.startup_breakpoints()["breakpoints"] == {app: [3, 4], helper: [8]}
     dap.reset_mock()
     assert _restore(project).list_breakpoints() == {}
-    dap.set_exception_breakpoints.assert_called_once_with([])
+    dap.set_exception_breakpoints.assert_called_once_with([], {})
     dap.set_breakpoints.assert_not_called()
 
 
@@ -257,7 +257,11 @@ def test_uncertain_directory_requires_confirmation_even_when_both_ids_are_missin
     assert review["confirmation_required"]
     assert review["exception_filters"] == ["uncaught"]
     assert dap.method_calls == []
-    assert config.load(confirmation=review["confirmation"]) == ({}, {}, ["uncaught"])
+    restored = config.load(confirmation=review["confirmation"])
+    assert restored.lines == restored.options == {}
+    assert restored.exception_filters == ["uncaught"]
+    assert restored.function_names == []
+    assert restored.exception_types == {}
     config.save({}, {}, [])
     assert config.inspect()["confirmation_required"]
 
@@ -413,7 +417,7 @@ def test_rejected_dap_edits_never_reach_storage(session: DebugSession, project: 
     dap.reset_mock(side_effect=True)
     session.add_breakpoints([7])
     assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3, 7]}
-    dap.set_exception_breakpoints.assert_called_once_with(["uncaught"])
+    dap.set_exception_breakpoints.assert_called_once_with(["uncaught"], {})
 
 
 def test_conflicting_edit_and_deletion_never_overwrite_newer_saves(session: DebugSession, project: Path) -> None:
@@ -451,7 +455,7 @@ def test_deselect_keeps_live_state_and_stops_saving_edits(session, project, dap)
     session.set_exception_breakpoints([])
     assert _restore(project).list_breakpoints() == {str(project / "app.py"): [3, 7]}
     assert _restore(project, "copy").list_breakpoints() == {str(project / "app.py"): [7]}
-    dap.set_exception_breakpoints.assert_called_with(["uncaught"])
+    dap.set_exception_breakpoints.assert_called_with(["uncaught"], {})
 
 
 def test_storage_failure_distinguishes_live_and_saved_state(session: DebugSession, project: Path) -> None:
@@ -486,3 +490,37 @@ def test_store_inside_project_is_refused(session: DebugSession, project: Path, m
     with pytest.raises(ValueError, match="outside the project"):
         session.save_breakpoint_config("example")
     assert not list(project.iterdir())
+
+
+def test_only_builtin_types_can_be_saved_before_imports(session, project, dap) -> None:
+    session.save_breakpoint_config("example")
+    with pytest.raises(ValueError, match="filters="):
+        session.set_exception_breakpoints(["raised"], {"myapp.BadInput": "always"})
+    with pytest.raises(ValueError, match="deselect_breakpoint_config"):
+        session.set_exception_breakpoints([], {"myapp.BadInput": "always"})
+    dap.set_exception_breakpoints.assert_not_called()
+    session.deselect_breakpoint_config()
+    session.set_exception_breakpoints([], {"__main__.BadInput": "always"})
+    with pytest.raises(ValueError, match=r"^Only built-in"):
+        session.save_breakpoint_config("copy")
+    assert breakpoint_store.list_configs(str(project)) == ["example"]
+
+
+def test_exception_types_survive_line_edits_and_rejected_replacement(session, project, dap) -> None:
+    session.set_exception_breakpoints(["uncaught"])
+    session.save_breakpoint_config("example")
+    selected = {"KeyError": "always", "ValueError": "unhandled"}
+    session.set_exception_breakpoints([], selected)
+    selected.clear()
+    dap.set_exception_breakpoints.side_effect = RuntimeError("rejected")
+    with pytest.raises(RuntimeError, match="rejected"):
+        session.set_exception_breakpoints([], {"IndexError": "always"})
+    session.add_breakpoints([5])
+    dap.reset_mock(side_effect=True)
+    restored = _restore(project)
+    dap.set_exception_breakpoints.assert_called_once_with([], {"KeyError": "always", "ValueError": "unhandled"})
+    assert dap.method_calls[-1] == call.configuration_done()
+    restored.set_exception_breakpoints(["raised"])
+    review = breakpoint_store.BreakpointConfig(str(project), "example").inspect()
+    assert review["exception_filters"] == ["raised"]
+    assert review["exception_types"] == {}

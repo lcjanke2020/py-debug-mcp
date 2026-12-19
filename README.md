@@ -18,7 +18,7 @@ The server handles three responsibilities that every client would otherwise have
 
 1. **Subprocess and DAP lifecycle management.** The server launches `debugpy`, allocates a free localhost TCP port, retries the DAP socket connection, drains stdout/stderr pipes (preventing OS pipe-buffer deadlocks), and terminates the child process on cleanup.
 2. **Session persistence across client reconnects.** Debug sessions live in the server independently of any single client connection. A client can disconnect and reconnect and resume via `session_id`. `py-debug-mcp` uses SSE transport (not stdio) so sessions survive client restarts.
-3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 35 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
+3. **Protocol translation (DAP to MCP tools).** DAP is a stateful, sequential, framed TCP protocol. `py-debug-mcp` exposes it as 38 typed MCP tools (`create_session`, `wait_for_stopped`, `get_scopes`, `get_variables`, `evaluate_expression`, `continue_execution`, and more) that any MCP-compatible client can call natively.
 
 ## Installation and Running
 
@@ -38,6 +38,8 @@ py-debug-mcp
 To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.4" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.4"`.
 
 ### From a local checkout
+
+To try the 0.1.5 features before release, run the server from source. The 0.1.4 release has 35 tools.
 
 ```bash
 uv sync --dev
@@ -206,7 +208,7 @@ Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on t
 
 ## MCP Tools
 
-The server exposes 35 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints and tracebacks, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 38 tools over MCP covering session lifecycle, breakpoints (including function breakpoints, conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints and tracebacks, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
@@ -253,7 +255,7 @@ remove_breakpoints(session_id=session, lines=[2])
 terminate_session(session_id=session)
 ```
 
-On the next run, even after restarting the service, use the same project working directory. Select the name explicitly and pass an empty list for the initial lines. The server restores all files and exception filters before allowing the program to run.
+On the next run, even after restarting the service, use the same project working directory. Select the name explicitly and pass an empty list for the initial lines. The server restores all files, function names and exception settings before allowing the program to run.
 
 ```python
 project = "/path/to/example"
@@ -265,7 +267,7 @@ terminate_session(session_id=session)
 delete_breakpoint_config(cwd=project, name="hello")
 ```
 
-- **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages and exception filters. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
+- **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages, function names and exception settings. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
 - **Startup exceptions.** Restoring `raised` can stop repeatedly in Python startup code before the first line of your program. Save without `raised`. At your first program breakpoint, call `deselect_breakpoint_config(session_id=session)` before enabling `raised` with `set_exception_breakpoints`. This keeps the filter out of the saved copy.
 - **Changed files.** Check `created["data"]["results"]` for each requested line. A missing source file may be unverified and a line may move to nearby code. The saved request stays at the original line until you edit it.
 - **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths before launch and again during debugger setup. Only use wrappers that see the same project at the same paths. The server checks the directory's filesystem identifier on Linux or its creation time and file ID where available on macOS and Windows. These checks cannot distinguish changes made within the same directory, such as switching branches.
@@ -280,7 +282,7 @@ If you replace the project directory or the server cannot identify it reliably, 
 
 ```python
 saved = get_breakpoint_config(cwd=project, name="hello")["data"]
-print(saved["files"], saved["exception_filters"], saved["confirmation_required"])
+print(saved["files"], saved["function_names"], saved["exception_filters"], saved["exception_types"], saved["confirmation_required"])
 ```
 
 Review the relative paths, lines and expressions against the current project. Only if you approve them for this run, retry the launch with `breakpoint_confirmation=saved["confirmation"]` in addition to `breakpoint_config="hello"` and `breakpoint_lines=[]`. A changed save invalidates the confirmation. Never retry automatically. Confirmation leaves all source path checks in place. The first saved edit records the current directory identity. If the filesystem supplies no stable identity, each restore needs confirmation.
@@ -309,6 +311,60 @@ Call `wait_for_stopped` after every request that sets the program running again.
 `continue_execution`, `step_over`, `step_in`, `step_out` and `goto` need a paused program. While the program is running, or after it has ended, they fail with an error that says so and send nothing to the debugger.
 
 On Python 3.12 and later, a jump can set unassigned local variables to `None` and trigger a `RuntimeWarning`. Before jumping, `goto` checks the paused frame and the program's warning filters. If the warning would raise an exception, the tool refuses the jump. At module or class scope, Python can hide temporary variables used by comprehensions. The tool also refuses a jump if one of those variables could trigger the exception. Use `get_status` to inspect the same pause, then step through the code.
+
+### Read a deep stack
+
+`get_stack_trace` starts at the top frame (index 0) and requests 20 frames by default. Pass a nonnegative integer for `start_frame` and a positive integer for `frame_count`. Invalid values fail before the request. Adapters without stack pagination support still accept the default call.
+
+```python
+start = 0
+while True:
+    page = get_stack_trace(session_id=session, thread_id=thread, start_frame=start, frame_count=20)["data"]["body"]
+    frames = page["stackFrames"]
+    if not frames:
+        break
+    for frame in frames:
+        print(frame["id"], frame["name"])
+    start += len(frames)
+    if "totalFrames" in page and start >= page["totalFrames"]:
+        break
+```
+
+Advance by the number of frames returned, even on a short page. If the adapter omits `totalFrames`, continue until an empty page. Use any returned `id` as the `frame_id` for `get_scopes` or `evaluate_expression` while the thread stays paused. Paging leaves the stop's `frame_id` and `primary_frame_id` unchanged. Start again at frame zero after the thread moves.
+
+### Step into a particular call
+
+When paused on `result = first(n) + second(n)`, ask for the choices in the stopped frame. For example, if the list includes `second(n)`, use its ID to enter that call.
+
+```python
+targets = get_step_in_targets(session_id=session, frame_id=stop["frame_id"])["data"]["body"]["targets"]
+second = next(t for t in targets if t["label"] == "second(n)")
+step_in(session_id=session, thread_id=stop["thread_id"], target_id=second["id"])
+stop = wait_for_stopped(session_id=session)["data"]
+```
+
+The list can be empty or include calls on later lines. debugpy 1.8.22 on Python 3.14 can omit calls with keyword arguments. Each entry keeps the adapter's `id`, `label` and any source range. Use the top frame. When you list an older frame, debugpy can accept the target and stop on the return to that frame.
+
+Use only the latest list for the thread at this pause. A new lookup can reuse the same numbers, starting at zero. Refresh after each new stop, even if another pause reports the same line. If the adapter lacks support or rejects a target, the server reports an error. Check `get_status` before retrying. Omit `target_id` for ordinary stepping.
+
+### Break on a Python exception type
+
+At a program breakpoint, select the exceptions you want to inspect. For example, to skip a caught `ValueError` and stop on a caught `KeyError`, use the first call below.
+
+```python
+set_exception_breakpoints(session_id=session, filters=[], exception_types={"KeyError": "always"})
+# Later, replace that selection with just uncaught OS errors.
+set_exception_breakpoints(session_id=session, filters=[], exception_types={"OSError": "unhandled"})
+set_exception_breakpoints(session_id=session, filters=[])  # clear all exception stops
+```
+
+Map each exception class to `always` (even if caught), `unhandled` (uncaught), or `userUnhandled` (unhandled in user code). A base class can also match subclasses. Pass `filters=[]` with a type selection. Each request replaces the whole selection. A general filter such as `filters=["uncaught"]` works as before and removes all type selections. Mixing nonempty filters and types or requesting types without adapter support fails before the change.
+
+Use built-in names such as `KeyError` or `builtins.KeyError` for saved configurations. As with `raised`, an `always` selection can catch exceptions in startup code. In a live session, you can also use a qualified name such as `myapp.errors.BadInput` or `__main__.BadInput`. First deselect any saved configuration and pause after the class has been defined. If the module is imported, wait for it and its parent packages to finish importing. A pause inside an import can hold a lock that debugpy needs. Clear application types before saving.
+
+Application exception names must refer to a class bound directly in the module. For a nested class such as `Model.DoesNotExist`, use a module-level alias. For example, if `models.py` defines `Missing = Model.DoesNotExist`, select `models.Missing`. The server rejects `models.Model.DoesNotExist`.
+
+The server uses one DAP `evaluate` request to check the entire selection against the target's loaded modules before sending it to debugpy. A misspelled name, an unloaded module, or an unavailable built-in leaves the previous selection in place. Restoring a saved type also requires the target's Python version to provide it. Only use trusted classes because debugpy can perform imports when setting breakpoints.
 
 ### Inspecting an exception
 
@@ -383,6 +439,22 @@ An edit returns fresh results for every remaining line in the changed file. Repl
 
 After reconnecting, `list_breakpoints(session_id=session, include_results=True)` returns the latest results for all files without resetting hit counts. Omit `include_results` to get just the requested lines.
 
+### Break on a function by name
+
+Pause before the call you want to catch. For example, on a line containing `first(n) + second(n)`, set a breakpoint on `second` and continue.
+
+```python
+set_function_breakpoints(session_id=session, names=["second"])
+continue_execution(session_id=session, thread_id=thread)
+stop = wait_for_stopped(session_id=session)["data"]
+print(stop["reason"], stop["function"])  # function breakpoint second
+set_function_breakpoints(session_id=session, names=[])
+```
+
+Each call replaces the entire list of function names. An empty list clears it. File and line breakpoints stay in place. debugpy matches the exact, case-sensitive Python code name across modules and classes, so `save` can catch several different methods. Use distinct bare names. A verified name may never run.
+
+Both `set_function_breakpoints` and `list_function_breakpoints` return `data.results` with each `name`, `verified` flag and optional `breakpoint_id` and `message`. Match IDs with `hit_breakpoint_ids` on either stop view when available. Saved configurations restore the names before execution, so even library calls during startup can match. Check `create_session` for fresh IDs in `data.function_results`. An adapter without function breakpoint support rejects the request or restore.
+
 ### Where logpoint messages go
 
 A logpoint (`log_messages` in `add_breakpoints`) writes its message each time execution passes the line, and does not stop. `debugpy` sends these messages to the debug client and does not write them to the program's stdout. `get_status` returns the last 2000 characters as `debugger_output`, while the program runs and after it has ended.
@@ -414,7 +486,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo covering all 35 tools
+│   │   ├── test_debugger_demo.py  Pytest demo covering all 38 tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target

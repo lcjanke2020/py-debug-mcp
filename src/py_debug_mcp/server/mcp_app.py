@@ -20,8 +20,9 @@ import threading
 from typing import Annotated, Any, TYPE_CHECKING
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field, WrapValidator
+from pydantic import Field, StrictInt, WrapValidator
 
+from py_debug_mcp.dap_client import DEFAULT_FRAME_COUNT, ExceptionTypes
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
 from py_debug_mcp.server.session_manager import SessionManager
@@ -185,7 +186,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         session_id for use with all other tools, and under `data` the
         same `breakpoints` and `results` that `add_breakpoints` returns,
         including `breakpoint_id` when available. Match these IDs with
-        `hit_breakpoint_ids` on a stop.
+        `hit_breakpoint_ids` on a stop. Restoring function breakpoints
+        also returns their new bindings in `data.function_results`.
 
         **Three calling styles are supported:**
 
@@ -421,12 +423,22 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     async def get_stack_trace(
         session_id: str,
         thread_id: int,
+        start_frame: Annotated[StrictInt, Field(ge=0)] = 0,
+        frame_count: Annotated[StrictInt, Field(gt=0)] = DEFAULT_FRAME_COUNT,
     ) -> dict[str, Any]:
-        """Get the current stack trace for a specific thread."""
+        """Read a page of a paused thread's stack, starting at frame zero by default.
+
+        Request up to frame_count frames (default 20). Add the length of
+        data.body.stackFrames to start_frame for the next page. Stop at
+        data.body.totalFrames if supplied or when a page is empty. Use
+        frame IDs with get_scopes and evaluate_expression at this pause.
+        """
         return await service.get_stack_trace(
             manager=mgr,
             session_id=session_id,
             thread_id=thread_id,
+            start_frame=start_frame,
+            frame_count=frame_count,
         )
 
     @mcp.tool()
@@ -467,20 +479,27 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         )
 
     @mcp.tool()
+    async def get_step_in_targets(session_id: str, frame_id: int) -> dict[str, Any]:
+        """List calls for a paused frame. Use the stop's frame_id.
+
+        data.body.targets contains id, label and any source ranges.
+        The list can be empty or include later lines. Use the latest
+        list for this thread at this stop. IDs can start at zero.
+        """
+        return await service.get_step_in_targets(mgr, session_id, frame_id)
+
+    @mcp.tool()
     async def step_in(
         session_id: str,
         thread_id: int,
+        target_id: StrictInt | None = None,
     ) -> dict[str, Any]:
-        """Step into the function call on the current line.
+        """Step into the next call, or pass an id from get_step_in_targets.
 
-        The program has to be paused, as for `continue_execution`.  Call
-        `wait_for_stopped` afterwards for the new position.
+        Use the same stopped thread. A rejected target never falls back
+        to an ordinary step. Call wait_for_stopped after a successful step.
         """
-        return await service.step_in(
-            manager=mgr,
-            session_id=session_id,
-            thread_id=thread_id,
-        )
+        return await service.step_in(mgr, session_id, thread_id, target_id)
 
     @mcp.tool()
     async def step_out(
@@ -529,9 +548,10 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         """Save the current breakpoints under a new name and select it.
 
         Requires an explicit project cwd at launch and source files inside it.
-        Saves requested lines, conditions, hit conditions, log messages and
-        exception filters. Further breakpoint edits update this name. An
-        existing name is never overwritten. To restore on a new run, use
+        Saves requested lines, conditions, hit conditions, log messages, function names and
+        exception filters or built-in type selections. Further breakpoint edits
+        update this name. An existing name is never overwritten.
+        To restore on a new run, use
         create_session with the same cwd, breakpoint_config=name and
         breakpoint_lines=[].
         """
@@ -556,9 +576,11 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         """Inspect saved requests without running the program.
 
         data.files maps relative paths to requested lines and options.
-        data.exception_filters holds the saved filters. If confirmation_required
-        is true, review the project and expressions with the user before
-        passing data.confirmation as breakpoint_confirmation to create_session.
+        data.function_names lists saved function breakpoints.
+        data.exception_filters and data.exception_types show the exception selection.
+        If confirmation_required is true, review the project and saved requests
+        with the user before passing data.confirmation as breakpoint_confirmation
+        to create_session.
         A changed save or directory can invalidate the confirmation.
         """
         return await service.get_breakpoint_config(cwd, name)
@@ -663,7 +685,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
 
     @mcp.tool()
     async def list_breakpoints(session_id: str, include_results: bool = False) -> dict[str, Any]:
-        """List all current breakpoints for an active debug session.
+        """List current source breakpoints for an active debug session.
 
         `data.breakpoints` lists requested lines by absolute file path.
         Pass `include_results=True` after reconnecting to recover the
@@ -676,6 +698,23 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             session_id=session_id,
             include_results=include_results,
         )
+
+    @mcp.tool()
+    async def set_function_breakpoints(session_id: str, names: list[str]) -> dict[str, Any]:
+        """Replace all function breakpoints. Pass [] to clear only these breakpoints.
+
+        Give distinct bare names such as ["parse", "save"]. debugpy matches
+        Python calls by exact name across all modules and classes. Set them
+        while paused before the calls, or restore a saved configuration.
+        Each data.results entry has name, verified and optional breakpoint_id
+        and message. Verification does not guarantee a matching call exists.
+        """
+        return await service.set_function_breakpoints(mgr, session_id, names)
+
+    @mcp.tool()
+    async def list_function_breakpoints(session_id: str) -> dict[str, Any]:
+        """Read current function names and debugger answers in data.results without resetting them."""
+        return await service.list_function_breakpoints(mgr, session_id)
 
     # -----------------------------------------------------------------
     # Exception breakpoints
@@ -705,6 +744,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     async def set_exception_breakpoints(
         session_id: str,
         filters: list[str],
+        exception_types: ExceptionTypes | None = None,
     ) -> dict[str, Any]:
         """Set exception breakpoint filters for an active debug session.
 
@@ -716,12 +756,22 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         - "uncaught": Break only on uncaught exceptions
         - "userUnhandled": Break on exceptions unhandled in user code
 
-        Pass an empty list to clear all exception breakpoints.
+        Alternatively, pass filters=[] and exception_types={"KeyError": "always"}.
+        Use built-ins or module-level names (module.Class). A nested class
+        requires a module-level alias.
+        The server checks all classes in the target with DAP evaluate before
+        replacing the selection. Only built-in exceptions can be saved.
+        Deselect a saved config before setting application exceptions,
+        and wait for the module and its parent packages to finish importing.
+        Modes are always (even if caught), unhandled (uncaught) and
+        userUnhandled (unhandled by user code).
+        Each call replaces the whole selection. Pass filters=[] alone to clear it.
         """
         return await service.set_exception_breakpoints(
             manager=mgr,
             session_id=session_id,
             filters=filters,
+            exception_types=exception_types,
         )
 
     # -----------------------------------------------------------------

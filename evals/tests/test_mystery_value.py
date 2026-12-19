@@ -556,9 +556,15 @@ def step_to_the_return_and_read_the_locals(task):
     yield call("submit_result", signature=int(next(variable["value"] for variable in variables if variable["name"] == "signature")))
 
 
+def _run_stepping_script(server_python, tmp_path):
+    # Inspect counts the tool schemas and accumulated paths at every turn.
+    # Long temporary paths can take this scripted walk past the default limit.
+    return run_scenario(scripted_model(step_to_the_return_and_read_the_locals, task_of), server_python, tmp_path, NAME, token_limit=500_000)
+
+
 def test_the_locals_read_through_the_reference_of_an_earlier_stop_in_the_function(server_python_with_pytest, tmp_path):
     """The frame is the same from the first line to the last, and the debugger answers with the values of now."""
-    outcome = run_scenario(scripted_model(step_to_the_return_and_read_the_locals, task_of), server_python_with_pytest, tmp_path, NAME)
+    outcome = _run_stepping_script(server_python_with_pytest, tmp_path)
     (sample,) = samples(outcome)
     assert sample.error is None
     assert score_of(sample).value == {"correctness": 1.0, "mechanic": 1.0, "passed": 1.0}
@@ -569,7 +575,7 @@ def test_a_run_does_not_depend_on_the_pytest_settings_of_the_shell_that_started_
     """With this setting in the server's environment, pytest would run no test, and the program would end before its breakpoint."""
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k no_test_has_this_name")
 
-    outcome = run_scenario(scripted_model(step_to_the_return_and_read_the_locals, task_of), server_python_with_pytest, tmp_path, NAME)
+    outcome = _run_stepping_script(server_python_with_pytest, tmp_path)
 
     (sample,) = samples(outcome)
     assert sample.error is None

@@ -1188,3 +1188,215 @@ def test_a_raised_exception_stops_in_every_function_it_reaches(manager, tmp_path
     # Where it is raised, then at the call in each caller, up to the one that handles it.
     assert stops == [("exception", "inner", 2), ("exception", "middle", 6), ("exception", "outer", 11)]
     assert stop == {"status": "exited", "return_code": 0}
+
+
+TWO_CALLS = """\
+def first(n):
+    return n + 1
+def second(n):
+    return n + 2
+n = 4
+result = first(n) + second(n)
+result = first(n) + second(n)
+print(result)
+"""
+
+
+def test_function_breakpoints_replace_clear_and_restore(manager, tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text(TWO_CALLS, encoding="utf-8")
+    launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
+    session = manager.create_session(**launch, breakpoint_lines=[6, 8])
+    thread = session.wait_for_stopped(timeout=15)["thread_id"]
+    session.set_function_breakpoints(["first"])
+    answer = session.set_function_breakpoints(["second"])
+    assert session.list_function_breakpoints() == answer
+    assert answer["results"] == [{"name": "second", "verified": True, "breakpoint_id": ANY}]
+    session.continue_execution(thread)
+    stop = session.wait_for_stopped(timeout=15)
+    for view in (stop, session.get_status()):
+        assert (view["reason"], view["function"]) == ("function breakpoint", "second")
+        if "hit_breakpoint_ids" in view:
+            assert view["hit_breakpoint_ids"] == [answer["results"][0]["breakpoint_id"]]
+    session.remove_breakpoints([6])
+    session.save_breakpoint_config("functions")
+    session.deselect_breakpoint_config()
+    assert session.set_function_breakpoints([]) == {"results": []}
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 8
+
+    review = BreakpointConfig(str(project), "functions").inspect()
+    assert review["function_names"] == ["second"]
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="functions", breakpoint_confirmation=review["confirmation"])
+    assert restored.wait_for_stopped(timeout=15)["function"] == "second"
+    bindings = restored.list_function_breakpoints()["results"]
+    restored.set_function_breakpoints([])
+    assert restored.startup_breakpoints()["function_results"] == bindings
+    assert BreakpointConfig(str(project), "functions").inspect()["function_names"] == []
+
+
+def test_step_into_the_second_call(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(TWO_CALLS, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[6], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    thread = stop["thread_id"]
+    targets = session.get_step_in_targets(stop["frame_id"])["body"]["targets"]
+    second = next(t["id"] for t in targets if t["label"] == "second(n)")
+    with pytest.raises(RuntimeError, match="expired target_id"):
+        session.step_in(thread, max(t["id"] for t in targets) + 1)
+    assert session.get_status()["line"] == 6
+    session.step_in(thread, second)
+    stepped = session.wait_for_stopped(timeout=15)
+    assert (stepped["reason"], stepped["function"]) == ("step", "second")
+    with pytest.raises(RuntimeError, match="expired target_id"):
+        session.step_in(thread, second)
+
+
+@pytest.mark.parametrize("parent_import", [False, True])
+def test_exception_selection_during_partial_import(manager, tmp_path, parent_import) -> None:
+    # A pause here still holds the import lock for errors or its parent.
+    module = "errors"
+    source = "errors.py"
+    definition = "class BadInput(Exception): pass\n"
+    if parent_import:
+        package = tmp_path / "pkg"
+        package.mkdir()
+        (package / "errors.py").write_text(definition, encoding="utf-8")
+        module = "pkg.errors"
+        source = "pkg/__init__.py"
+        definition = "from . import errors\n"
+    (tmp_path / source).write_text(definition + "print('loading')\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        f"import {module}\nprint('loaded')\ntry: raise {module}.BadInput()\nexcept {module}.BadInput: pass\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", primary_file=source, cwd=str(tmp_path), python_executable=sys.executable, breakpoint_lines=[2])
+    first = session.wait_for_stopped(timeout=15)
+    session.add_breakpoints([2], file="app.py")
+    selection = {f"{module}.BadInput": "always"}
+    with pytest.raises(ValueError, match="import"):
+        session.set_exception_breakpoints([], selection)
+    assert session.get_status()["frame_id"] == first["frame_id"]
+    session.continue_execution(first["thread_id"])
+    loaded = session.wait_for_stopped(timeout=15)
+    assert loaded["line"] == 2
+    session.set_exception_breakpoints([], selection)
+    session.continue_execution(loaded["thread_id"])
+    stop = session.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["line"]) == ("exception", 3)
+
+
+def test_select_a_nested_exception_by_its_module_level_alias(manager, tmp_path) -> None:
+    (tmp_path / "models.py").write_text(
+        "class Model:\n    class DoesNotExist(Exception): pass\nMissing = Model.DoesNotExist\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import models\ntry: raise models.Model.DoesNotExist()\nexcept models.Missing: pass\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    first = session.wait_for_stopped(timeout=15)
+    with pytest.raises(ValueError, match="module-level alias"):
+        session.set_exception_breakpoints([], {"models.Model.DoesNotExist": "always"})
+    session.set_exception_breakpoints([], {"models.Missing": "always"})
+    session.continue_execution(first["thread_id"])
+    stop = session.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["line"]) == ("exception", 2)
+
+
+def test_invalid_exception_types_preserve_the_pause_and_previous_selection(manager, tmp_path) -> None:
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("from . import errors\nerrors = None\n", encoding="utf-8")
+    (package / "errors.py").write_text("class LocalError(Exception): pass\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        "import json, pkg\n"
+        "class SelectedError(Exception): pass\n"
+        "n = 1\n"
+        "try: raise SelectedError()\n"
+        "except SelectedError: pass\n"
+        "print(n)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3, 6], python_executable=sys.executable)
+    first = session.wait_for_stopped(timeout=15)
+    session.set_exception_breakpoints([], {"__main__.SelectedError": "always"})
+    for name in ("__main__.SelectedEror", "json.NoSuchError", "json.dumps", "json.JSONDecoder", "missing_module.Error", "pkg.errors.LocalError"):
+        with pytest.raises(ValueError, match="exception"):
+            session.set_exception_breakpoints([], {"KeyError": "always", name: "always"})
+        assert session.get_status()["line"] == 3
+    session.continue_execution(first["thread_id"])
+    assert session.wait_for_stopped(timeout=15)["line"] == 4
+    session.continue_execution(first["thread_id"])
+    assert session.wait_for_stopped(timeout=15)["line"] == 6
+
+
+def test_exception_types_select_change_clear_and_restore(manager, tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text(
+        "class SelectedError(Exception): pass\n"
+        "n = 1\n"
+        "try: raise ValueError('ignored')\n"
+        "except ValueError: pass\n"
+        "try: raise KeyError('first')\n"
+        "except KeyError: pass\n"
+        "try: raise SelectedError('second')\n"
+        "except SelectedError: pass\n"
+        "try: raise SelectedError('ignored too')\n"
+        "except SelectedError: pass\n"
+        "print(n)\n",
+        encoding="utf-8",
+    )
+    launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
+    session = manager.create_session(**launch, breakpoint_lines=[2, 11])
+    thread = session.wait_for_stopped(timeout=15)["thread_id"]
+    session.set_exception_breakpoints([], {"builtins.KeyError": "always"})
+    session.remove_breakpoints([2])
+    session.save_breakpoint_config("errors")
+    session.deselect_breakpoint_config()
+    session.continue_execution(thread)
+    stop = session.wait_for_stopped(timeout=15)
+    assert (stop["line"], stop["exception_text"]) == (5, "KeyError")
+    session.set_exception_breakpoints([], {"__main__.SelectedError": "always"})
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 7
+    session.set_exception_breakpoints([])
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 11
+
+    review = BreakpointConfig(str(project), "errors").inspect()
+    assert review["exception_types"] == {"builtins.KeyError": "always"}
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="errors", breakpoint_confirmation=review["confirmation"])
+    stop = restored.wait_for_stopped(timeout=15)
+    assert (stop["line"], stop["exception_text"]) == (5, "KeyError")
+
+
+def test_stack_pages_reach_older_frames_without_changing_the_stop(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(DEEP_STACK.replace("walk(25,", "walk(35,"), encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3, 9], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    thread = stop["thread_id"]
+    first = session.get_stack_trace(thread)["body"]
+    last = session.get_stack_trace(thread, start_frame=20)["body"]
+    frames = first["stackFrames"] + last["stackFrames"]
+    assert len(first["stackFrames"]) == 20
+    assert len(frames) == first["totalFrames"] == last["totalFrames"] == 38
+    assert len({frame["id"] for frame in frames}) == len(frames)
+    assert frames == session.get_stack_trace(thread, frame_count=50)["body"]["stackFrames"]
+    assert session.get_stack_trace(thread, start_frame=len(frames))["body"]["stackFrames"] == []
+    assert session.get_stack_trace(thread, start_frame=99, frame_count=1)["body"]["stackFrames"] == []
+    older = last["stackFrames"][0]["id"]
+    scopes = session.get_scopes(older)["body"]["scopes"]
+    local = next(scope["variablesReference"] for scope in scopes if scope["name"] == "Locals")
+    variables = session.get_variables(local)["body"]["variables"]
+    assert next(v["value"] for v in variables if v["name"] == "depth") == "20"
+    assert session.evaluate_expression("depth", older)["result"] == "20"
+    assert session.get_status()["frame_id"] == stop["frame_id"]
+    assert session.evaluate_expression("depth", stop["frame_id"])["result"] == "0"
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 9
+    with pytest.raises(RuntimeError, match="expired frame_id"):
+        session.get_scopes(older)

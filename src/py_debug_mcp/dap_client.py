@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import keyword
 import logging
@@ -10,7 +11,7 @@ import threading
 import time
 from collections import deque
 from contextlib import suppress
-from typing import Any, NamedTuple, TYPE_CHECKING
+from typing import Any, Literal, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 LOCAL_HOST = "127.0.0.1"
 DEFAULT_PORT = 5678
+DEFAULT_FRAME_COUNT = 20
 # Upper bound for a single blocking send.
 IO_TIMEOUT = 30.0
 # Give debugpy time to report which threads resumed after a successful request.
@@ -95,6 +97,24 @@ class _VariableReference(NamedTuple):
 
 
 type _References = dict[int, _VariableReference]
+# Keep the mode choices inline in the MCP schema for clients without $ref support.
+ExceptionTypes = dict[str, Literal["always", "unhandled", "userUnhandled"]]
+
+
+def validate_exception_types(filters: list[str] | None, exception_types: ExceptionTypes) -> None:
+    if exception_types and filters != []:
+        raise ValueError("Use filters=[] with exception_types. debugpy ignores general filters when exception options are present.")
+    for name, mode in exception_types.items():
+        # debugpy evaluates the name, then tries an import. Never forward
+        # an expression, or import a target module into the server.
+        if any(not part.isidentifier() or keyword.iskeyword(part) for part in name.split(".")):
+            raise ValueError(f"Expected an exception class name such as KeyError or myapp.errors.BadInput, got {name!r}.")
+        if "." not in name or name.startswith("builtins."):
+            cls = vars(builtins).get(name.removeprefix("builtins."))
+            if not isinstance(cls, type) or not issubclass(cls, BaseException):
+                raise ValueError(f"{name!r} is not a built-in exception. Qualify application exceptions with their module.")
+        if mode not in ("always", "unhandled", "userUnhandled"):
+            raise ValueError(f"Unknown break mode for {name!r}: {mode!r}")
 
 
 class DAPClient:
@@ -120,7 +140,7 @@ class DAPClient:
         self.execution_state = "running"
         self.current_stop: dict[str, Any] | None = None
         self._debugpy = False
-        self._supports_exception_info = False
+        self._capabilities: dict[str, bool] = {}
         # A second thread can stop without resuming the first. Keep the
         # identity of each exception pause without retaining its message.
         self._exception_stops: dict[int, _ExceptionStop] = {}
@@ -129,6 +149,11 @@ class DAPClient:
         # debugpy can expose the same integer in multiple paused threads.
         # Each thread owns its own table until that thread moves.
         self._variable_refs: dict[int | None, _References] = {}
+        # Reading a later page first must not suppress the normal stack
+        # lookup when inspecting an uncollected stop.
+        self._registered_stacks: set[int] = set()
+        # debugpy replaces the numbered choices on every lookup for a thread.
+        self._step_targets: dict[int, set[int]] = {}
         # debugpy can reuse a scope number when the same frame stops again.
         # Remember where to recheck it, never the contents of the scope.
         self._scope_hints: dict[int, dict[int, set[int]]] = {}
@@ -174,7 +199,7 @@ class DAPClient:
                 sock.close()
 
     def _connection_lost(self) -> None:
-        self._variable_refs.clear()
+        self._retire_pause_handles(None, all_threads=True)
         self._scope_hints.clear()
         self._exception_stops.clear()
         # A normal end is often immediately followed by EOF.
@@ -294,22 +319,25 @@ class DAPClient:
             self.current_stop = msg
             self.execution_state = "stopped"
             self._record_exception_stop(body)
+            if (thread_id := body.get("threadId")) is not None:
+                self._step_targets.pop(thread_id, None)
+                self._registered_stacks.discard(thread_id)
+            else:
+                self._step_targets.clear()
+                self._registered_stacks.clear()
         elif event == "thread" and body.get("reason") == "exited" and "threadId" in body:
             self._exception_stops.pop(body["threadId"], None)
             self._scope_hints.pop(body["threadId"], None)
-            self._retire_variable_refs(body["threadId"], all_threads=False)
+            self._retire_pause_handles(body["threadId"], all_threads=False)
         elif event == "capabilities":
-            capabilities = body.get("capabilities") or {}
-            supports = capabilities.get("supportsExceptionInfoRequest")
-            if isinstance(supports, bool):
-                self._supports_exception_info = supports
+            self._update_capabilities(body.get("capabilities") or {})
         elif event == _CONTINUED_EVENT:
             thread_id = body.get("threadId")
             all_threads = body.get("allThreadsContinued", True)
-            self._retire_variable_refs(thread_id, all_threads=all_threads)
+            self._retire_pause_handles(thread_id, all_threads=all_threads)
             self._continued(thread_id, all_threads=all_threads)
         elif event in _END_EVENTS:
-            self._variable_refs.clear()
+            self._retire_pause_handles(None, all_threads=True)
             self._scope_hints.clear()
             self._exception_stops.clear()
             self.current_stop = None
@@ -328,12 +356,16 @@ class DAPClient:
             # Actual motion retires the record even without a continued event.
             self._exception_stops.pop(thread_id, None)
 
-    def _retire_variable_refs(self, thread_id: int | None, *, all_threads: bool) -> None:
+    def _retire_pause_handles(self, thread_id: int | None, *, all_threads: bool) -> None:
         if all_threads or thread_id is None:
             self._variable_refs.clear()
+            self._registered_stacks.clear()
+            self._step_targets.clear()
         else:
             # A partial resume leaves other threads paused. Retire handles
             # without a known owner too, since they could now be stale.
+            self._step_targets.pop(thread_id, None)
+            self._registered_stacks.discard(thread_id)
             self._variable_refs.pop(thread_id, None)
             self._variable_refs.pop(None, None)
 
@@ -346,7 +378,7 @@ class DAPClient:
         if owners:
             return owners
         if require_current:
-            raise RuntimeError("get_scopes: unknown or expired frame_id. Get a fresh frame with get_stack_trace at this stop.")
+            raise RuntimeError("unknown or expired frame_id. Get a fresh frame with get_stack_trace at this stop.")
         # A low-level DAP caller can request scopes before the first stack.
         return {None: self._variable_refs.setdefault(None, {})}
 
@@ -612,8 +644,18 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP initialize failed: {resp}")
-        self._supports_exception_info = (resp.get("body") or {}).get("supportsExceptionInfoRequest") is True
+        self._capabilities.clear()
+        self._update_capabilities(resp.get("body") or {})
         return resp
+
+    def _update_capabilities(self, changes: dict[str, Any]) -> None:
+        # Events can change a single flag and omit the rest.
+        self._capabilities.update((key, value) for key, value in changes.items() if isinstance(value, bool))
+
+    def _require_support(self, flag: str, feature: str) -> None:
+        self.poll()
+        if not self._capabilities.get(flag):
+            raise RuntimeError(f"This debug adapter does not support {feature}.")
 
     def begin_attach(self) -> int:
         """Send attach request. Response is deferred until after configurationDone.
@@ -656,11 +698,18 @@ class DAPClient:
             raise RuntimeError(f"DAP setBreakpoints failed: {resp}")
         return resp
 
+    def set_function_breakpoints(self, names: list[str]) -> dict[str, Any]:
+        """Replace the entire function list without touching source breakpoints."""
+        self._require_support("supportsFunctionBreakpoints", "setFunctionBreakpoints")
+        seq = self.send_request("setFunctionBreakpoints", {"breakpoints": [{"name": name} for name in names]})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP setFunctionBreakpoints failed: {resp}")
+        return resp
+
     def exception_info(self, thread_id: int) -> dict[str, Any]:
         """Read the selected exception without consuming the stopped event."""
-        self.poll()
-        if not self._supports_exception_info:
-            raise RuntimeError("This debug adapter does not support exceptionInfo.")
+        self._require_support("supportsExceptionInfoRequest", "exceptionInfo")
         # debugpy can return a placeholder traceback even at a line breakpoint.
         stop = self._exception_stops.get(thread_id)
         if stop is None:
@@ -680,16 +729,56 @@ class DAPClient:
             raise RuntimeError(f"The adapter returned incomplete exceptionInfo for thread {thread_id}.")
         return resp
 
-    def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
-        """Set exception breakpoints.
+    def _check_target_exceptions(self, exception_types: ExceptionTypes) -> None:
+        """Check the whole selection before debugpy removes the previous one.
 
-        Common filters for debugpy: ``"raised"`` (break on all raised exceptions),
-        ``"uncaught"`` (break only on uncaught exceptions), ``"userUnhandled"``.
+        A missing attribute can disconnect debugpy and let the target run.
+        A frame-less evaluation works even before configurationDone and does
+        not use the program's locals. Look up names as data in loaded modules.
+        Use a statement that fails on invalid input because debugpy 1.8.20
+        returns an empty result even for a false frame-less expression.
         """
-        seq = self.send_request(
-            "setExceptionBreakpoints",
-            {"filters": filters},
+        names = []
+        parents = []
+        for name in exception_types:
+            module, _, attribute = name.rpartition(".")
+            names.append((module or "builtins", attribute))
+            # debugpy walks the attributes from the top package. A package
+            # can shadow a submodule that still exists in sys.modules.
+            while "." in module:
+                parent, _, child = module.rpartition(".")
+                parents.append((parent, child, module))
+                module = parent
+        # A paused import still holds its module lock. debugpy's reader
+        # would block trying to import the same module or parent package.
+        paths = sorted({module for module, _ in names} | {parent for parent, _, _ in parents})
+        check = (
+            "if any(getattr(vars(__import__('sys').modules[path]).get('__spec__'), '_initializing', False) "
+            f"for path in {paths!r}): raise ValueError('Import in progress')\n"
+            "if not all(vars(modules[parent])[child] is modules[path] "
+            f"for modules in [__import__('sys').modules] for parent, child, path in {parents!r}): raise TypeError('Expected a module')\n"
+            "if not all(issubclass(vars(__import__('sys').modules[module])[attr], BaseException) "
+            f"for module, attr in {names!r}): raise TypeError('Expected an exception class')"
         )
+        seq = self.send_request("evaluate", {"expression": check, "context": "watch"})
+        if not self.wait_for_response(seq).get("success"):
+            raise ValueError(
+                f"Could not verify exception classes in the target: {', '.join(exception_types)}. "
+                "Use a built-in exception available in its Python version or a module-level name (module.Class). "
+                "For a nested class, use a module-level alias. Wait for the module and its parent packages to finish importing.",
+            )
+
+    def set_exception_breakpoints(self, filters: list[str], exception_types: ExceptionTypes | None = None) -> dict[str, Any]:
+        """Replace all exception breakpoints using one of debugpy's two forms."""
+        arguments: dict[str, Any] = {"filters": filters}
+        if exception_types:
+            validate_exception_types(filters, exception_types)
+            self._require_support("supportsExceptionOptions", "exceptionOptions")
+            self._check_target_exceptions(exception_types)
+            arguments["exceptionOptions"] = [
+                {"path": [{"names": ["Python Exceptions"]}, {"names": [name]}], "breakMode": mode} for name, mode in exception_types.items()
+            ]
+        seq = self.send_request("setExceptionBreakpoints", arguments)
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP setExceptionBreakpoints failed: {resp}")
@@ -835,7 +924,7 @@ class DAPClient:
             all_threads = not (arguments.get("singleThread") or self._worker_still_paused(worker_was_paused, pending))
         else:
             all_threads = command == "continue" and (resp.get("body") or {}).get("allThreadsContinued", True)
-        self._retire_variable_refs(thread_id, all_threads=all_threads)
+        self._retire_pause_handles(thread_id, all_threads=all_threads)
         # A resume can be acknowledged without a continued event. Retire
         # only old pauses, even if a fresh stop arrived before the reply.
         for tid, stop in exceptions.items():
@@ -863,25 +952,70 @@ class DAPClient:
         """Send DAP 'next' request (step over current line)."""
         return self._resume("next", {"threadId": thread_id})
 
-    def step_in(self, thread_id: int) -> dict[str, Any]:
-        """Send DAP 'stepIn' request (step into function call)."""
-        return self._resume("stepIn", {"threadId": thread_id})
+    def step_in_targets(self, frame_id: int) -> dict[str, Any]:
+        """Keep only the latest choices for the frame's paused thread."""
+        self._require_support("supportsStepInTargetsRequest", "stepInTargets")
+        owners = self._frame_owners(frame_id, require_current=True)
+        thread_id = next(iter(owners))
+        if thread_id is None or len(owners) != 1:
+            raise RuntimeError("get_step_in_targets: cannot identify the thread for this frame.")
+        # Even a lost reply can replace debugpy's list. Invalidate old IDs
+        # before sending, and discard the reply if a new stop intervened.
+        choices: set[int] = set()
+        self._step_targets[thread_id] = choices
+        seq = self.send_request("stepInTargets", {"frameId": frame_id})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP stepInTargets failed: {resp}")
+        if self._reference_expired(owners) or self._step_targets.get(thread_id) is not choices:
+            raise RuntimeError("get_step_in_targets: the pause changed during the lookup.")
+        targets = (resp.get("body") or {}).get("targets")
+        if not isinstance(targets, list) or any(
+            not isinstance(target, dict) or type(target.get("id")) is not int or not isinstance(target.get("label"), str) for target in targets
+        ):
+            raise RuntimeError("The adapter returned incomplete stepInTargets.")
+        choices.update(target["id"] for target in targets)
+        return resp
+
+    def step_in(self, thread_id: int, target_id: int | None = None) -> dict[str, Any]:
+        """Take an ordinary step or enter a call from this pause's target list."""
+        arguments = {"threadId": thread_id}
+        if target_id is not None:
+            self._require_support("supportsStepInTargetsRequest", "stepInTargets")
+            if type(target_id) is not int or target_id not in self._step_targets.get(thread_id, ()):
+                raise RuntimeError("step_in: unknown or expired target_id. Call get_step_in_targets for this thread at the current stop.")
+            arguments["targetId"] = target_id
+        return self._resume("stepIn", arguments)
 
     def step_out(self, thread_id: int) -> dict[str, Any]:
         """Send DAP 'stepOut' request (step out of current function)."""
         return self._resume("stepOut", {"threadId": thread_id})
 
-    def stack_trace(self, thread_id: int) -> dict[str, Any]:
+    @staticmethod
+    def _validate_stack_page(start_frame: int, frame_count: int) -> None:
+        if type(start_frame) is not int or start_frame < 0:
+            raise ValueError("get_stack_trace: start_frame must be a nonnegative integer.")
+        if type(frame_count) is not int or frame_count <= 0:
+            raise ValueError("get_stack_trace: frame_count must be a positive integer.")
+
+    def stack_trace(self, thread_id: int, start_frame: int = 0, frame_count: int = DEFAULT_FRAME_COUNT) -> dict[str, Any]:
         # A step can finish before the caller reads its events. Only motion
         # during this request may discard the frames.
-        self.poll()
+        self._validate_stack_page(start_frame, frame_count)
+        default_page = start_frame == 0 and frame_count == DEFAULT_FRAME_COUNT
+        if default_page:
+            self.poll()
+        else:
+            # An adapter that ignores startFrame can repeat page one forever.
+            self._require_support("supportsDelayedStackTraceLoading", "stack trace pagination")
+        stop = self.current_stop
         refs = self._variable_refs.setdefault(thread_id, {})
         seq = self.send_request(
             "stackTrace",
             {
                 "threadId": thread_id,
-                "startFrame": 0,
-                "levels": 20,
+                "startFrame": start_frame,
+                "levels": frame_count,
             },
         )
         resp = self.wait_for_response(seq)
@@ -889,20 +1023,27 @@ class DAPClient:
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
         frames = list(resp["body"]["stackFrames"])
         total = resp["body"].get("totalFrames")
-        if type(total) is int and total > len(frames):
-            # The caller gets 20 frames. Deeper live frames are current too,
-            # and a client can hold the ID of one from an earlier stop.
+        register_stack = default_page or (start_frame == 0 and type(total) is int and total == len(frames))
+        if default_page and thread_id not in self._registered_stacks and type(total) is int and total > len(frames):
+            # At the first default lookup, register deeper live frames too.
+            # A client can hold an ID from an earlier stop in the same frame.
             rest = self.wait_for_response(self.send_request("stackTrace", {"threadId": thread_id, "startFrame": len(frames)}))
             if rest.get("success"):
                 frames += rest["body"]["stackFrames"]
+            else:
+                register_stack = False  # Allow another default lookup to retry.
         if self._reference_expired({thread_id: refs}):
             raise RuntimeError("get_stack_trace: thread's pause expired while reading frames.")
         # debugpy also accepts a frame ID directly as its Locals handle.
         for frame in frames:
             frame_id = frame["id"]
             refs[frame_id] = _VariableReference((frame_id, "Locals"))
-        if hints := self._scope_hints.get(thread_id):
-            self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}
+        # debugpy can return a snapshot while running, even if a stop
+        # arrives before we read the reply. Keep the next lookup pending.
+        if register_stack and self.execution_state in ("stopped", "partial") and self.current_stop is stop:
+            self._registered_stacks.add(thread_id)
+            if hints := self._scope_hints.get(thread_id):
+                self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}
         return resp
 
     def read_pending_stacks(self) -> None:
@@ -918,7 +1059,7 @@ class DAPClient:
         if self.current_stop is not None:
             stops.append(self.current_stop)
         for thread_id in dict.fromkeys(stop["body"].get("threadId") for stop in stops):
-            if thread_id is not None and not self._variable_refs.get(thread_id):
+            if thread_id is not None and thread_id not in self._registered_stacks:
                 # The thread can move again before it answers.
                 with suppress(RuntimeError):
                     self.stack_trace(thread_id)

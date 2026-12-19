@@ -554,7 +554,7 @@ class TestStepInTool:
             )
             data = _parse_tool_result(result)
             assert data["ok"] is True
-            mock_session.step_in.assert_called_once_with(1)
+            mock_session.step_in.assert_called_once_with(1, None)
 
 
 class TestStepOutTool:
@@ -633,12 +633,15 @@ class TestToolListing:
                 "get_stack_trace",
                 "continue_execution",
                 "step_over",
+                "get_step_in_targets",
                 "step_in",
                 "step_out",
                 "evaluate_expression",
                 "add_breakpoints",
                 "remove_breakpoints",
                 "list_breakpoints",
+                "set_function_breakpoints",
+                "list_function_breakpoints",
                 "save_breakpoint_config",
                 "deselect_breakpoint_config",
                 "list_breakpoint_configs",
@@ -1172,3 +1175,65 @@ class TestResolvePort:
     def test_default_port_when_nothing_is_set(self, monkeypatch) -> None:
         monkeypatch.delenv("PY_DEBUG_MCP_PORT", raising=False)
         assert resolve_port(None) == 9718
+
+
+@pytest.mark.asyncio
+async def test_function_breakpoint_tools(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    data = {"results": [{"name": "second", "verified": True, "breakpoint_id": 0}]}
+    mock_session.set_function_breakpoints.return_value = mock_session.list_function_breakpoints.return_value = data
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        for tool, args in (("set_function_breakpoints", {"names": ["second"]}), ("list_function_breakpoints", {})):
+            result = await client.call_tool(tool, {"session_id": "abc123", **args})
+            assert _parse_tool_result(result) == {"ok": True, "data": data}
+        mock_session.set_function_breakpoints.assert_called_once_with(["second"])
+        mock_session.list_function_breakpoints.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_targeted_step_tools(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    data = {"body": {"targets": [{"id": 0, "label": "first(n)", "column": 5}]}}
+    mock_session.get_step_in_targets.return_value = data
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        result = await client.call_tool("get_step_in_targets", {"session_id": "abc123", "frame_id": 12})
+        assert _parse_tool_result(result) == {"ok": True, "data": data}
+        mock_session.get_step_in_targets.assert_called_once_with(12)
+        args = {"session_id": "abc123", "thread_id": 1}
+        assert (await client.call_tool("step_in", {**args, "target_id": False})).isError
+        result = await client.call_tool("step_in", {**args, "target_id": 0})
+        assert _parse_tool_result(result) == {"ok": True}
+        mock_session.step_in.assert_called_once_with(1, 0)
+
+
+@pytest.mark.asyncio
+async def test_exception_type_modes(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    mock_session.set_exception_breakpoints.return_value = {"success": True}
+    args = {"session_id": "abc123", "filters": []}
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        schema = next(tool.inputSchema for tool in (await client.list_tools()).tools if tool.name == "set_exception_breakpoints")
+        assert "$defs" not in schema
+        for mode in ("raised", "uncaught", "sometimes"):
+            assert (await client.call_tool("set_exception_breakpoints", {**args, "exception_types": {"KeyError": mode}})).isError
+        selected = {"KeyError": "always", "ValueError": "unhandled"}
+        result = await client.call_tool("set_exception_breakpoints", {**args, "exception_types": selected})
+        assert _parse_tool_result(result) == {"ok": True, "data": {"success": True}}
+        mock_session.set_exception_breakpoints.assert_called_once_with([], selected)
+
+
+@pytest.mark.asyncio
+async def test_stack_pages(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    data = {"body": {"stackFrames": [{"id": 42}], "totalFrames": 21}}
+    mock_session.get_stack_trace.return_value = data
+    args = {"session_id": "abc123", "thread_id": 1}
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        for page in ({"start_frame": -1}, {"frame_count": 0}, {"frame_count": True}, {"start_frame": 1.5}):
+            assert (await client.call_tool("get_stack_trace", {**args, **page})).isError
+        mock_session.get_stack_trace.assert_not_called()
+        await client.call_tool("get_stack_trace", args)
+        mock_session.get_stack_trace.assert_called_once_with(1, 0, 20)
+        result = await client.call_tool("get_stack_trace", {**args, "start_frame": 20, "frame_count": 5})
+        assert _parse_tool_result(result) == {"ok": True, "data": data}
+        mock_session.get_stack_trace.assert_called_with(1, 20, 5)

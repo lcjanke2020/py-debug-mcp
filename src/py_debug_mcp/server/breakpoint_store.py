@@ -1,17 +1,19 @@
 """Project-scoped breakpoint requests. Nothing here needs a running debugger."""
 
 import json
+import keyword
 import os
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal, TYPE_CHECKING
+from typing import Annotated, Any, Literal, NamedTuple, Self, TYPE_CHECKING
 from uuid import uuid4
 
-from pydantic import BaseModel, ValidationError
+from pydantic import AfterValidator, BaseModel, Field, model_validator, ValidationError
 
+from py_debug_mcp.dap_client import ExceptionTypes, validate_exception_types
 from py_debug_mcp.server.project_identity import directory_id
 
 if TYPE_CHECKING:
@@ -21,6 +23,33 @@ type RequestedLines = dict[str, list[int]]
 type BreakpointOptions = dict[str, dict[int, dict[str, str]]]
 
 
+def validate_function_names(names: list[str]) -> list[str]:
+    if any(not name.isidentifier() or keyword.iskeyword(name) for name in names):
+        raise ValueError("Use bare Python function names, without a module, class or parentheses.")
+    if len(set(names)) != len(names):
+        raise ValueError("Specify each function name only once.")
+    return names
+
+
+def check_saved_exception_types(filters: list[str] | None, exception_types: ExceptionTypes) -> None:
+    validate_exception_types(filters, exception_types)
+    # At configurationDone the target's imports and even its sys.path
+    # may not exist yet. debugpy can silently drop unresolved names.
+    if any("." in name.removeprefix("builtins.") for name in exception_types):
+        raise ValueError(
+            "Only built-in exception types can be restored before startup. "
+            "Clear application exceptions before saving, or call deselect_breakpoint_config before setting them.",
+        )
+
+
+class LoadedBreakpoints(NamedTuple):
+    lines: RequestedLines
+    options: BreakpointOptions
+    exception_filters: list[str] | None
+    function_names: list[str]
+    exception_types: ExceptionTypes
+
+
 class _Settings(BaseModel, extra="forbid"):
     # A legacy device/inode pair is readable but cannot authorize a launch.
     directory_id: str | tuple[int, int] | None
@@ -28,6 +57,13 @@ class _Settings(BaseModel, extra="forbid"):
     # A plain breakpoint has an empty options dict. Never persist DAP answers.
     files: dict[str, dict[int, dict[Literal["condition", "hitCondition", "logMessage"], str]]]
     exception_filters: list[str] | None
+    function_names: Annotated[list[str], AfterValidator(validate_function_names)] = Field(default_factory=list)
+    exception_types: ExceptionTypes = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_exceptions(self) -> Self:
+        check_saved_exception_types(self.exception_filters, self.exception_types)
+        return self
 
 
 def _state_directory() -> Path:
@@ -156,7 +192,7 @@ class BreakpointConfig:
     def _confirmation(self, revision: str, settings: _Settings) -> str:
         # Bind a review to the destination and the exact requests seen by
         # the client, including a delete and re-create under the same name.
-        reviewed = [str(self.project), self.directory_id, self.name, revision, settings.model_dump(mode="json")]
+        reviewed = [str(self.project), self.directory_id, self.name, revision, settings.model_dump(mode="json", exclude_defaults=True)]
         return sha256(json.dumps(reviewed).encode()).hexdigest()
 
     def _requires_confirmation(self, settings: _Settings) -> bool:
@@ -177,7 +213,7 @@ class BreakpointConfig:
         primary_file: str | None = None,
         script: str | None = None,
         confirmation: str | None = None,
-    ) -> tuple[RequestedLines, BreakpointOptions, list[str] | None]:
+    ) -> LoadedBreakpoints:
         revision, settings = self._read()
         if (confirmation is not None or self._requires_confirmation(settings)) and confirmation != self._confirmation(revision, settings):
             raise ValueError(
@@ -198,14 +234,18 @@ class BreakpointConfig:
             lines[file] = list(requests)
             options[file] = {line: dict[str, str](opts.items()) for line, opts in requests.items() if opts}
         self._revision = revision
-        return lines, options, settings.exception_filters
+        return LoadedBreakpoints(lines, options, settings.exception_filters, settings.function_names, settings.exception_types)
 
     def save(
         self,
         lines: RequestedLines,
         options: BreakpointOptions,
         exception_filters: list[str] | None,
+        *,
+        function_names: list[str] | None = None,
+        exception_types: ExceptionTypes | None = None,
     ) -> None:
+        check_saved_exception_types(exception_filters, exception_types or {})
         self.check_paths(lines)
         files = {}
         for file, requested in lines.items():
@@ -214,9 +254,14 @@ class BreakpointConfig:
                 if relative in files:
                     raise ValueError("Multiple breakpoint paths refer to the same source file")
                 files[relative] = {line: options.get(file, {}).get(line, {}) for line in requested}
-        settings = _Settings.model_validate(
-            {"directory_id": self.directory_id.persistent, "files": files, "exception_filters": exception_filters},
-        ).model_dump_json()
+        # Keep plain configurations readable by older servers.
+        settings = _Settings(
+            directory_id=self.directory_id.persistent,
+            files=files,
+            exception_filters=exception_filters,
+            function_names=function_names or [],
+            exception_types=exception_types or {},
+        ).model_dump_json(exclude_defaults=True)
         revision = uuid4().hex
         key = (str(self.project), self.name)
         with _database(self.project, mode="rwc" if self._revision is None else "rw") as db:

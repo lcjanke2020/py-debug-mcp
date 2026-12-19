@@ -129,9 +129,9 @@ class Debugger:
         self.stop = await self.call("wait_for_stopped", timeout=STOP_TIMEOUT)
         return self.stop
 
-    async def resume(self, tool: str = "continue_execution") -> dict[str, Any]:
+    async def resume(self, tool: str = "continue_execution", **options: Any) -> dict[str, Any]:
         """Set the paused program running with *tool* and return what happens next."""
-        assert await self.answer(tool, thread_id=self.stop["thread_id"]) == {"ok": True}
+        assert await self.answer(tool, thread_id=self.stop["thread_id"], **options) == {"ok": True}
         return await self.wait()
 
     async def evaluate(self, expression: str) -> str:
@@ -306,7 +306,9 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         added = await debugger.call("add_breakpoints", lines=[call_line])
         assert added == {"breakpoints": {TEST: test_lines}, "results": verified(TEST, test_lines)}
         assert _where(await debugger.resume()) == _stop("breakpoint", TEST, call_line, TEST_FUNCTION)
-        stop = await debugger.resume("step_in")
+        calls = (await debugger.call("get_step_in_targets", frame_id=debugger.stop["frame_id"]))["body"]["targets"]
+        target = next(call for call in calls if call["label"] == "calculate_score(50, 2.5)")
+        stop = await debugger.resume("step_in", target_id=target["id"])
         assert _where(stop) == _stop("step", HELPERS, step_target, "calculate_score")
         # `frame_id` is the helper's frame; `primary_frame_id` stays with the test function.
         assert stop["primary_frame_id"] != stop["frame_id"]
@@ -329,11 +331,18 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert [await debugger.evaluate(name) for name in ("score_a", "score_b", "combined_score")] == ["125.0", "64.0", "189.0"]
 
         # Station 4: a stack three frames deep that spans both files.
+        functions = await debugger.call("set_function_breakpoints", names=["build_summary"])
+        assert functions == await debugger.call("list_function_breakpoints")
+        assert functions["results"][0]["verified"]
+        assert _function(await debugger.resume()) == ("stopped", "function breakpoint", HELPERS, "build_summary")
+        assert await debugger.call("set_function_breakpoints", names=[]) == {"results": []}
         added = await debugger.call("add_breakpoints", file=HELPERS, lines=[stack_depth])
         assert added["results"] == verified(HELPERS, sorted([step_target, stack_depth]))
         stop = await debugger.resume()
         assert _where(stop) == _stop("breakpoint", HELPERS, stack_depth, "_validate_summary")
         frames = await debugger.frames()
+        page = await debugger.call("get_stack_trace", thread_id=thread_id, start_frame=1, frame_count=2)
+        assert page["body"]["stackFrames"] == frames[1:3]
         assert _functions(frames, 3) == [
             ("_validate_summary", HELPERS),
             ("build_summary", HELPERS),
@@ -416,6 +425,7 @@ async def test_the_ten_stations_in_one_session(server: tuple[subprocess.Popen[by
         assert _function(stop) == ("stopped", "exception", TEST, TEST_FUNCTION)
         assert await debugger.evaluate("test_value") == "0"
         assert await debugger.evaluate("__exception__[1]") == "CustomError('Zero value triggers custom error')"
+        await debugger.call("set_exception_breakpoints", filters=[], exception_types={"ValueError": "always"})
         stop = await debugger.resume()
         assert _where(stop) == _stop("exception", HELPERS, in_helpers["RISKY_RAISE"], "risky_operation")
         assert (stop["exception_text"], stop["exception_description"]) == ("ValueError", "Negative value not allowed: -3")

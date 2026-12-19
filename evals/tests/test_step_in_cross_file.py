@@ -210,6 +210,40 @@ class TestCredit:
         trace.submit({**EXPECTED, "frames": json.dumps(FRAMES)})
         assert score(trace).passed
 
+    @pytest.mark.parametrize(("start", "thread", "credit"), [(2, 1, OBSERVED), (1, 1, OBSERVED), (3, 1, NOT_OBSERVED), (2, 2, NOT_OBSERVED)])
+    def test_stack_pages_need_every_frame_of_the_same_thread(self, start, thread, credit):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.step_in()
+        trace.read_the_arguments()
+        frames = [(name, HELPER if i == 0 else PROGRAM) for i, name in enumerate(FRAMES)]
+        trace.stack(frames, start_frame=start, thread_id=thread)
+        trace.stack(frames, frame_count=2)
+        trace.submit(EXPECTED)
+        assert score(trace).answers["frames"] == credit
+
+    def test_a_prefix_proves_the_top_frame_but_not_the_whole_stack(self):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.step_in()
+        trace.read_the_arguments()
+        trace.stack([(name, HELPER) for name in [*FRAMES, "extra"]], frame_count=len(FRAMES))
+        trace.submit(EXPECTED)
+        result = score(trace)
+        assert checks(result) == [True, True, True]
+        assert result.answers["frames"] == NOT_OBSERVED
+
+    def test_the_start_of_a_later_page_is_not_the_top_frame(self):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.step_in()
+        trace.read_the_arguments()
+        trace.stack([("nested", HELPER), *((name, HELPER) for name in FRAMES)], start_frame=1)
+        trace.submit(EXPECTED)
+        result = score(trace)
+        assert result.answers["frames"] == NOT_OBSERVED
+        assert checks(result) == [True, True, False]
+
     def test_the_stack_read_twice(self):
         trace = good_run()
         trace.read_the_stack()
@@ -314,6 +348,41 @@ class TestNoCredit:
         assert not kept_out_of_the_helper(result)
         assert result.checks[3].detail == f"breakpoints in `rules.py`, on the lines {[other]}"
         assert (result.correctness, result.mechanic, result.passed) == (1.0, 0.0, False)
+
+    @pytest.mark.parametrize("name", step_in_cross_file.RULES)
+    def test_a_function_breakpoint_in_the_helper_counts_even_after_clearing(self, name):
+        trace = Run()
+        trace.stop_at_the_call()
+        trace.set_function_breakpoints([name])
+        trace.set_function_breakpoints([])
+        trace.step_in()
+        trace.read_the_arguments()
+        trace.read_the_stack()
+        trace.submit(EXPECTED)
+        result = score(trace)
+        assert checks(result) == [True, True, True]
+        assert not kept_out_of_the_helper(result)
+        assert name in result.checks[3].detail
+        assert not result.passed
+
+    def test_only_successful_helper_selections_in_this_session_count(self):
+        other = Run("session-0")
+        other.stop_at_the_call()
+        other.set_function_breakpoints(["widen"])
+        trace = good_run()
+        trace.calls[:0] = other.calls
+        trace.failed("set_function_breakpoints", {"names": ["narrow"]}, "rejected")
+        trace.set_function_breakpoints(["apply"])
+        trace.submit(EXPECTED)
+        assert score(trace).passed
+
+    def test_restored_helper_function_breakpoints_count(self):
+        trace = good_run()
+        startup = trace.calls[0].data
+        assert isinstance(startup, dict)
+        startup["function_results"] = [{"name": "wrap", "verified": True}]
+        trace.submit(EXPECTED)
+        assert not kept_out_of_the_helper(score(trace))
 
     def test_another_breakpoint_in_the_program_is_allowed(self):
         trace = Run()

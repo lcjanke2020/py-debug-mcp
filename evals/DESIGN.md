@@ -270,7 +270,9 @@ Each scorer has unit tests that feed it recorded or hand-written traces. Positiv
 - one answer that is wrong, or was not observed, among observed ones;
 - the test of `mystery-value` launched without the shorthand.
 
-In phase 2 a mutation check went over the scoring rules: single changes to the pass rule, to the evidence rules and to the mechanics of the five scenarios, each run against the tests that need no server. The first pass had 55 changes, and the tests missed twenty of them, most of them changes that cannot matter with the real debugger; the tests now state those rules too. The check is `tests/mutation_check.py`. It has 164 changes now; those to the mechanic of `conditional-and-watch`, and to the rules that the reviews of that scenario and of the other five added, are among them. The tests notice all of them, and the check also fails when one of its entries no longer finds the rule that it changes.
+In phase 2 we ran the tests that need no server against one change at a time to the pass rule, the evidence rules and the mechanics of the five scenarios. The tests missed 20 of the first 55 changes. Most could not affect a run with the real debugger. The tests now cover those rules too.
+
+The 167 changes in `tests/mutation_check.py` include the mechanics of `conditional-and-watch` and the rules added during review of all six scenarios. The tests catch every change. The check also fails when an entry no longer matches the rule it changes.
 
 Scripted runs cannot show a rule that withholds credit from honest work, because the author of the script also wrote the rule. Six such rules were found by review and not by a test: the Locals reference of an earlier stop, the reads that the prompts did not name, the variable of a comprehension, a tuple that has an object in it, a local that has the name of an attribute, and the stop that has to be collected, which five prompts did not say.
 

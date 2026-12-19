@@ -1,8 +1,8 @@
 """
 Test file designed for py-debug-mcp debugger demonstration and testing.
 
-This test exercises the full py-debug-mcp debugger API across all 35 tools,
-covering: variable inspection, modification, expression evaluation,
+This test exercises all 38 py-debug-mcp tools, including
+variable inspection, modification, expression evaluation,
 conditional breakpoints, exception handling, watch expressions,
 class attribute drilling, step-in/out with helper functions,
 multi-level stack trace inspection, and **cross-file breakpoints**.
@@ -86,7 +86,9 @@ STATION 3 — Step-In / Step-Out, cross-file (BP:STATION_3):
   Try:
     ✓ Stop at the call site: add_breakpoints(lines=[STATION_3_CALL_LINE])
       (BP:STATION_3_CALL), then continue_execution
-    ✓ Use step_in to enter calculate_score from the call site. Do this
+    ✓ Call get_step_in_targets for the top frame and find the
+      calculate_score(50, 2.5) call in data.body.targets.
+      Pass its id as target_id to step_in. Do this
       before the helpers file has a breakpoint: a step that lands on a
       line with a breakpoint is reported as "breakpoint", not as "step"
     ✓ Use step_over, then inspect intermediate/adjusted inside the
@@ -105,6 +107,9 @@ STATION 4 — Stack Trace Depth, cross-file (BP:STATION_4):
   Expected: summary={"total": 50, "average": ~16.7, "count": 3, "valid": True}
   ``_validate_summary`` lives in demo_helpers.py.
   Try:
+    ✓ set_function_breakpoints(names=["build_summary"]) and check
+      list_function_breakpoints(). Continue to the function entry,
+      then clear the name with set_function_breakpoints(names=[]).
     ✓ add_breakpoints(file="<abs path to demo_helpers.py>",
                       lines=[STACK_DEPTH_LINE])
     ✓ continue_execution to hit it
@@ -112,6 +117,7 @@ STATION 4 — Stack Trace Depth, cross-file (BP:STATION_4):
         test_debugger_full_exercise (test_debugger_demo.py)
           → build_summary           (demo_helpers.py)
             → _validate_summary     (demo_helpers.py)
+    ✓ get_stack_trace(start_frame=1, frame_count=2) → the two callers
     ✓ Inspect total, average, count at the deepest frame
     NOTE: Do NOT remove the helpers breakpoints yet — leave them set so
       that when you reach Station 10 you can use list_breakpoints() to
@@ -154,6 +160,8 @@ STATION 7 — Exception Breakpoints, cross-file (BP:STATION_7):
     ✓ Call get_exception_info with the session and exception thread IDs.
       Check data.body.exceptionId and data.body.details.stackTrace.
       The first raise is a CustomError in risky_operation.
+    ✓ After the second stop for CustomError, select just ValueError
+      with set_exception_breakpoints(filters=[], exception_types={"ValueError": "always"})
     ✓ set_exception_breakpoints(filters=["uncaught"]) for only uncaught
     ✓ set_exception_breakpoints(filters=[]) to clear
 
@@ -275,7 +283,7 @@ def test_debugger_full_exercise():
     # =========================================================================
     # STATION 3: Step-in / step-out with helper functions
     # =========================================================================
-    score_a = calculate_score(base=50, multiplier=2.5)  # → 125.0  # BP:STATION_3_CALL
+    score_a = calculate_score(50, 2.5)  # → 125.0  # BP:STATION_3_CALL
     score_b = calculate_score(base=30, multiplier=1.8, bonus=10)  # → 64.0
     combined_score = score_a + score_b  # → 189.0
 

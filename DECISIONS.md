@@ -1,5 +1,45 @@
 # Design decisions
 
+## 2026-12-19 · Page stack traces without changing the current stop
+
+Keep the first 20 frames for pause summaries. On the first default
+lookup, continue registering deeper frames for clients that hold a
+still-live caller's ID from a previous stop. This costs an extra
+request for a deep stack. Each custom page registers its own frames
+without discarding earlier pages. Require a positive count because
+debugpy can ignore the starting offset when the count is zero.
+
+## 2026-12-19 · Save built-in exception types and select application types live
+
+debugpy 1.8.22 accepted a project exception before launch but missed
+the raise. Restoring a type from `__main__` could even disconnect the
+adapter. Apply saved built-ins before execution and reject an application
+type while a save is selected. Callers must select application classes
+again after their definitions run. This keeps a saved configuration from
+claiming to restore a breakpoint that can silently disappear.
+
+Even a live typo can disconnect debugpy and let a paused program run.
+Check the whole selection with a frame-less DAP evaluation before sending
+any names. This costs one request and requires an already loaded module.
+The same check verifies saved built-ins against the target's Python version.
+Wait for imports to finish because a paused import can hold the lock
+debugpy needs. Look up classes in module dictionaries to avoid invoking
+module-level `__getattr__`. Names exposed only through that hook are
+unavailable for selection.
+
+A type selection replaces the general filters. Reject two nonempty
+selections because debugpy silently ignores general filters as soon as
+it receives exception options.
+
+## 2026-12-19 · Keep only the latest step targets for each paused thread
+
+debugpy numbers targets from zero and replaces its choices on every
+lookup for a thread, even if a client selects a different frame. Keep
+the adapter's IDs so clients can use them directly. Reject an ID that
+is missing from the latest list or whose thread has moved. A later
+lookup can reuse a number for a different call, so clients sharing a
+session must coordinate their selections.
+
 ## 2026-12-18 · Expand evaluation results through the existing variable references
 
 Return the debugger's reference as `data.variables_reference`, matching the

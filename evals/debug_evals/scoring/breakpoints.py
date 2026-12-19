@@ -63,6 +63,26 @@ def lines_ever_set(calls: Sequence[ToolCall], session_id: str | None, file: str)
     return lines
 
 
+def functions_ever_set(calls: Sequence[ToolCall], session_id: str | None) -> set[str]:
+    """Include every successful selection, even if later replaced or cleared."""
+    names: set[str] = set()
+    for call in calls:
+        if not call.ok or call.session_id != session_id:
+            continue
+        if call.tool == "set_function_breakpoints":
+            results = call.data.get("results")
+            requested = call.arguments.get("names")
+            if isinstance(requested, list):
+                names.update(name for name in requested if isinstance(name, str))
+        elif call.tool == "create_session":
+            results = call.data.get("function_results")
+        else:
+            continue
+        if isinstance(results, list):
+            names.update(item["name"] for item in results if isinstance(item, dict) and isinstance(item.get("name"), str))
+    return names
+
+
 def options_at(state: BreakpointState, file: str, line: int) -> dict[str, str] | None:
     """Return the options of the breakpoint on a line, or None if the line has no breakpoint."""
     return state.get(os.path.realpath(file), {}).get(line)

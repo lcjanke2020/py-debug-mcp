@@ -47,7 +47,7 @@ MUTATIONS = [
     (
         "an attribute is read from any entry of that name",
         E,
-        "        for owner in owners:\n            references = _references_of(stop, references, owner)\n",
+        '        for depth, owner in enumerate(owners, start=1):\n            references = _references_of(stop, references, owner) | _evaluated_references(stop, ".".join(owners[:depth]))\n',
         "",
     ),
     (
@@ -65,6 +65,8 @@ MUTATIONS = [
     ),
     ("frames in any order", E, "return any(names == list(expected) for stop", "return any(sorted(names) == sorted(expected) for stop"),
     ("a prefix of the frames is enough", E, "return any(names == list(expected) for stop", "return any(names[: len(expected)] == list(expected) for stop"),
+    ("a page prefix counts as the complete stack", E, "if frames and (not complete or at_end):", "if frames:"),
+    ("an empty page at any offset proves the end", E, "len(frames) in empty_pages.get(thread, ())", "thread in empty_pages"),
     ("stack traces of any stop", E, "        if self.place.holds(stop):\n            yield from stacks_at(stop)", "        yield from stacks_at(stop)"),
     (
         "add_breakpoints is a listing",
@@ -162,7 +164,13 @@ MUTATIONS = [
     ),
     ("a stop at the call for any reason", ST, 'any(stop.reason == "breakpoint" for stop in at_call),', "bool(at_call),"),
     ("a stack trace with any top frame", ST, "any(same_file(helper, top) for top in tops),", "bool(tops),"),
-    ("breakpoints in the helper are allowed", ST, "                not in_the_helper,\n", "                True,\n"),
+    ("breakpoints in the helper are allowed", ST, "                not violations,\n", "                True,\n"),
+    (
+        "function breakpoints in the helper are allowed",
+        ST,
+        "functions = sorted(functions_ever_set(timeline.calls, session_id).intersection(RULES))",
+        "functions = []",
+    ),
     (
         "a breakpoint in the helper counts only before the step",
         ST,

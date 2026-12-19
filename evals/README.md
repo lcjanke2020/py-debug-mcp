@@ -151,7 +151,7 @@ After a change to a scoring rule, run the mutation check as well:
 uv run python -m tests.mutation_check
 ```
 
-It changes one scoring rule at a time in a copy of the code, 164 of them, and runs the tests that need no server against each wrong rule. It fails when the tests miss one, and when an entry no longer finds the text of its rule. It takes three to four minutes, and it is not part of `pytest`.
+The check makes 167 changes to a copy of the code, one scoring rule at a time. For each change, it runs the tests that need no server. It fails if the tests miss a change or if an entry no longer matches the text of its rule. The check takes three to four minutes and runs separately from `pytest`.
 
 `uv run ruff check .` in the repository root covers this directory too.
 

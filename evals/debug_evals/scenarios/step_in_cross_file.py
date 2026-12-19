@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from debug_evals.markers import resolve_markers
 from debug_evals.scenarios.base import AT_A_REPORTED_STOP, FIXTURES, HOW_TO_READ, Instance, ONE_START, Scenario, listing
-from debug_evals.scoring.breakpoints import lines_ever_set
+from debug_evals.scoring.breakpoints import functions_ever_set, lines_ever_set
 from debug_evals.scoring.evidence import FrameNames, Place, Variable, frame_file, stack_frames_at
 from debug_evals.scoring.score import Answer, Check, best_session
 from debug_evals.scoring.values import same_file
@@ -138,6 +138,12 @@ def _mechanic(call_site: Place, helper: str) -> Callable[[Timeline], list[Check]
         # into another function of the file does not land on it, and such a
         # run did what the prompt forbids all the same.
         in_the_helper = sorted(lines_ever_set(timeline.calls, session_id, helper))
+        functions = sorted(functions_ever_set(timeline.calls, session_id).intersection(RULES))
+        violations = []
+        if in_the_helper:
+            violations.append(f"breakpoints in `{HELPER}`, on the lines {in_the_helper}")
+        if functions:
+            violations.append(f"function breakpoints in `{HELPER}` on {', '.join(functions)}")
         return [
             Check(
                 f"a stop on line {call_site.line} of `{PROGRAM}`, at a breakpoint",
@@ -152,8 +158,8 @@ def _mechanic(call_site: Place, helper: str) -> Callable[[Timeline], list[Check]
             ),
             Check(
                 f"no breakpoint was set in `{HELPER}`",
-                not in_the_helper,
-                f"breakpoints in `{HELPER}`, on the lines {in_the_helper}" if in_the_helper else "",
+                not violations,
+                " and ".join(violations),
             ),
         ]
 
