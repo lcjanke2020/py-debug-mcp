@@ -141,6 +141,11 @@ class TestProcessCheck:
         ):
             assert kill_leftovers([process]) == []
 
+        # For a long process name psutil may read the command line again.
+        no_command = Mock(environ=Mock(return_value={}), cmdline=Mock(return_value=[]))
+        no_command.name = failing_once(psutil.NoSuchProcess(1))
+        assert kill_leftovers([no_command]) == []
+
     def test_a_process_that_is_still_there_after_a_failed_read_is_found_and_killed(self, monkeypatch):
         marker = new_marker()
         sleeper = subprocess.Popen([sys.executable, "-c", SLEEPER], env={**os.environ, MARKER_VARIABLE: marker}, start_new_session=True)

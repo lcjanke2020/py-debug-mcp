@@ -93,7 +93,7 @@ def kill_leftovers(processes: list[psutil.Process], timeout: float = 5.0) -> lis
     for process in processes:
         try:
             marker = _read(process.environ).get(MARKER_VARIABLE, "")
-            command = " ".join(_read(process.cmdline))[:COMMAND_LENGTH] or process.name()
+            command = " ".join(_read(process.cmdline))[:COMMAND_LENGTH] or _read(process.name)
             process.kill()
         except psutil.NoSuchProcess:
             continue
