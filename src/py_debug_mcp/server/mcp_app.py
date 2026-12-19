@@ -510,7 +510,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         or evaluation error. The debugger may also supply data.type and
         data.variables_reference. Pass a positive reference to get_variables
         at this stop to inspect children without repeating the expression.
-        Zero means there are no children.
+        Zero means there are no children. References obtained only through
+        evaluation are read-only.
         """
         return await service.evaluate(
             manager=mgr,
@@ -774,6 +775,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         identified by variables_reference. The value is a string that
         will be parsed by the debugger (e.g., "42", "'hello'", "True").
 
+        Evaluation-only references and their children are read-only.
         Use get_scopes and get_variables at this stop. Pass the exact
         name of an existing variable and its scope or container reference.
         An invalid value expression fails the call. On success, check

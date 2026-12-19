@@ -167,6 +167,10 @@ async def test_expand_an_evaluated_value_after_reconnect_without_running_the_exp
 
         values = await children(reference)
         assert [values[key]["value"] for key in ("0", "1")] == ["3", "4"]
+        write = await second.call_tool("set_variable", {"session_id": session_id, "variables_reference": reference, "name": "0", "value": "99"})
+        assert write.isError
+        assert "read-only" in getattr(write.content[0], "text", "")
+        assert (await children(reference))["0"]["value"] == "3"
         count = await _call(second, "evaluate_expression", **frame, expression="len(items)")
         assert count["data"] == {"result": "1", "type": "int", "variables_reference": 0}
 

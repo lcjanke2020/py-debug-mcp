@@ -532,6 +532,38 @@ def test_a_rejected_step_keeps_the_stop_that_is_still_current(manager, tmp_path)
     assert session.wait_for_stopped(timeout=30) == {"status": "exited", "return_code": 0}
 
 
+def test_evaluation_writes_require_a_safe_local_path(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(
+        "a = [[1], [2]]\nlast_a = a[-1]\n"
+        "b = [[1], [2]]\nlast_b = b[-1]\n"
+        "c = [[[1]], [[2]]]\nlast_c = c[-1][0]\n"
+        "print(a, b, c)\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[7], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+
+    def child(ref, name):
+        return next(v["variablesReference"] for v in session.get_variables(ref)["body"]["variables"] if v["name"] == name)
+
+    # Listing Locals before or after a direct evaluation gives a safe target.
+    a = session.evaluate_expression("a.pop()", frame)["variables_reference"]
+    assert a == child(frame, "last_a")
+    session.set_variable(a, "0", "7")
+    b = child(frame, "last_b")
+    assert b == session.evaluate_expression("b.pop()", frame)["variables_reference"]
+    session.set_variable(b, "0", "8")
+
+    # Listing the nested child replaces debugpy's assignment path with c.pop()[0].
+    c = child(frame, "last_c")
+    assert c == child(session.evaluate_expression("c.pop()", frame)["variables_reference"], "0")
+    with pytest.raises(RuntimeError, match="read-only"):
+        session.set_variable(c, "0", "9")
+    assert session.evaluate("(last_c[0], len(c), c[0][0][0])", frame) == "(2, 1, 1)"
+    session.set_variable(child(frame, "last_c"), "0", "9")
+    assert session.evaluate("(last_a[0], last_b[0], last_c[0], len(a), len(b), len(c))", frame) == "(7, 8, 9, 1, 1, 1)"
+
+
 def test_set_variable_accepts_the_stopped_frame_as_locals(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("def run():\n    n = 42\n    print(n)\nrun()\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)

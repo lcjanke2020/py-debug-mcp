@@ -89,6 +89,7 @@ class _ExceptionStop(NamedTuple):
 
 class _VariableReference(NamedTuple):
     scope: tuple[int, str] | None = None
+    read_only: bool = False
 
 
 type _References = dict[int, _VariableReference]
@@ -672,7 +673,12 @@ class DAPClient:
         owners = self._owners(variables_reference)
         if not owners:
             raise RuntimeError("set_variable: unknown variables_reference. Get fresh references with get_scopes and get_variables at this stop.")
-        scope = next(iter(owners.values()))[variables_reference].scope
+        # setVariable has no thread selector. Every possible owner must
+        # provide a target that won't replay the evaluated expression.
+        targets = [refs[variables_reference] for refs in owners.values()]
+        if any(target.read_only for target in targets):
+            raise RuntimeError("set_variable: evaluation results are read-only. Find a named variable with get_scopes and get_variables at this stop.")
+        scope = targets[0].scope
         if not value.strip():
             raise RuntimeError("set_variable: expected a Python expression for value")
         if scope is None:
@@ -710,7 +716,7 @@ class DAPClient:
             raise RuntimeError(f"set_variable: could not assign {name!r}. {detail}")
         if reference := resp["body"].get("variablesReference"):
             for refs in owners.values():
-                refs[reference] = _VariableReference()
+                refs.setdefault(reference, _VariableReference())
         return resp
 
     def pause(self, thread_id: int) -> dict[str, Any]:
@@ -891,8 +897,10 @@ class DAPClient:
                 # so the caller need not repeat a side effect.
                 del body["variablesReference"]
             else:
+                # debugpy keeps an existing assignment path for a direct
+                # alias, e.g. a previously listed local pointing at the result.
                 for refs in owners.values():
-                    refs.setdefault(reference, _VariableReference())
+                    refs.setdefault(reference, _VariableReference(read_only=True))
         return resp
 
     def threads(self) -> dict[str, Any]:
@@ -922,10 +930,12 @@ class DAPClient:
             raise RuntimeError(f"DAP variables failed: {resp}")
         if self._reference_expired(owners):
             raise RuntimeError("get_variables: variables_reference expired while reading children.")
-        for variable in resp["body"]["variables"]:
-            if reference := variable.get("variablesReference"):
-                # debugpy groups some names in the UI without introducing
-                # another Python scope. Ordinary children remain containers.
-                for refs in owners.values():
-                    refs[reference] = refs[variables_reference] if variable.get("name") in _VARIABLE_GROUPS else _VariableReference()
+        for refs in owners.values():
+            parent = refs[variables_reference]
+            # Unlike evaluate, listing children replaces debugpy's assignment
+            # path. Groups share the scope, other children are containers.
+            child = _VariableReference(read_only=parent.read_only)
+            for variable in resp["body"]["variables"]:
+                if reference := variable.get("variablesReference"):
+                    refs[reference] = parent if variable.get("name") in _VARIABLE_GROUPS else child
         return resp

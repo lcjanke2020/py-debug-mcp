@@ -454,6 +454,19 @@ def _reply(seq: int, **body: Any) -> bytes:
 
 
 class TestEvaluationReferences:
+    def test_writable_alias_does_not_authorize_a_write_on_another_thread(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + _reply(2, variables=[{"name": "shared", "variablesReference": 42}]))
+        client.stack_trace(1)
+        client.variables(11)
+        peer.sendall(_reply(3, stackFrames=[{"id": 21}]) + _reply(4, result="[1]", variablesReference=42))
+        client.stack_trace(2)
+        client.evaluate("items.pop()", 21)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="read-only"):
+            client.set_variable(42, "0", "7")
+        peer.sendall(_continued(thread_id=2, all_threads=False) + _reply(5, value="7"))
+        assert client.set_variable(42, "0", "7")["body"]["value"] == "7"
+
     def test_shared_value_and_children_survive_until_the_last_owner_resumes(self, wired) -> None:
         client, peer = wired
         for tid in (1, 2):

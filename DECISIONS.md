@@ -4,9 +4,9 @@
 
 Return the debugger's reference as `data.variables_reference`, matching the
 `get_variables` argument. A second evaluation could repeat a side effect.
-Track the value and its children with the frame's thread and check reads
-against the same references used for writes. This also works across client
-reconnects. The debugger can reuse a number at a later stop, so callers
+Track the value and its children for each paused thread that holds them.
+This works across client reconnects and partial resumes. The debugger
+can reuse a number at a later stop, so callers
 must refresh references whenever the thread moves. Text-only watches
 and internal evaluations never register a number that a client could
 mistake for an earlier result.
@@ -14,8 +14,15 @@ mistake for an earlier result.
 Existing clients sometimes read Locals through its previous number when
 the same frame stops again. For a known scope on a current frame, ask the
 debugger to confirm the number before allowing that read. This can cost
-one extra `scopes` request. Evaluated values and their children always
-expire when the thread resumes.
+one extra `scopes` request. Each thread loses its references when it moves.
+
+## 2026-12-18 · Keep evaluation-only references read-only
+
+debugpy can turn an assignment into `items.pop()[0] = 99`, removing
+another list and changing the wrong object. Reject writes if any paused
+owner has only an evaluation path. A direct evaluation preserves an
+existing local alias, but listing children can replace debugpy's assignment
+path. Callers may need to list Locals again to restore a writable name.
 
 ## 2026-12-18 · Which threads resumed
 

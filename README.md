@@ -359,9 +359,11 @@ if ref > 0:
 
 `data.result` is the display string, including `<error: ...>` on evaluation failure. The debugger can omit `data.type` or `data.variables_reference`. Zero means there are no children. To go deeper, pass a child's positive `variablesReference` to `get_variables`.
 
-Use references while the same thread is paused. Get fresh ones after a resume, step or jump. Expressions can change the program even if they fail.
+debugpy can include groups and `len()` alongside the numbered entries. Use references while the same thread is paused. Get fresh ones after a resume, step or jump. Expressions can change the program even if they fail.
 
 ### Changing a variable
+
+Evaluation results and their children are for inspection. Writing through `items.pop()` could remove another list. To change a named variable that points to the same object, list it again through Locals or Globals and use the reference from that listing.
 
 Use `get_scopes` and `get_variables` at the current stop. Pass `set_variable` the scope or container's `variables_reference`, the exact name of an existing variable and a Python expression for the new value. For example, `name="rate", value="rate + 2"` adds two to the current rate. A misspelled local or a value such as `"rate +"` fails the call. A valid assignment can leave the value unchanged.
 
