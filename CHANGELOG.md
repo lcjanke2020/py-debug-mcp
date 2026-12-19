@@ -4,6 +4,10 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
+## Unreleased
+
+- **Additive.** `set_function_breakpoints(session_id, names)` replaces the session's function breakpoints. `list_function_breakpoints` returns the latest results. Named configurations save `function_names`, and `create_session` returns fresh `function_results` on restore. Older servers can still read saves that use only the earlier features.
+
 ## 0.1.4
 
 ### Breakpoints and exceptions

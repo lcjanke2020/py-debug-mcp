@@ -1458,3 +1458,21 @@ class TestPoll:
 
         client.poll()
         assert client.execution_state == "disconnected"
+
+
+def test_function_breakpoints_need_adapter_support(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1))
+    client.initialize()
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        with pytest.raises(RuntimeError, match="does not support setFunctionBreakpoints"):
+            client.set_function_breakpoints(["second"])
+        send.assert_not_called()
+        peer.sendall(_frame({"type": "event", "event": "capabilities", "body": {"capabilities": {"supportsFunctionBreakpoints": True}}}))
+        peer.sendall(_reply(2, breakpoints=[{"verified": True}]))
+        client.set_function_breakpoints(["second"])
+        send.assert_called_once_with("setFunctionBreakpoints", {"breakpoints": [{"name": "second"}]})
+        peer.sendall(_frame({"type": "response", "request_seq": 3, "success": False, "message": "rejected"}))
+        with pytest.raises(RuntimeError, match="rejected"):
+            client.set_function_breakpoints([])
+        assert send.call_args.args == ("setFunctionBreakpoints", {"breakpoints": []})

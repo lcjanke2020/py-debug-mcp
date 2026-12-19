@@ -257,7 +257,10 @@ def test_uncertain_directory_requires_confirmation_even_when_both_ids_are_missin
     assert review["confirmation_required"]
     assert review["exception_filters"] == ["uncaught"]
     assert dap.method_calls == []
-    assert config.load(confirmation=review["confirmation"]) == ({}, {}, ["uncaught"])
+    restored = config.load(confirmation=review["confirmation"])
+    assert restored.lines == restored.options == {}
+    assert restored.exception_filters == ["uncaught"]
+    assert restored.function_names == []
     config.save({}, {}, [])
     assert config.inspect()["confirmation_required"]
 

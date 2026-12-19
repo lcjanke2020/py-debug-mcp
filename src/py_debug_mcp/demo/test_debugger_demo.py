@@ -1,8 +1,8 @@
 """
 Test file designed for py-debug-mcp debugger demonstration and testing.
 
-This test exercises the full py-debug-mcp debugger API across all 35 tools,
-covering: variable inspection, modification, expression evaluation,
+This test exercises the py-debug-mcp debugger API, including
+variable inspection, modification, expression evaluation,
 conditional breakpoints, exception handling, watch expressions,
 class attribute drilling, step-in/out with helper functions,
 multi-level stack trace inspection, and **cross-file breakpoints**.

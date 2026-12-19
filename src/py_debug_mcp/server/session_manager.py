@@ -23,7 +23,7 @@ from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error, merge_environment
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
-from py_debug_mcp.server.breakpoint_store import BreakpointConfig
+from py_debug_mcp.server.breakpoint_store import BreakpointConfig, validate_function_names
 from py_debug_mcp.server.project_identity import directory_id
 
 
@@ -196,6 +196,15 @@ def _format_exception_info(value: Any, *, field: str = "") -> Any:
     return value
 
 
+def _binding(answer: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {"verified": bool(answer.get("verified", False))}
+    if answer.get("id") is not None:
+        result["breakpoint_id"] = answer["id"]
+    if answer.get("message"):
+        result["message"] = answer["message"]
+    return result
+
+
 def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, Any]) -> list[dict[str, Any]]:
     """Pair each requested breakpoint line with debugpy's answer for it.
 
@@ -215,13 +224,9 @@ def _breakpoint_results(file_path: str, lines: list[int], response: dict[str, An
         result: dict[str, Any] = {
             "file": file_path,
             "line": line,
-            "verified": bool(answer.get("verified", False)),
+            **_binding(answer),
             "bound_line": answer.get("line"),
         }
-        if answer.get("id") is not None:
-            result["breakpoint_id"] = answer["id"]
-        if answer.get("message"):
-            result["message"] = answer["message"]
         results.append(result)
     return results
 
@@ -262,6 +267,8 @@ class DebugSession:
         # Keep adapter IDs in the live answers, separate from saved requests.
         self._results_by_file: dict[str, list[dict[str, Any]]] = {}
         self._startup_breakpoint_results: list[dict[str, Any]] = []
+        self._function_names: list[str] = []
+        self._function_results: list[dict[str, Any]] = []
 
         self.proc: LaunchProcess | None = None
         self.dap: DAPClient | None = None
@@ -283,11 +290,15 @@ class DebugSession:
             if breakpoint_lines:
                 raise ValueError("Use breakpoint_lines=[] when restoring a breakpoint_config")
             self._selection = self._config_for_project(breakpoint_config)
-            self._breakpoints_by_file, self._options_by_file, self._exception_filters = self._selection.load(
+            saved = self._selection.load(
                 primary_file=self.test_file,
                 script=config.script,
                 confirmation=breakpoint_confirmation,
             )
+            self._breakpoints_by_file = saved.lines
+            self._options_by_file = saved.options
+            self._exception_filters = saved.exception_filters
+            self._function_names = saved.function_names
         else:
             self._breakpoints_by_file[self._breakpoint_file(None)] = list(breakpoint_lines)
         # The startup answer must stay stable if a second client edits the session.
@@ -427,6 +438,9 @@ class DebugSession:
             results = _breakpoint_results(file_path, lines, response)
             self._results_by_file[file_path] = results
             self._startup_breakpoint_results.extend(results)
+        if self._function_names:
+            self._replace_functions(self._function_names)
+        self._startup_function_results = self._function_results
         if self._exception_filters is not None:
             dap.set_exception_breakpoints(self._exception_filters)
         self._check_restore_paths()
@@ -776,8 +790,16 @@ class DebugSession:
         """Save a snapshot under a new name and keep it up to date."""
         with self._dap_lock:
             selection = self._config_for_project(name)
-            selection.save(self._breakpoints_by_file, self._options_by_file, self._exception_filters)
+            self._save_requests(selection)
             self._selection = selection
+
+    def _save_requests(self, selection: BreakpointConfig) -> None:
+        selection.save(
+            self._breakpoints_by_file,
+            self._options_by_file,
+            self._exception_filters,
+            function_names=self._function_names,
+        )
 
     def deselect_breakpoint_config(self) -> None:
         """Keep the live debugger state and make further edits session-only."""
@@ -788,7 +810,7 @@ class DebugSession:
         if self._selection is None:
             return
         try:
-            self._selection.save(self._breakpoints_by_file, self._options_by_file, self._exception_filters)
+            self._save_requests(self._selection)
         except (OSError, RuntimeError, ValueError) as exc:
             raise RuntimeError(f"The debugger applied the change, but it was not saved. {exc}") from exc
 
@@ -874,6 +896,26 @@ class DebugSession:
         """Return all current breakpoints, as requested lines keyed by absolute file path."""
         return self.breakpoint_snapshot()["breakpoints"]
 
+    def _replace_functions(self, names: list[str]) -> None:
+        response = self._require_dap().set_function_breakpoints(names)
+        answers = (response.get("body") or {}).get("breakpoints", [])
+        results = [{"name": name, **_binding(answers[i] if i < len(answers) else {})} for i, name in enumerate(names)]
+        with self._breakpoint_table_lock:
+            self._function_names = list(names)
+            self._function_results = results
+
+    def set_function_breakpoints(self, names: list[str]) -> dict[str, Any]:
+        """Replace all function breakpoints, including on a selected configuration."""
+        validate_function_names(names)
+        with self._dap_lock:
+            self._replace_functions(names)
+            self._save_changes()
+            return self.list_function_breakpoints()
+
+    def list_function_breakpoints(self) -> dict[str, Any]:
+        with self._breakpoint_table_lock:
+            return {"results": [dict(result) for result in self._function_results]}
+
     def breakpoint_snapshot(self, *, include_results: bool = False) -> dict[str, Any]:
         """Read the current requests and optionally their latest bindings without resetting hit counts."""
         with self._breakpoint_table_lock:
@@ -893,6 +935,8 @@ class DebugSession:
         }
         if self._startup_config is not None:
             data["breakpoint_config"] = self._startup_config
+        if self._startup_function_results:
+            data["function_results"] = [dict(result) for result in self._startup_function_results]
         return data
 
     # ------------------------------------------------------------------

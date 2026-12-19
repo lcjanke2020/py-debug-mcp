@@ -185,7 +185,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         session_id for use with all other tools, and under `data` the
         same `breakpoints` and `results` that `add_breakpoints` returns,
         including `breakpoint_id` when available. Match these IDs with
-        `hit_breakpoint_ids` on a stop.
+        `hit_breakpoint_ids` on a stop. Restoring function breakpoints
+        also returns their new bindings in `data.function_results`.
 
         **Three calling styles are supported:**
 
@@ -529,7 +530,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         """Save the current breakpoints under a new name and select it.
 
         Requires an explicit project cwd at launch and source files inside it.
-        Saves requested lines, conditions, hit conditions, log messages and
+        Saves requested lines, conditions, hit conditions, log messages, function names and
         exception filters. Further breakpoint edits update this name. An
         existing name is never overwritten. To restore on a new run, use
         create_session with the same cwd, breakpoint_config=name and
@@ -556,6 +557,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         """Inspect saved requests without running the program.
 
         data.files maps relative paths to requested lines and options.
+        data.function_names lists saved function breakpoints.
         data.exception_filters holds the saved filters. If confirmation_required
         is true, review the project and expressions with the user before
         passing data.confirmation as breakpoint_confirmation to create_session.
@@ -663,7 +665,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
 
     @mcp.tool()
     async def list_breakpoints(session_id: str, include_results: bool = False) -> dict[str, Any]:
-        """List all current breakpoints for an active debug session.
+        """List current source breakpoints for an active debug session.
 
         `data.breakpoints` lists requested lines by absolute file path.
         Pass `include_results=True` after reconnecting to recover the
@@ -676,6 +678,23 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
             session_id=session_id,
             include_results=include_results,
         )
+
+    @mcp.tool()
+    async def set_function_breakpoints(session_id: str, names: list[str]) -> dict[str, Any]:
+        """Replace all function breakpoints. Pass [] to clear only these breakpoints.
+
+        Give distinct bare names such as ["parse", "save"]. debugpy matches
+        Python calls by exact name across all modules and classes. Set them
+        while paused before the calls, or restore a saved configuration.
+        Each data.results entry has name, verified and optional breakpoint_id
+        and message. Verification does not guarantee a matching call exists.
+        """
+        return await service.set_function_breakpoints(mgr, session_id, names)
+
+    @mcp.tool()
+    async def list_function_breakpoints(session_id: str) -> dict[str, Any]:
+        """Read current function names and debugger answers in data.results without resetting them."""
+        return await service.list_function_breakpoints(mgr, session_id)
 
     # -----------------------------------------------------------------
     # Exception breakpoints

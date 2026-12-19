@@ -42,7 +42,7 @@ from raw MCP tool schemas:
 
 > **Important:** This skill is **not** the authoritative API reference for
 > `py-debug-mcp` tools. The authoritative tool surface lives in the live
-> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (35 registered
+> MCP runtime and in `src/py_debug_mcp/server/mcp_app.py` (37 registered
 > tools). See `CHANGELOG.md` for recent tool contract details, and check
 > live MCP tool metadata for exact parameter schemas.
 >
@@ -144,7 +144,7 @@ flowchart LR
     Server -->|"DAP over TCP (127.0.0.1:ephemeral)"| Debugpy["debugpy subprocess"]
 ```
 
-- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 35 debugging tools.
+- **MCP Server** (`py_debug_mcp.server.mcp_app`) exposes the 37 debugging tools.
 - **SessionManager** (`py_debug_mcp.server.session_manager`) owns active debug sessions and their subprocesses.
 - **DebugSession** wraps a single `debugpy` subprocess plus its DAP TCP connection.
 - **Service layer** (`py_debug_mcp.server.service`) bridges MCP tool calls to the session manager.
@@ -273,8 +273,8 @@ A service restart ends the sessions and requires a fresh launch.
 
 To reuse breakpoints, launch with an explicit project `cwd` containing
 the sources. Call `save_breakpoint_config(session_id, name)` with a new
-name. Further edits to lines, conditions, hit conditions, log messages
-and exception filters update that save. If an edit succeeds only in the
+name. Further edits to lines, conditions, hit conditions, log messages,
+function names and exception filters update that save. If an edit succeeds only in the
 debugger, the tool reports it. Save under a new name to keep your edits.
 
 Use `list_breakpoint_configs(cwd)` to find saved names. Only restore a
@@ -294,12 +294,19 @@ Python startup code. At the first program breakpoint, deselect the
 configuration before enabling `raised` so the saved copy stays unchanged.
 
 If the project directory changed or its identity is uncertain, call
-`get_breakpoint_config(cwd, name)`. Inspect `data.files` and
+`get_breakpoint_config(cwd, name)`. Inspect `data.files`, `data.function_names` and
 `data.exception_filters` without running them. When
 `data.confirmation_required` is true, show the user the project and
 saved requests and ask for approval. Only after approval, retry the
 launch with `breakpoint_confirmation=data.confirmation`. Never supply
 a confirmation automatically or reuse one on another launch.
+
+To stop when a function runs, pause before the call and use
+`set_function_breakpoints(session_id, names=["parse"])`. This replaces
+all function names. Use bare names across classes and modules, and
+`names=[]` to clear them. Line breakpoints stay in place. Check
+`list_function_breakpoints(session_id)` for current results or
+`data.function_results` on restore.
 
 A normal debugging session looks like this:
 
@@ -440,5 +447,5 @@ for detailed troubleshooting including:
 Use these sources, in this order:
 
 1. **Live MCP tool docs** in the agent runtime: best source for exact parameters and return shapes.
-2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 35 registered tools and their docstrings.
+2. **`src/py_debug_mcp/server/mcp_app.py`**: authoritative source code for all 37 registered tools and their docstrings.
 3. **`CHANGELOG.md`**: breaking and additive changes to tool behavior.

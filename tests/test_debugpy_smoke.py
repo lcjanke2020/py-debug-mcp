@@ -1188,3 +1188,49 @@ def test_a_raised_exception_stops_in_every_function_it_reaches(manager, tmp_path
     # Where it is raised, then at the call in each caller, up to the one that handles it.
     assert stops == [("exception", "inner", 2), ("exception", "middle", 6), ("exception", "outer", 11)]
     assert stop == {"status": "exited", "return_code": 0}
+
+
+TWO_CALLS = """\
+def first(n):
+    return n + 1
+def second(n):
+    return n + 2
+n = 4
+result = first(n) + second(n)
+result = first(n) + second(n)
+print(result)
+"""
+
+
+def test_function_breakpoints_replace_clear_and_restore(manager, tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text(TWO_CALLS, encoding="utf-8")
+    launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
+    session = manager.create_session(**launch, breakpoint_lines=[6, 8])
+    thread = session.wait_for_stopped(timeout=15)["thread_id"]
+    session.set_function_breakpoints(["first"])
+    answer = session.set_function_breakpoints(["second"])
+    assert session.list_function_breakpoints() == answer
+    assert answer["results"] == [{"name": "second", "verified": True, "breakpoint_id": ANY}]
+    session.continue_execution(thread)
+    stop = session.wait_for_stopped(timeout=15)
+    for view in (stop, session.get_status()):
+        assert (view["reason"], view["function"]) == ("function breakpoint", "second")
+        if "hit_breakpoint_ids" in view:
+            assert view["hit_breakpoint_ids"] == [answer["results"][0]["breakpoint_id"]]
+    session.remove_breakpoints([6])
+    session.save_breakpoint_config("functions")
+    session.deselect_breakpoint_config()
+    assert session.set_function_breakpoints([]) == {"results": []}
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 8
+
+    review = BreakpointConfig(str(project), "functions").inspect()
+    assert review["function_names"] == ["second"]
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="functions", breakpoint_confirmation=review["confirmation"])
+    assert restored.wait_for_stopped(timeout=15)["function"] == "second"
+    bindings = restored.list_function_breakpoints()["results"]
+    restored.set_function_breakpoints([])
+    assert restored.startup_breakpoints()["function_results"] == bindings
+    assert BreakpointConfig(str(project), "functions").inspect()["function_names"] == []

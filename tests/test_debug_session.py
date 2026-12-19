@@ -815,3 +815,28 @@ class TestWaitForStopped:
 
         with pytest.raises(ConnectionError):
             session.wait_for_stopped(timeout=5)
+
+
+def test_function_bindings_survive_a_rejected_replacement(session: DebugSession, dap: MagicMock) -> None:
+    dap.set_function_breakpoints.side_effect = [
+        {"body": {"breakpoints": [{"verified": True, "id": 0}, {"verified": False, "message": "unknown"}]}},
+        RuntimeError("rejected"),
+    ]
+    result = session.set_function_breakpoints(["first", "second", "third"])
+    assert result["results"] == [
+        {"name": "first", "verified": True, "breakpoint_id": 0},
+        {"name": "second", "verified": False, "message": "unknown"},
+        {"name": "third", "verified": False},
+    ]
+    with pytest.raises(RuntimeError, match="rejected"):
+        session.set_function_breakpoints([])
+    assert session.list_function_breakpoints() == result
+    result["results"][0].clear()
+    assert session.list_function_breakpoints()["results"][0]["name"] == "first"
+
+
+@pytest.mark.parametrize("names", [[""], ["obj.run"], ["first", "first"], ["def"], ["run()"]])
+def test_invalid_function_names_never_replace_a_list(session: DebugSession, dap: MagicMock, names) -> None:
+    with pytest.raises(ValueError, match="function"):
+        session.set_function_breakpoints(names)
+    dap.set_function_breakpoints.assert_not_called()

@@ -120,7 +120,7 @@ class DAPClient:
         self.execution_state = "running"
         self.current_stop: dict[str, Any] | None = None
         self._debugpy = False
-        self._supports_exception_info = False
+        self._capabilities: dict[str, bool] = {}
         # A second thread can stop without resuming the first. Keep the
         # identity of each exception pause without retaining its message.
         self._exception_stops: dict[int, _ExceptionStop] = {}
@@ -299,10 +299,7 @@ class DAPClient:
             self._scope_hints.pop(body["threadId"], None)
             self._retire_variable_refs(body["threadId"], all_threads=False)
         elif event == "capabilities":
-            capabilities = body.get("capabilities") or {}
-            supports = capabilities.get("supportsExceptionInfoRequest")
-            if isinstance(supports, bool):
-                self._supports_exception_info = supports
+            self._update_capabilities(body.get("capabilities") or {})
         elif event == _CONTINUED_EVENT:
             thread_id = body.get("threadId")
             all_threads = body.get("allThreadsContinued", True)
@@ -612,8 +609,18 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP initialize failed: {resp}")
-        self._supports_exception_info = (resp.get("body") or {}).get("supportsExceptionInfoRequest") is True
+        self._capabilities.clear()
+        self._update_capabilities(resp.get("body") or {})
         return resp
+
+    def _update_capabilities(self, changes: dict[str, Any]) -> None:
+        # Events can change a single flag and omit the rest.
+        self._capabilities.update((key, value) for key, value in changes.items() if isinstance(value, bool))
+
+    def _require_support(self, flag: str, feature: str) -> None:
+        self.poll()
+        if not self._capabilities.get(flag):
+            raise RuntimeError(f"This debug adapter does not support {feature}.")
 
     def begin_attach(self) -> int:
         """Send attach request. Response is deferred until after configurationDone.
@@ -656,11 +663,18 @@ class DAPClient:
             raise RuntimeError(f"DAP setBreakpoints failed: {resp}")
         return resp
 
+    def set_function_breakpoints(self, names: list[str]) -> dict[str, Any]:
+        """Replace the entire function list without touching source breakpoints."""
+        self._require_support("supportsFunctionBreakpoints", "setFunctionBreakpoints")
+        seq = self.send_request("setFunctionBreakpoints", {"breakpoints": [{"name": name} for name in names]})
+        resp = self.wait_for_response(seq)
+        if not resp.get("success"):
+            raise RuntimeError(f"DAP setFunctionBreakpoints failed: {resp}")
+        return resp
+
     def exception_info(self, thread_id: int) -> dict[str, Any]:
         """Read the selected exception without consuming the stopped event."""
-        self.poll()
-        if not self._supports_exception_info:
-            raise RuntimeError("This debug adapter does not support exceptionInfo.")
+        self._require_support("supportsExceptionInfoRequest", "exceptionInfo")
         # debugpy can return a placeholder traceback even at a line breakpoint.
         stop = self._exception_stops.get(thread_id)
         if stop is None:

@@ -639,6 +639,8 @@ class TestToolListing:
                 "add_breakpoints",
                 "remove_breakpoints",
                 "list_breakpoints",
+                "set_function_breakpoints",
+                "list_function_breakpoints",
                 "save_breakpoint_config",
                 "deselect_breakpoint_config",
                 "list_breakpoint_configs",
@@ -1172,3 +1174,16 @@ class TestResolvePort:
     def test_default_port_when_nothing_is_set(self, monkeypatch) -> None:
         monkeypatch.delenv("PY_DEBUG_MCP_PORT", raising=False)
         assert resolve_port(None) == 9718
+
+
+@pytest.mark.asyncio
+async def test_function_breakpoint_tools(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    data = {"results": [{"name": "second", "verified": True, "breakpoint_id": 0}]}
+    mock_session.set_function_breakpoints.return_value = mock_session.list_function_breakpoints.return_value = data
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        for tool, args in (("set_function_breakpoints", {"names": ["second"]}), ("list_function_breakpoints", {})):
+            result = await client.call_tool(tool, {"session_id": "abc123", **args})
+            assert _parse_tool_result(result) == {"ok": True, "data": data}
+        mock_session.set_function_breakpoints.assert_called_once_with(["second"])
+        mock_session.list_function_breakpoints.assert_called_once_with()

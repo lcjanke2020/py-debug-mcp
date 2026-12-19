@@ -355,6 +355,15 @@ async def list_breakpoints(
     return {"ok": True, "data": session.breakpoint_snapshot(include_results=include_results)}
 
 
+async def set_function_breakpoints(manager: SessionManager, session_id: str, names: list[str]) -> dict[str, Any]:
+    session = _require_session(manager, session_id)
+    return {"ok": True, "data": await asyncio.to_thread(session.set_function_breakpoints, names)}
+
+
+async def list_function_breakpoints(manager: SessionManager, session_id: str) -> dict[str, Any]:
+    return {"ok": True, "data": _require_session(manager, session_id).list_function_breakpoints()}
+
+
 # ---------------------------------------------------------------------------
 # Exception breakpoints
 # ---------------------------------------------------------------------------

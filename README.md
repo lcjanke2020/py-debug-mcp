@@ -206,7 +206,7 @@ Only collecting a stop with `wait_for_stopped` disables Playwright timeouts on t
 
 ## MCP Tools
 
-The server exposes 35 tools over MCP covering session lifecycle, breakpoints (including conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints and tracebacks, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
+The server exposes 37 tools over MCP covering session lifecycle, breakpoints (including function breakpoints, conditional breakpoints, hit counts, logpoints, and multi-file breakpoints), exception breakpoints and tracebacks, stepping, stack traces, thread listing, variable inspection and mutation, watch expressions, expression evaluation, pause/goto control, and optional Playwright page state inspection.
 
 See [`src/py_debug_mcp/server/mcp_app.py`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/src/py_debug_mcp/server/mcp_app.py) for the complete tool surface and parameter schemas. [`CHANGELOG.md`](https://github.com/lcjanke2020/py-debug-mcp/blob/master/CHANGELOG.md) lists changes to what the tools accept and return, for clients written against an earlier contract.
 
@@ -253,7 +253,7 @@ remove_breakpoints(session_id=session, lines=[2])
 terminate_session(session_id=session)
 ```
 
-On the next run, even after restarting the service, use the same project working directory. Select the name explicitly and pass an empty list for the initial lines. The server restores all files and exception filters before allowing the program to run.
+On the next run, even after restarting the service, use the same project working directory. Select the name explicitly and pass an empty list for the initial lines. The server restores all files, function names and exception filters before allowing the program to run.
 
 ```python
 project = "/path/to/example"
@@ -265,7 +265,7 @@ terminate_session(session_id=session)
 delete_breakpoint_config(cwd=project, name="hello")
 ```
 
-- **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages and exception filters. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
+- **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages, function names and exception filters. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
 - **Startup exceptions.** Restoring `raised` can stop repeatedly in Python startup code before the first line of your program. Save without `raised`. At your first program breakpoint, call `deselect_breakpoint_config(session_id=session)` before enabling `raised` with `set_exception_breakpoints`. This keeps the filter out of the saved copy.
 - **Changed files.** Check `created["data"]["results"]` for each requested line. A missing source file may be unverified and a line may move to nearby code. The saved request stays at the original line until you edit it.
 - **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths before launch and again during debugger setup. Only use wrappers that see the same project at the same paths. The server checks the directory's filesystem identifier on Linux or its creation time and file ID where available on macOS and Windows. These checks cannot distinguish changes made within the same directory, such as switching branches.
@@ -280,7 +280,7 @@ If you replace the project directory or the server cannot identify it reliably, 
 
 ```python
 saved = get_breakpoint_config(cwd=project, name="hello")["data"]
-print(saved["files"], saved["exception_filters"], saved["confirmation_required"])
+print(saved["files"], saved["function_names"], saved["exception_filters"], saved["confirmation_required"])
 ```
 
 Review the relative paths, lines and expressions against the current project. Only if you approve them for this run, retry the launch with `breakpoint_confirmation=saved["confirmation"]` in addition to `breakpoint_config="hello"` and `breakpoint_lines=[]`. A changed save invalidates the confirmation. Never retry automatically. Confirmation leaves all source path checks in place. The first saved edit records the current directory identity. If the filesystem supplies no stable identity, each restore needs confirmation.
@@ -383,6 +383,22 @@ An edit returns fresh results for every remaining line in the changed file. Repl
 
 After reconnecting, `list_breakpoints(session_id=session, include_results=True)` returns the latest results for all files without resetting hit counts. Omit `include_results` to get just the requested lines.
 
+### Break on a function by name
+
+Pause before the call you want to catch. For example, on a line containing `first(n) + second(n)`, set a breakpoint on `second` and continue.
+
+```python
+set_function_breakpoints(session_id=session, names=["second"])
+continue_execution(session_id=session, thread_id=thread)
+stop = wait_for_stopped(session_id=session)["data"]
+print(stop["reason"], stop["function"])  # function breakpoint second
+set_function_breakpoints(session_id=session, names=[])
+```
+
+Each call replaces the entire list of function names. An empty list clears it. File and line breakpoints stay in place. debugpy matches the exact, case-sensitive Python code name across modules and classes, so `save` can catch several different methods. Use distinct bare names. A verified name may never run.
+
+Both `set_function_breakpoints` and `list_function_breakpoints` return `data.results` with each `name`, `verified` flag and optional `breakpoint_id` and `message`. Match IDs with `hit_breakpoint_ids` on either stop view when available. Saved configurations restore the names before execution, so even library calls during startup can match. Check `create_session` for fresh IDs in `data.function_results`. An adapter without function breakpoint support rejects the request or restore.
+
 ### Where logpoint messages go
 
 A logpoint (`log_messages` in `add_breakpoints`) writes its message each time execution passes the line, and does not stop. `debugpy` sends these messages to the debug client and does not write them to the program's stdout. `get_status` returns the last 2000 characters as `debugger_output`, while the program runs and after it has ended.
@@ -414,7 +430,7 @@ A logpoint (`log_messages` in `add_breakpoints`) writes its message each time ex
 │   │   ├── service.py          Transport-independent async service layer
 │   │   └── session_manager.py  DebugSession and SessionManager
 │   ├── demo/                   Demo programs for the debugger
-│   │   ├── test_debugger_demo.py  Pytest demo covering all 35 tools
+│   │   ├── test_debugger_demo.py  Pytest demo for the debugger tools
 │   │   ├── demo_helpers.py        Cross-file breakpoint helpers
 │   │   ├── demo_plain_script.py   Non-Playwright plain script demo
 │   │   └── add_two_numbers.py     Mystery-number demo target
