@@ -597,6 +597,41 @@ def test_evaluation_makes_an_indexed_path_read_only(manager, tmp_path) -> None:
     assert session.evaluate("(original[0][0][0], original[1][0][0])", frame) == "(99, 2)"
 
 
+def _step_and_leave_the_stop_uncollected(session: DebugSession, thread_id: int) -> None:
+    session.step_over(thread_id)
+    # The step has finished, but no tool has read the new stop or its frames.
+    assert session.dap is not None
+    assert session.dap.wait_until_paused(15)
+
+
+def test_inspect_after_a_step_before_collecting_its_stop(manager, tmp_path) -> None:
+    source = "def run():\n    items = [1, 2]\n    n = 1\n    n += 1\n    n += 1\n    n += 1\n    n += 1\n    print(n, items)\nrun()\n"
+    (tmp_path / "app.py").write_text(source, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[4], python_executable=sys.executable)
+    stop = session.wait_for_stopped(timeout=15)
+    frame, thread = stop["frame_id"], stop["thread_id"]
+    local = next(scope["variablesReference"] for scope in session.get_scopes(frame)["body"]["scopes"] if scope["name"] == "Locals")
+
+    def entries(ref):
+        return {v["name"]: v for v in session.get_variables(ref)["body"]["variables"]}
+
+    _step_and_leave_the_stop_uncollected(session, thread)
+    assert entries(local)["n"]["value"] == "2"
+    _step_and_leave_the_stop_uncollected(session, thread)
+    assert session.get_scopes(frame)["body"]["scopes"]
+    _step_and_leave_the_stop_uncollected(session, thread)
+    assert session.get_stack_trace(thread)["body"]["stackFrames"][0]["line"] == 7
+
+    # An evaluation before the stop is collected must not block a later write.
+    session.step_over(thread)
+    assert session.dap is not None
+    assert session.dap.wait_until_paused(15)
+    assert session.evaluate_expression("items", frame)["variables_reference"] > 0
+    assert session.wait_for_stopped(timeout=15)["line"] == 8
+    session.set_variable(entries(frame)["items"]["variablesReference"], "0", "9")
+    assert session.evaluate("(n, items)", frame) == "(5, [9, 2])"
+
+
 def test_set_variable_accepts_the_stopped_frame_as_locals(manager, tmp_path) -> None:
     (tmp_path / "app.py").write_text("def run():\n    n = 42\n    print(n)\nrun()\n", encoding="utf-8")
     session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3], python_executable=sys.executable)

@@ -456,11 +456,53 @@ def _reply(seq: int, **body: Any) -> bytes:
 class TestEvaluationReferences:
     def test_resume_during_stack_trace_discards_the_frames(self, wired) -> None:
         client, peer = wired
-        peer.sendall(_continued() + _reply(1, stackFrames=[{"id": 11}]))
-        with pytest.raises(RuntimeError, match="expired"):
+        wait = client.wait_for_response
+
+        def resume(seq):
+            peer.sendall(_continued() + _reply(seq, stackFrames=[{"id": 11}]))
+            return wait(seq)
+
+        with patch.object(client, "wait_for_response", side_effect=resume), pytest.raises(RuntimeError, match="expired"):
             client.stack_trace(1)
         with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="stale"):
             client.variables(11)
+
+    def test_stack_trace_after_a_step_that_finished_unread(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]))
+        client.stack_trace(1)
+        # The thread resumed and stopped again before this request.
+        peer.sendall(_continued() + _stopped("step") + _reply(2, stackFrames=[{"id": 11}]))
+        assert client.stack_trace(1)["body"]["stackFrames"] == [{"id": 11}]
+        peer.sendall(_reply(3, scopes=[]))
+        client.scopes(11, require_current=True)
+
+    def test_read_the_frames_of_stops_that_no_caller_collected(self, wired) -> None:
+        client, peer = wired
+        with patch.object(client, "send_request", side_effect=AssertionError):
+            client.read_pending_stacks()  # still running
+        peer.sendall(_stopped(thread_id=1) + _stopped(thread_id=2))
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}]) + _reply(2, stackFrames=[{"id": 21}]))
+        client.read_pending_stacks()
+        with patch.object(client, "send_request", side_effect=AssertionError):
+            client.read_pending_stacks()  # both stacks are known
+        for seq, frame in ((3, 11), (4, 21)):
+            peer.sendall(_reply(seq, scopes=[]))
+            client.scopes(frame, require_current=True)
+        # Only the thread that stepped needs another request.
+        peer.sendall(_continued(thread_id=2, all_threads=False) + _stopped("step", thread_id=2) + _reply(5, stackFrames=[{"id": 22}]))
+        with patch.object(client, "send_request", wraps=client.send_request) as send:
+            client.read_pending_stacks()
+        send.assert_called_once_with("stackTrace", {"threadId": 2, "startFrame": 0, "levels": 20})
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired frame_id"):
+            client.scopes(21, require_current=True)
+
+    def test_a_failed_stack_request_leaves_the_frame_unknown(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_stopped() + _frame({"type": "response", "request_seq": 1, "success": False, "message": "Thread is not paused"}))
+        client.read_pending_stacks()
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired frame_id"):
+            client.scopes(11, require_current=True)
 
     def test_resume_during_membership_check_prevents_assignment(self, wired) -> None:
         client, peer = wired

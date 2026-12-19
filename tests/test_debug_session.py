@@ -109,6 +109,32 @@ class TestEvaluate:
         assert dap.evaluate.call_args_list == [call("items", 2, track_reference=False), call("x", 2, track_reference=False)]
 
 
+class TestUncollectedStop:
+    def test_inspection_reads_pending_frames_first(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.evaluate.return_value = {"body": {"result": "[1]"}}
+        session.get_scopes(2)
+        session.get_variables(7)
+        session.evaluate_expression("items", 2)
+        assert dap.mock_calls[-6:] == [
+            call.read_pending_stacks(),
+            call.scopes(2, require_current=True),
+            call.read_pending_stacks(),
+            call.variables(7),
+            call.read_pending_stacks(),
+            call.evaluate("items", 2, track_reference=True),
+        ]
+
+    def test_a_watch_evaluates_in_the_frame_the_stop_gave(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.evaluate.return_value = {"body": {"result": "[1]"}}
+        session.evaluate("items", 2)
+        dap.read_pending_stacks.assert_not_called()
+
+    def test_a_failed_stack_read_is_an_evaluation_error(self, session: DebugSession, dap: MagicMock) -> None:
+        dap.read_pending_stacks.side_effect = TimeoutError("no reply")
+        assert session.evaluate_expression("items", 2) == {"result": "<error: no reply>"}
+        dap.evaluate.assert_not_called()
+
+
 class TestBreakpointFilePaths:
     def test_relative_file_is_taken_from_the_session_cwd(self, session: DebugSession, dap: MagicMock, project: Path) -> None:
         helpers = str(project / "helpers.py")

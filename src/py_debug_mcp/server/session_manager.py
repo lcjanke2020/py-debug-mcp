@@ -724,6 +724,8 @@ class DebugSession:
         dap = self._require_dap()
         with self._dap_lock:
             try:
+                if include_metadata:
+                    dap.read_pending_stacks()
                 body = dap.evaluate(expression, frame_id, track_reference=include_metadata)["body"]
                 data: dict[str, Any] = {"result": str(body["result"])}
             except (RuntimeError, ConnectionError, TimeoutError, KeyError) as e:
@@ -925,12 +927,15 @@ class DebugSession:
         """Get the scopes (locals, globals, etc.) for a stack frame."""
         dap = self._require_dap()
         with self._dap_lock:
+            # The client may not have collected this stop yet.
+            dap.read_pending_stacks()
             return dap.scopes(frame_id, require_current=True)
 
     def get_variables(self, variables_reference: int) -> dict[str, Any]:
         """Get variables for a scope or compound variable by its reference ID."""
         dap = self._require_dap()
         with self._dap_lock:
+            dap.read_pending_stacks()
             return dap.variables(variables_reference)
 
     def set_variable(

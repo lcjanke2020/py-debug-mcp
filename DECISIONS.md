@@ -16,6 +16,12 @@ the same frame stops again. For a known scope on a current frame, ask the
 debugger to confirm the number before allowing that read. This can cost
 one extra `scopes` request. Each thread loses its references when it moves.
 
+A client can also inspect right after a step, before it collects the new
+stop. The tools then read the stopped thread's stack once to learn which
+frames are current. Refusing until `wait_for_stopped` would break clients
+that step and read. Trusting an unknown frame would let debugpy invent
+scopes for one that has returned.
+
 ## 2026-12-18 · Keep evaluation-only references read-only
 
 debugpy can turn an assignment into `items.pop()[0] = 99`, removing

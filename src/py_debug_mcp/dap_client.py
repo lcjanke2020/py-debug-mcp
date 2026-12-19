@@ -863,6 +863,9 @@ class DAPClient:
         return self._resume("stepOut", {"threadId": thread_id})
 
     def stack_trace(self, thread_id: int) -> dict[str, Any]:
+        # A step can finish before the caller reads its events. Only motion
+        # during this request may discard the frames.
+        self.poll()
         refs = self._variable_refs.setdefault(thread_id, {})
         seq = self.send_request(
             "stackTrace",
@@ -884,6 +887,24 @@ class DAPClient:
         if hints := self._scope_hints.get(thread_id):
             self._scope_hints[thread_id] = {fid: previous for fid, previous in hints.items() if fid in refs}
         return resp
+
+    def read_pending_stacks(self) -> None:
+        """Register the frames of stops whose stack no caller has read.
+
+        A client can inspect right after a step, before it collects the
+        new stop. One stackTrace request shows which frames are current.
+        """
+        self.poll()
+        if self.execution_state not in ("stopped", "partial"):
+            return
+        stops = [msg for msg in self._event_queue if msg.get("event") == _STOPPED_EVENT]
+        if self.current_stop is not None:
+            stops.append(self.current_stop)
+        for thread_id in dict.fromkeys(stop["body"].get("threadId") for stop in stops):
+            if thread_id is not None and not self._variable_refs.get(thread_id):
+                # The thread can move again before it answers.
+                with suppress(RuntimeError):
+                    self.stack_trace(thread_id)
 
     def scopes(self, frame_id: int, *, require_current: bool = False) -> dict[str, Any]:
         # debugpy will synthesize scopes even for a frame that has returned.
