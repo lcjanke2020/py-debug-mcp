@@ -22,6 +22,10 @@ frames are current. Refusing until `wait_for_stopped` would break clients
 that step and read. Trusting an unknown frame would let debugpy invent
 scopes for one that has returned.
 
+`get_stack_trace` returns 20 frames. For a deeper stack the server reads
+the rest with one more request, so a frame ID kept from an earlier stop
+stays usable while its frame is live.
+
 ## 2026-12-18 · Keep evaluation-only references read-only
 
 debugpy can turn an assignment into `items.pop()[0] = 99`, removing

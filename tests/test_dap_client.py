@@ -477,6 +477,26 @@ class TestEvaluationReferences:
         peer.sendall(_reply(3, scopes=[]))
         client.scopes(11, require_current=True)
 
+    def test_frames_below_the_returned_page_are_current(self, wired) -> None:
+        client, peer = wired
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}], totalFrames=3) + _reply(2, stackFrames=[{"id": 12}, {"id": 13}]))
+        with patch.object(client, "send_request", wraps=client.send_request) as send:
+            # The caller still gets the page it asked for.
+            assert client.stack_trace(1)["body"]["stackFrames"] == [{"id": 11}]
+        assert send.call_args_list[1].args == ("stackTrace", {"threadId": 1, "startFrame": 1})
+        peer.sendall(_reply(3, scopes=[]) + _reply(4, scopes=[]))
+        client.scopes(12, require_current=True)
+        client.scopes(13, require_current=True)
+
+    def test_a_failed_read_of_deeper_frames_leaves_them_unknown(self, wired) -> None:
+        client, peer = wired
+        failed = _frame({"type": "response", "request_seq": 2, "success": False, "message": "Thread is not paused"})
+        peer.sendall(_reply(1, stackFrames=[{"id": 11}], totalFrames=2) + failed + _reply(3, scopes=[]))
+        client.stack_trace(1)
+        client.scopes(11, require_current=True)
+        with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(RuntimeError, match="expired frame_id"):
+            client.scopes(12, require_current=True)
+
     def test_read_the_frames_of_stops_that_no_caller_collected(self, wired) -> None:
         client, peer = wired
         with patch.object(client, "send_request", side_effect=AssertionError):

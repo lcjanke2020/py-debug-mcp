@@ -879,10 +879,18 @@ class DAPClient:
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP stackTrace failed: {resp}")
+        frames = list(resp["body"]["stackFrames"])
+        total = resp["body"].get("totalFrames")
+        if type(total) is int and total > len(frames):
+            # The caller gets 20 frames. Deeper live frames are current too,
+            # and a client can hold the ID of one from an earlier stop.
+            rest = self.wait_for_response(self.send_request("stackTrace", {"threadId": thread_id, "startFrame": len(frames)}))
+            if rest.get("success"):
+                frames += rest["body"]["stackFrames"]
         if self._reference_expired({thread_id: refs}):
             raise RuntimeError("get_stack_trace: thread's pause expired while reading frames.")
         # debugpy also accepts a frame ID directly as its Locals handle.
-        for frame in resp["body"]["stackFrames"]:
+        for frame in frames:
             frame_id = frame["id"]
             refs[frame_id] = _VariableReference((frame_id, "Locals"))
         if hints := self._scope_hints.get(thread_id):

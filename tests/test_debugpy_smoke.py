@@ -657,6 +657,42 @@ def test_inspect_after_a_step_before_collecting_its_stop(manager, tmp_path) -> N
     assert session.evaluate("(n, items)", frame) == "(5, [9, 2])"
 
 
+DEEP_STACK = """\
+def walk(depth, items):
+    if depth == 0:
+        return len(items)
+    return walk(depth - 1, items)
+def run():
+    items = [1, 2]
+    total = 0
+    total += walk(25, items)
+    print(total)
+run()
+"""
+
+
+def test_inspect_a_live_frame_below_the_frames_that_get_stack_trace_returns(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text(DEEP_STACK, encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[3, 7], python_executable=sys.executable)
+    first = session.wait_for_stopped(timeout=15)
+    session.continue_execution(first["thread_id"])
+    second = session.wait_for_stopped(timeout=15)
+    assert (first["line"], second["line"]) == (7, 3)
+    # run() is still live, 26 calls below the stop. The tool returns 20 frames.
+    outer = first["frame_id"]
+    assert outer not in [frame["id"] for frame in session.get_stack_trace(second["thread_id"])["body"]["stackFrames"]]
+
+    def entries(ref):
+        return {v["name"]: v for v in session.get_variables(ref)["body"]["variables"]}
+
+    local = next(scope["variablesReference"] for scope in session.get_scopes(outer)["body"]["scopes"] if scope["name"] == "Locals")
+    assert entries(local)["total"]["value"] == "0"
+    # An evaluation in that frame must not block a write through a listing.
+    assert session.evaluate_expression("items", outer)["variables_reference"] > 0
+    session.set_variable(entries(second["frame_id"])["items"]["variablesReference"], "0", "9")
+    assert session.evaluate("items", second["frame_id"]) == "[9, 2]"
+
+
 def test_get_scopes_for_a_frame_that_a_local_holds(manager, tmp_path) -> None:
     source = "import sys\ndef helper():\n    caller = sys._getframe(1)\n    here = 1\n    return here\ndef run():\n    n = 1\n    helper()\nrun()\n"
     (tmp_path / "app.py").write_text(source, encoding="utf-8")
