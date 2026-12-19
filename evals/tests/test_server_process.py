@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 import uuid
+from unittest.mock import Mock
 
 import psutil
 import pytest
@@ -99,6 +100,11 @@ class TestEnvironment:
         assert "sk-not-a-real-key" not in environment.values()
 
 
+def failing_once(answer):
+    """Fail the first read as psutil does on macOS when the process exits during it, then raise or return the answer."""
+    return Mock(side_effect=[SystemError("<built-in function proc_environ> returned a result with an exception set"), answer])
+
+
 class TestProcessCheck:
     def test_a_process_with_the_marker_is_found_in_a_session_of_its_own_and_killed(self):
         marker = new_marker()
@@ -124,6 +130,46 @@ class TestProcessCheck:
     def test_nothing_left_is_an_empty_list(self):
         assert wait_until_gone(new_marker(), 0) == []
         assert kill_leftovers([]) == []
+
+    def test_a_process_that_exits_during_a_read_is_not_left(self, monkeypatch):
+        exiting = Mock(environ=failing_once(psutil.NoSuchProcess(1)))
+        monkeypatch.setattr(psutil, "process_iter", lambda: [exiting])
+        assert marked_processes("run/", prefix=True) == []
+        for process in (
+            Mock(environ=failing_once(psutil.NoSuchProcess(1))),
+            Mock(environ=Mock(return_value={}), cmdline=failing_once(psutil.NoSuchProcess(1))),
+        ):
+            assert kill_leftovers([process]) == []
+
+        # For a long process name psutil may read the command line again.
+        no_command = Mock(environ=Mock(return_value={}), cmdline=Mock(return_value=[]))
+        no_command.name = failing_once(psutil.NoSuchProcess(1))
+        assert kill_leftovers([no_command]) == []
+
+    def test_a_second_read_failure_is_not_an_empty_scan(self, monkeypatch):
+        process = Mock(environ=failing_once(SystemError("second failure")))
+        monkeypatch.setattr(psutil, "process_iter", lambda: [process])
+        with pytest.raises(SystemError, match="second failure"):
+            marked_processes("run/", prefix=True)
+
+    def test_a_process_that_is_still_there_after_a_failed_read_is_found_and_killed(self, monkeypatch):
+        marker = new_marker()
+        sleeper = subprocess.Popen([sys.executable, "-c", SLEEPER], env={**os.environ, MARKER_VARIABLE: marker}, start_new_session=True)
+        try:
+            assert wait_for(lambda: marked_processes(marker))
+            process = psutil.Process(sleeper.pid)
+            environment, command = process.environ(), process.cmdline()
+            monkeypatch.setattr(psutil, "process_iter", lambda: [process])
+            monkeypatch.setattr(process, "environ", failing_once(environment))
+            assert marked_processes(marker) == [process]
+            monkeypatch.setattr(process, "environ", failing_once(environment))
+            monkeypatch.setattr(process, "cmdline", failing_once(command))
+            (leftover,) = kill_leftovers([process])
+            assert (leftover.pid, leftover.marker, leftover.killed) == (sleeper.pid, marker, True)
+            assert "time.sleep(600)" in leftover.command
+        finally:
+            sleeper.kill()
+            sleeper.wait()
 
 
 class TestServerProcess:

@@ -13,8 +13,13 @@ depend on the eval framework, and it runs again after the whole run.
 
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import psutil
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 MARKER_VARIABLE = "DEBUG_EVALS_PROCESS_MARKER"
@@ -37,6 +42,26 @@ class Leftover:
         return f"pid {self.pid} ({state}), marker {self.marker}: {self.command}"
 
 
+def _read[T](read: Callable[[], T]) -> T:
+    """Read the environment or the command of a process that may exit during the read.
+
+    On macOS, psutil 7.2.2 can raise `SystemError` during exit. Retry
+    once so psutil can report `NoSuchProcess` or return the value.
+    Let a second `SystemError` propagate so a broken scan cannot look
+    like a clean one. Remove the retry once all supported versions
+    include https://github.com/giampaolo/psutil/pull/2854.
+    """
+    try:
+        return read()
+    except SystemError:
+        return read()
+
+
+def process_marker(process: psutil.Process) -> str | None:
+    """Read the sample marker of a process, if it has one."""
+    return _read(process.environ).get(MARKER_VARIABLE)
+
+
 def marked_processes(marker: str, *, prefix: bool = False) -> list[psutil.Process]:
     """Return the live processes whose environment carries the marker.
 
@@ -46,7 +71,7 @@ def marked_processes(marker: str, *, prefix: bool = False) -> list[psutil.Proces
     found: list[psutil.Process] = []
     for process in psutil.process_iter():
         try:
-            value = process.environ().get(MARKER_VARIABLE)
+            value = process_marker(process)
             if value is None or process.status() == psutil.STATUS_ZOMBIE:
                 continue
         except psutil.Error:
@@ -72,8 +97,8 @@ def kill_leftovers(processes: list[psutil.Process], timeout: float = 5.0) -> lis
     described: list[tuple[psutil.Process, str, str]] = []
     for process in processes:
         try:
-            marker = process.environ().get(MARKER_VARIABLE, "")
-            command = " ".join(process.cmdline())[:COMMAND_LENGTH] or process.name()
+            marker = process_marker(process) or ""
+            command = " ".join(_read(process.cmdline))[:COMMAND_LENGTH] or _read(process.name)
             process.kill()
         except psutil.NoSuchProcess:
             continue

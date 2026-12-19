@@ -17,7 +17,7 @@ import pytest
 from inspect_ai.event import ToolEvent
 
 from debug_evals.cli import EXIT_INCOMPLETE, EXIT_OK, EXIT_SERVER_ENDED
-from debug_evals.runner.processes import MARKER_VARIABLE, marked_processes
+from debug_evals.runner.processes import MARKER_VARIABLE, marked_processes, process_marker
 from debug_evals.runner.report import NOT_JUDGED, PASS, format_report
 from debug_evals.runner.server import ServerProcess
 from debug_evals.runner.task import STORE_KEY
@@ -66,10 +66,23 @@ def processes_of_the_running_samples() -> list[psutil.Process]:
     markers = set()
     for child in psutil.Process().children(recursive=True):
         try:
-            markers.add(child.environ().get(MARKER_VARIABLE))
+            markers.add(process_marker(child))
         except psutil.Error:
             continue
     return [process for marker in markers if marker for process in marked_processes(marker)]
+
+
+def test_the_sample_scan_retries_a_failed_read_of_a_child_marker(monkeypatch):
+    exiting = Mock()
+    exiting.environ.side_effect = [SystemError(), psutil.NoSuchProcess(1)]
+    running = Mock()
+    environment = {MARKER_VARIABLE: "run/sample"}
+    # The child scan retries once, then marked_processes reads the marker again.
+    running.environ.side_effect = [SystemError(), environment, environment]
+    monkeypatch.setattr(psutil.Process, "children", Mock(return_value=[exiting, running]))
+    monkeypatch.setattr(psutil, "process_iter", lambda: [running])
+
+    assert processes_of_the_running_samples() == [running]
 
 
 @pytest.fixture
