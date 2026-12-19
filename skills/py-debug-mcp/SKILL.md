@@ -299,7 +299,8 @@ filters=[], exception_types={"KeyError": "always"})`. Other modes are
 Use `filters=[]` alone to clear it. Only built-ins can be saved. Deselect
 before using a name such as `myapp.BadInput` and pause after the class
 is defined and its module and parent packages have finished importing.
-The server checks the whole selection in the target before replacing it.
+Use a module-level alias for a nested class. The server checks the whole
+selection in the target before replacing it.
 Use built-ins available in that Python version. debugpy can import modules
 in the program.
 

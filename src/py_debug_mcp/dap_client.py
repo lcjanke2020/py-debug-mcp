@@ -764,8 +764,8 @@ class DAPClient:
         if not self.wait_for_response(seq).get("success"):
             raise ValueError(
                 f"Could not verify exception classes in the target: {', '.join(exception_types)}. "
-                "Use built-in exceptions available in its Python version or wait until the class is defined "
-                "and its module and parent packages have finished importing.",
+                "Use a built-in exception available in its Python version or a module-level name (module.Class). "
+                "For a nested class, use a module-level alias. Wait for the module and its parent packages to finish importing.",
             )
 
     def set_exception_breakpoints(self, filters: list[str], exception_types: ExceptionTypes | None = None) -> dict[str, Any]:

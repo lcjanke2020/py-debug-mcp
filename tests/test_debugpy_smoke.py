@@ -1287,6 +1287,25 @@ def test_exception_selection_during_partial_import(manager, tmp_path, parent_imp
     assert (stop["reason"], stop["line"]) == ("exception", 3)
 
 
+def test_select_a_nested_exception_by_its_module_level_alias(manager, tmp_path) -> None:
+    (tmp_path / "models.py").write_text(
+        "class Model:\n    class DoesNotExist(Exception): pass\nMissing = Model.DoesNotExist\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "import models\ntry: raise models.Model.DoesNotExist()\nexcept models.Missing: pass\n",
+        encoding="utf-8",
+    )
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    first = session.wait_for_stopped(timeout=15)
+    with pytest.raises(ValueError, match="module-level alias"):
+        session.set_exception_breakpoints([], {"models.Model.DoesNotExist": "always"})
+    session.set_exception_breakpoints([], {"models.Missing": "always"})
+    session.continue_execution(first["thread_id"])
+    stop = session.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["line"]) == ("exception", 2)
+
+
 def test_invalid_exception_types_preserve_the_pause_and_previous_selection(manager, tmp_path) -> None:
     package = tmp_path / "pkg"
     package.mkdir()
