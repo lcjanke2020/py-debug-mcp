@@ -289,6 +289,10 @@ To stop saving edits in a live session, call
 filters and saved copy intact. Deselect before setting breakpoints outside
 the project or to continue locally after deleting the selected name.
 
+Save without the `raised` exception filter to avoid repeated stops in
+Python startup code. At the first program breakpoint, deselect the
+configuration before enabling `raised` so the saved copy stays unchanged.
+
 If the project directory changed or its identity is uncertain, call
 `get_breakpoint_config(cwd, name)`. Inspect `data.files` and
 `data.exception_filters` without running them. When
