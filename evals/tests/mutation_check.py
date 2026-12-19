@@ -47,7 +47,7 @@ MUTATIONS = [
     (
         "an attribute is read from any entry of that name",
         E,
-        "        for owner in owners:\n            references = _references_of(stop, references, owner)\n",
+        '        for depth, owner in enumerate(owners, start=1):\n            references = _references_of(stop, references, owner) | _evaluated_references(stop, ".".join(owners[:depth]))\n',
         "",
     ),
     (
