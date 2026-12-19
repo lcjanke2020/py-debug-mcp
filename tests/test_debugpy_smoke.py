@@ -597,6 +597,20 @@ def test_evaluation_makes_an_indexed_path_read_only(manager, tmp_path) -> None:
     assert session.evaluate("(original[0][0][0], original[1][0][0])", frame) == "(99, 2)"
 
 
+def test_children_of_an_evaluated_value_omit_the_expression(manager, tmp_path) -> None:
+    (tmp_path / "app.py").write_text("items = [[1, 2], [3, 4]]\nprint(items)\n", encoding="utf-8")
+    session = manager.create_session(script="app.py", cwd=str(tmp_path), breakpoint_lines=[2], python_executable=sys.executable)
+    frame = session.wait_for_stopped(timeout=15)["frame_id"]
+    popped = session.evaluate_expression("items.pop()", frame)["variables_reference"]
+    # debugpy names the first entry items.pop()[0]. Evaluating that would pop again.
+    assert not any("evaluateName" in entry for entry in session.get_variables(popped)["body"]["variables"])
+    listed = {entry["name"]: entry for entry in session.get_variables(frame)["body"]["variables"]}
+    assert listed["items"]["evaluateName"] == "items"
+    entries = session.get_variables(listed["items"]["variablesReference"])["body"]["variables"]
+    assert next(entry for entry in entries if entry["name"] == "0")["evaluateName"] == "items[0]"
+    assert session.evaluate("len(items)", frame) == "1"
+
+
 def _step_and_leave_the_stop_uncollected(session: DebugSession, thread_id: int) -> None:
     session.step_over(thread_id)
     # The step has finished, but no tool has read the new stop or its frames.

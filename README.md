@@ -359,7 +359,7 @@ if ref > 0:
 
 `data.result` is the display string, including `<error: ...>` on evaluation failure. The debugger can omit `data.type` or `data.variables_reference`. Zero means there are no children. To go deeper, pass a child's positive `variablesReference` to `get_variables`.
 
-debugpy can include groups and `len()` alongside the numbered entries. Use references while the same thread is paused. Get fresh ones after a resume, step or jump. Expressions can change the program even if they fail.
+Entries under an evaluation result omit `evaluateName`. debugpy builds that name from the expression, such as `items.pop()[0]`, so evaluating it would remove the other list. debugpy can include groups and `len()` alongside the numbered entries. Use references while the same thread is paused. Get fresh ones after a resume, step or jump. Expressions can change the program even if they fail.
 
 ### Changing a variable
 

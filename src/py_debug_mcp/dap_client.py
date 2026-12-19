@@ -976,6 +976,11 @@ class DAPClient:
             raise RuntimeError(f"DAP variables failed: {resp}")
         if self._reference_expired(owners):
             raise RuntimeError("get_variables: variables_reference expired while reading children.")
+        if any(refs[variables_reference].read_only for refs in owners.values()):
+            # debugpy builds these names from the evaluated expression.
+            # A client that evaluates one would run the expression again.
+            for variable in resp["body"]["variables"]:
+                variable.pop("evaluateName", None)
         for refs in owners.values():
             parent = refs[variables_reference]
             # Unlike evaluate, listing children replaces debugpy's assignment

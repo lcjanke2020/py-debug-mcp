@@ -571,6 +571,13 @@ class TestEvaluationReferences:
         client.variables(12)
         assert client.set_variable(13, "0", "9")["body"]["value"] == "9"
 
+    def test_children_of_an_evaluated_value_omit_the_expression(self, evaluated) -> None:
+        client, peer = evaluated
+        child = {"name": "0", "value": "3", "evaluateName": "items.pop()[0]", "variablesReference": 0}
+        peer.sendall(_reply(4, variables=[dict(child)]) + _reply(5, variables=[dict(child, evaluateName="items")]))
+        assert client.variables(22)["body"]["variables"] == [{"name": "0", "value": "3", "variablesReference": 0}]
+        assert client.variables(21)["body"]["variables"][0]["evaluateName"] == "items"
+
     def test_a_variable_that_holds_a_frame_keeps_the_frame_current(self, wired) -> None:
         client, peer = wired
         peer.sendall(_reply(1, stackFrames=[{"id": 11}, {"id": 12}]) + _reply(2, variables=[{"name": "caller", "variablesReference": 12}]))

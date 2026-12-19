@@ -6,7 +6,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 ## Unreleased
 
-- **Additive.** `evaluate_expression` keeps the `data.result` string and includes `data.type` and `data.variables_reference` when available. Pass a positive reference to `get_variables` to inspect children without evaluating the expression again. Zero means no children. References obtained only through evaluation are read-only. Watch results are unchanged.
+- **Additive.** `evaluate_expression` keeps the `data.result` string and includes `data.type` and `data.variables_reference` when available. Pass a positive reference to `get_variables` to inspect children without evaluating the expression again. Zero means no children. References obtained only through evaluation are read-only, and their entries omit `evaluateName`. Watch results are unchanged.
 - **Fixed.** `get_scopes` rejects expired frames and `get_variables` rejects unknown or expired references. Use a frame from the current pause or `get_stack_trace`.
 - **Additive.** `get_exception_info(session_id, thread_id)` returns the adapter's `exceptionInfo` response in `data`. Read `data.body.exceptionId`, `breakMode` and the optional description and nested details, including `details.stackTrace`. Each text field allows 32,000 characters including any truncation notice. Long tracebacks keep both ends. The thread must still be paused on an exception.
 - **Additive.** `create_session`, `add_breakpoints` and `remove_breakpoints` include `breakpoint_id` in each result when available. Match it to `hit_breakpoint_ids` from `wait_for_stopped` or paused `get_status`. Use `list_breakpoints(include_results=True)` to recover current IDs after reconnecting.
