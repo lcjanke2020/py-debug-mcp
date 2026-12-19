@@ -641,6 +641,20 @@ class TestEvaluationReferences:
         client.variables(42)
         assert client.variables(43)["body"]["variables"][0]["value"] == "3"
 
+    @pytest.mark.parametrize("first", [1, 2])
+    def test_an_assigned_value_is_recorded_for_every_owner(self, wired, first) -> None:
+        client, peer = wired
+        for tid in (1, 2):
+            listing = _reply(2 * tid, variables=[{"name": "shared", "variablesReference": 42}])
+            peer.sendall(_stopped(thread_id=tid) + _reply(2 * tid - 1, stackFrames=[{"id": 10 * tid}]) + listing)
+            client.stack_trace(tid)
+            client.variables(10 * tid)
+        peer.sendall(_reply(5, value="[5]", variablesReference=44))
+        assert client.set_variable(42, "0", "[5]")["body"]["variablesReference"] == 44
+        # Either thread can resume. The other still holds the new entry.
+        peer.sendall(_continued(thread_id=first, all_threads=False) + _reply(6, variables=[{"name": "0", "value": "5"}]))
+        assert client.variables(44)["body"]["variables"][0]["value"] == "5"
+
     def test_a_partial_resume_retires_a_value_without_a_known_thread(self, wired) -> None:
         client, peer = wired
         peer.sendall(_reply(1, result="[3]", variablesReference=12) + _reply(2, variables=[]))
