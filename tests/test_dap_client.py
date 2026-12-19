@@ -1590,7 +1590,8 @@ def test_startup_evaluation_rejected_keeps_requested_filter(wired, caplog) -> No
         send.assert_called_with("setExceptionBreakpoints", {"filters": ["raised"]})
 
 
-def test_debugpy_package_scan_restores_tracing_even_if_logging_fails(wired, monkeypatch) -> None:
+@pytest.mark.parametrize("tracing", [None, True], ids=["new-thread", "already-tracing"])
+def test_debugpy_package_scan_restores_tracing_even_if_logging_fails(wired, monkeypatch, tracing) -> None:
     client, peer = wired
     peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + _frame({"type": "event", "event": "initialized"}) + _reply(1))
     with patch.object(client, "send_request", wraps=client.send_request) as send:
@@ -1599,15 +1600,23 @@ def test_debugpy_package_scan_restores_tracing_even_if_logging_fails(wired, monk
         assert command == "evaluate"
         assert "frameId" not in arguments
 
-    calls = []
-    describe = Mock(side_effect=OSError("log failed"))
+    def trace(enabled):
+        nonlocal tracing
+        # pydevd ignores a disable if the thread has no monitoring state yet.
+        if enabled or tracing is not None:
+            tracing = enabled
+
+    def describe(header):
+        assert tracing is False
+        raise OSError("log failed")
+
     log = SimpleNamespace(describe_environment=describe)
-    monkeypatch.setitem(sys.modules, "debugpy", SimpleNamespace(__version__="1.8.22", trace_this_thread=calls.append))
+    monkeypatch.setitem(sys.modules, "debugpy", SimpleNamespace(__version__="1.8.22", trace_this_thread=trace))
     monkeypatch.setitem(sys.modules, "debugpy.server.cli", SimpleNamespace(log=log))
     exec(arguments["expression"], {})
     with pytest.raises(OSError, match="log failed"):
         log.describe_environment("Pre-launch environment:")
-    assert calls == [False, True]
+    assert tracing is True
     assert log.describe_environment is describe
 
 

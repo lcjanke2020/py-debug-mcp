@@ -7,7 +7,9 @@ It can raise and catch hundreds of exceptions before running the program.
 For a saved `raised` filter or `always` type, use a frame-less DAP evaluation
 to wrap that single log call with `debugpy.trace_this_thread`. Install the
 wrapper before enabling exception stops. The evaluation itself can otherwise
-stall during setup.
+stall during setup. Enable tracing on the launch thread just before disabling
+it for the scan. With no line breakpoints, pydevd can lack the thread state
+it needs to honor the disable request.
 
 Waiting for a program breakpoint would miss earlier exceptions and fail
 for saves with no line breakpoints. A filename filter would hide real

@@ -80,6 +80,9 @@ def _quiet_debugpy_startup(modules):
         log.describe_environment = describe
         if header != "Pre-launch environment:":
             return describe(header)
+        # With no line breakpoints this thread may lack monitoring state.
+        # pydevd's sys.monitoring backend ignores a disable until it exists.
+        trace(True)
         trace(False)
         try:
             return describe(header)

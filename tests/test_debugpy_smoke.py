@@ -1169,12 +1169,13 @@ def test_restore_raised_skips_debugger_metadata_scan(manager, tmp_path, isolated
     assert (stop["reason"], stop["exception_text"], stop["exception_description"]) == ("exception", "FileNotFoundError", "from app")
 
 
-def test_restore_always_catches_first_line_without_line_breakpoints(manager, tmp_path, isolated_state) -> None:
+@pytest.mark.parametrize("target", [{"script": "app.py"}, {"module": "app", "primary_file": "app.py"}])
+def test_restore_always_catches_first_line_without_line_breakpoints(manager, tmp_path, isolated_state, target) -> None:
     project = tmp_path / "project"
     project.mkdir()
     script = project / "app.py"
     script.write_text("try: raise FileNotFoundError('from app')\nexcept FileNotFoundError: pass\n", encoding="utf-8")
-    launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
+    launch = {**target, "cwd": str(project), "python_executable": sys.executable}
     session = manager.create_session(**launch, breakpoint_lines=[1])
     assert session.wait_for_stopped(timeout=15)["line"] == 1
     session.remove_breakpoints([1])
