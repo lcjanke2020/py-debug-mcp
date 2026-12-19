@@ -360,6 +360,8 @@ if ref > 0:
 
 `data.result` is the display string, including `<error: ...>` on evaluation failure. The debugger can omit `data.type` or `data.variables_reference`. Zero means there are no children. To go deeper, pass a child's positive `variablesReference` to `get_variables`.
 
+If the client reports `Error serializing to JSON`, the expression may already have run. Check for side effects before retrying. If a watch caused this error during `wait_for_stopped`, use `get_status` to recover the pause. A second wait can time out because the first call already collected the stop.
+
 Entries under an evaluation result omit `evaluateName`, unless the object is already known by a variable name from Locals or Globals. debugpy otherwise builds that name from the expression, such as `items.pop()[0]`, so evaluating it would remove the other list. debugpy can include groups and `len()` alongside the numbered entries. Use references while the same thread is paused. Get fresh ones after a resume, step or jump. Expressions can change the program even if they fail.
 
 ### Changing a variable
