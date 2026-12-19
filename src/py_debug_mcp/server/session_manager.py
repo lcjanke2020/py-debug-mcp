@@ -23,7 +23,7 @@ from py_debug_mcp.launch_config import LaunchConfig, resolve_launch_path
 from py_debug_mcp.launch_environment import LaunchEnvironment, LaunchProcess, cleanup_after_error, merge_environment
 from py_debug_mcp.page_inspector import PageInspector
 from py_debug_mcp.process_output import OutputTail, start_pipe_drain
-from py_debug_mcp.server.breakpoint_store import BreakpointConfig, validate_function_names
+from py_debug_mcp.server.breakpoint_store import BreakpointConfig, check_saved_exception_types, validate_function_names
 from py_debug_mcp.server.project_identity import directory_id
 
 
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Literal
 
+    from py_debug_mcp.dap_client import ExceptionTypes
     from py_debug_mcp.server.project_identity import DirectoryIdentity
 
 logger = logging.getLogger(__name__)
@@ -282,6 +283,7 @@ class DebugSession:
         # Per-file, per-line breakpoint options (condition, hitCondition, logMessage)
         self._options_by_file: dict[str, dict[int, dict[str, str]]] = {}
         self._exception_filters: list[str] | None = None
+        self._exception_types: ExceptionTypes = {}
         self._selection: BreakpointConfig | None = None
         if breakpoint_confirmation is not None and breakpoint_config is None:
             raise ValueError("breakpoint_confirmation requires a breakpoint_config")
@@ -298,6 +300,7 @@ class DebugSession:
             self._breakpoints_by_file = saved.lines
             self._options_by_file = saved.options
             self._exception_filters = saved.exception_filters
+            self._exception_types = saved.exception_types
             self._function_names = saved.function_names
         else:
             self._breakpoints_by_file[self._breakpoint_file(None)] = list(breakpoint_lines)
@@ -442,7 +445,7 @@ class DebugSession:
             self._replace_functions(self._function_names)
         self._startup_function_results = self._function_results
         if self._exception_filters is not None:
-            dap.set_exception_breakpoints(self._exception_filters)
+            dap.set_exception_breakpoints(self._exception_filters, self._exception_types)
         self._check_restore_paths()
         self._check_shutdown()
         dap.configuration_done()
@@ -806,6 +809,7 @@ class DebugSession:
             self._options_by_file,
             self._exception_filters,
             function_names=self._function_names,
+            exception_types=self._exception_types,
         )
 
     def deselect_breakpoint_config(self) -> None:
@@ -961,12 +965,15 @@ class DebugSession:
             raise RuntimeError(_exception_text(str(exc))) from exc
         return _format_exception_info(response)
 
-    def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
-        """Set exception breakpoint filters (e.g. 'raised', 'uncaught')."""
+    def set_exception_breakpoints(self, filters: list[str], exception_types: ExceptionTypes | None = None) -> dict[str, Any]:
+        """Save only the last selection accepted by the debugger."""
         dap = self._require_dap()
         with self._dap_lock:
-            response = dap.set_exception_breakpoints(filters)
+            if self._selection is not None and exception_types:
+                check_saved_exception_types(exception_types)
+            response = dap.set_exception_breakpoints(filters, exception_types)
             self._exception_filters = list(filters)
+            self._exception_types = dict(exception_types or {})
             self._save_changes()
             return response
 

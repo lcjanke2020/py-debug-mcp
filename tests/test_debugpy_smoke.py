@@ -1251,3 +1251,44 @@ def test_step_into_the_second_call(manager, tmp_path) -> None:
     assert (stepped["reason"], stepped["function"]) == ("step", "second")
     with pytest.raises(RuntimeError, match="expired target_id"):
         session.step_in(thread, second)
+
+
+def test_exception_types_select_change_clear_and_restore(manager, tmp_path, isolated_state) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text(
+        "class SelectedError(Exception): pass\n"
+        "n = 1\n"
+        "try: raise ValueError('ignored')\n"
+        "except ValueError: pass\n"
+        "try: raise KeyError('first')\n"
+        "except KeyError: pass\n"
+        "try: raise SelectedError('second')\n"
+        "except SelectedError: pass\n"
+        "try: raise SelectedError('ignored too')\n"
+        "except SelectedError: pass\n"
+        "print(n)\n",
+        encoding="utf-8",
+    )
+    launch = {"script": "app.py", "cwd": str(project), "python_executable": sys.executable}
+    session = manager.create_session(**launch, breakpoint_lines=[2, 11])
+    thread = session.wait_for_stopped(timeout=15)["thread_id"]
+    session.set_exception_breakpoints([], {"KeyError": "always"})
+    session.remove_breakpoints([2])
+    session.save_breakpoint_config("errors")
+    session.deselect_breakpoint_config()
+    session.continue_execution(thread)
+    stop = session.wait_for_stopped(timeout=15)
+    assert (stop["line"], stop["exception_text"]) == (5, "KeyError")
+    session.set_exception_breakpoints([], {"__main__.SelectedError": "always"})
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 7
+    session.set_exception_breakpoints([])
+    session.continue_execution(thread)
+    assert session.wait_for_stopped(timeout=15)["line"] == 11
+
+    review = BreakpointConfig(str(project), "errors").inspect()
+    assert review["exception_types"] == {"KeyError": "always"}
+    restored = manager.create_session(**launch, breakpoint_lines=[], breakpoint_config="errors", breakpoint_confirmation=review["confirmation"])
+    stop = restored.wait_for_stopped(timeout=15)
+    assert (stop["line"], stop["exception_text"]) == (5, "KeyError")

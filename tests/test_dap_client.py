@@ -1560,3 +1560,47 @@ class TestStepInTargets:
             peer.sendall(_reply(2))
             client.step_in(1)
             send.assert_called_once_with("stepIn", {"threadId": 1})
+
+
+def test_typed_exception_options_replace_general_filters(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1, supportsExceptionOptions=True) + _reply(2) + _reply(3) + _reply(4))
+    client.initialize()
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        client.set_exception_breakpoints([], {"KeyError": "always", "myapp.BadInput": "unhandled", "OSError": "userUnhandled"})
+        send.assert_called_once_with(
+            "setExceptionBreakpoints",
+            {
+                "filters": [],
+                "exceptionOptions": [
+                    {"path": [{"names": ["Python Exceptions"]}, {"names": ["KeyError"]}], "breakMode": "always"},
+                    {"path": [{"names": ["Python Exceptions"]}, {"names": ["myapp.BadInput"]}], "breakMode": "unhandled"},
+                    {"path": [{"names": ["Python Exceptions"]}, {"names": ["OSError"]}], "breakMode": "userUnhandled"},
+                ],
+            },
+        )
+        client.set_exception_breakpoints(["raised"])
+        assert send.call_args.args == ("setExceptionBreakpoints", {"filters": ["raised"]})
+        client.set_exception_breakpoints([])
+        assert send.call_args.args == ("setExceptionBreakpoints", {"filters": []})
+
+
+def test_missing_exception_options_never_broadens_a_selection(wired) -> None:
+    client, peer = wired
+    peer.sendall(_reply(1) + _reply(2))
+    client.initialize()
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        with pytest.raises(RuntimeError, match="does not support exceptionOptions"):
+            client.set_exception_breakpoints([], {"KeyError": "always"})
+        with pytest.raises(ValueError, match="filters="):
+            client.set_exception_breakpoints(["raised"], {"KeyError": "always"})
+        send.assert_not_called()
+        client.set_exception_breakpoints(["uncaught"])
+        send.assert_called_once_with("setExceptionBreakpoints", {"filters": ["uncaught"]})
+
+
+@pytest.mark.parametrize("name", ["KeyError()", "unknown", "object", "builtins.str", "pkg..Error", "pkg.class.Error", "pkg.Error or KeyError", ""])
+def test_invalid_exception_names_never_reach_debugpy(wired, name) -> None:
+    client, _ = wired
+    with patch.object(client, "send_request", side_effect=AssertionError), pytest.raises(ValueError, match="exception"):
+        client.set_exception_breakpoints([], {name: "always"})

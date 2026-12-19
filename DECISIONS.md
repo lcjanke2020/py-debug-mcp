@@ -1,5 +1,18 @@
 # Design decisions
 
+## 2026-12-19 · Save built-in exception types and select application types live
+
+debugpy 1.8.22 accepted a project exception before launch but missed
+the raise. Restoring a type from `__main__` could even disconnect the
+adapter. Apply saved built-ins before execution and reject an application
+type while a save is selected. Callers must select application classes
+again after their definitions run. This keeps a saved configuration from
+claiming to restore a breakpoint that can silently disappear.
+
+A type selection replaces the general filters. Reject two nonempty
+selections because debugpy silently ignores general filters as soon as
+it receives exception options.
+
 ## 2026-12-19 · Keep only the latest step targets for each paused thread
 
 debugpy numbers targets from zero and replaces its choices on every

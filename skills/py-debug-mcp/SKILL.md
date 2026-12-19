@@ -293,9 +293,16 @@ Save without the `raised` exception filter to avoid repeated stops in
 Python startup code. At the first program breakpoint, deselect the
 configuration before enabling `raised` so the saved copy stays unchanged.
 
+To catch just one type, use `set_exception_breakpoints(session_id,
+filters=[], exception_types={"KeyError": "always"})`. Other modes are
+`unhandled` and `userUnhandled`. Each request replaces the selection.
+Use `filters=[]` alone to clear it. Only built-ins can be saved. Deselect
+before using a name such as `myapp.BadInput` and pause after the class
+is defined. debugpy can import modules in the program.
+
 If the project directory changed or its identity is uncertain, call
-`get_breakpoint_config(cwd, name)`. Inspect `data.files`, `data.function_names` and
-`data.exception_filters` without running them. When
+`get_breakpoint_config(cwd, name)`. Inspect `data.files`, `data.function_names`,
+`data.exception_filters` and `data.exception_types` without running them. When
 `data.confirmation_required` is true, show the user the project and
 saved requests and ask for approval. Only after approval, retry the
 launch with `breakpoint_confirmation=data.confirmation`. Never supply

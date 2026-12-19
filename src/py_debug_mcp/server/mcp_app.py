@@ -22,6 +22,7 @@ from typing import Annotated, Any, TYPE_CHECKING
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field, StrictInt, WrapValidator
 
+from py_debug_mcp.dap_client import ExceptionTypes  # noqa: TC001 — FastMCP resolves the schema at runtime
 from py_debug_mcp.server import DEFAULT_PORT
 from py_debug_mcp.server import service
 from py_debug_mcp.server.session_manager import SessionManager
@@ -538,8 +539,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
 
         Requires an explicit project cwd at launch and source files inside it.
         Saves requested lines, conditions, hit conditions, log messages, function names and
-        exception filters. Further breakpoint edits update this name. An
-        existing name is never overwritten. To restore on a new run, use
+        exception filters or built-in type selections. Further breakpoint edits
+        update this name. An existing name is never overwritten. To restore on a new run, use
         create_session with the same cwd, breakpoint_config=name and
         breakpoint_lines=[].
         """
@@ -565,8 +566,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
 
         data.files maps relative paths to requested lines and options.
         data.function_names lists saved function breakpoints.
-        data.exception_filters holds the saved filters. If confirmation_required
-        is true, review the project and expressions with the user before
+        data.exception_filters and data.exception_types show the exception selection.
+        If confirmation_required is true, review the project and saved requests with the user before
         passing data.confirmation as breakpoint_confirmation to create_session.
         A changed save or directory can invalidate the confirmation.
         """
@@ -731,6 +732,7 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
     async def set_exception_breakpoints(
         session_id: str,
         filters: list[str],
+        exception_types: ExceptionTypes | None = None,
     ) -> dict[str, Any]:
         """Set exception breakpoint filters for an active debug session.
 
@@ -742,12 +744,19 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         - "uncaught": Break only on uncaught exceptions
         - "userUnhandled": Break on exceptions unhandled in user code
 
-        Pass an empty list to clear all exception breakpoints.
+        Alternatively, pass filters=[] and exception_types={"KeyError": "always"}.
+        Use built-in exception names or importable module.Class names. debugpy
+        can import modules in the target. Only built-ins can be saved.
+        Deselect a saved config before setting application exceptions,
+        and wait until their module has loaded. Modes are always (even if caught),
+        unhandled (uncaught) and userUnhandled (unhandled by user code).
+        Each call replaces the whole selection. Pass filters=[] alone to clear it.
         """
         return await service.set_exception_breakpoints(
             manager=mgr,
             session_id=session_id,
             filters=filters,
+            exception_types=exception_types,
         )
 
     # -----------------------------------------------------------------

@@ -253,7 +253,7 @@ remove_breakpoints(session_id=session, lines=[2])
 terminate_session(session_id=session)
 ```
 
-On the next run, even after restarting the service, use the same project working directory. Select the name explicitly and pass an empty list for the initial lines. The server restores all files, function names and exception filters before allowing the program to run.
+On the next run, even after restarting the service, use the same project working directory. Select the name explicitly and pass an empty list for the initial lines. The server restores all files, function names and exception settings before allowing the program to run.
 
 ```python
 project = "/path/to/example"
@@ -265,7 +265,7 @@ terminate_session(session_id=session)
 delete_breakpoint_config(cwd=project, name="hello")
 ```
 
-- **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages, function names and exception filters. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
+- **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages, function names and exception settings. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
 - **Startup exceptions.** Restoring `raised` can stop repeatedly in Python startup code before the first line of your program. Save without `raised`. At your first program breakpoint, call `deselect_breakpoint_config(session_id=session)` before enabling `raised` with `set_exception_breakpoints`. This keeps the filter out of the saved copy.
 - **Changed files.** Check `created["data"]["results"]` for each requested line. A missing source file may be unverified and a line may move to nearby code. The saved request stays at the original line until you edit it.
 - **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths before launch and again during debugger setup. Only use wrappers that see the same project at the same paths. The server checks the directory's filesystem identifier on Linux or its creation time and file ID where available on macOS and Windows. These checks cannot distinguish changes made within the same directory, such as switching branches.
@@ -280,7 +280,7 @@ If you replace the project directory or the server cannot identify it reliably, 
 
 ```python
 saved = get_breakpoint_config(cwd=project, name="hello")["data"]
-print(saved["files"], saved["function_names"], saved["exception_filters"], saved["confirmation_required"])
+print(saved["files"], saved["function_names"], saved["exception_filters"], saved["exception_types"], saved["confirmation_required"])
 ```
 
 Review the relative paths, lines and expressions against the current project. Only if you approve them for this run, retry the launch with `breakpoint_confirmation=saved["confirmation"]` in addition to `breakpoint_config="hello"` and `breakpoint_lines=[]`. A changed save invalidates the confirmation. Never retry automatically. Confirmation leaves all source path checks in place. The first saved edit records the current directory identity. If the filesystem supplies no stable identity, each restore needs confirmation.
@@ -324,6 +324,21 @@ stop = wait_for_stopped(session_id=session)["data"]
 The list can be empty or include calls on later lines. Each entry keeps the adapter's `id`, `label` and any source range. Use the top frame. When you list an older frame, debugpy can accept the target and stop on the return to that frame.
 
 Use only the latest list for the thread at this pause. A new lookup can reuse the same numbers, starting at zero. Refresh after any movement. If the adapter lacks support or rejects a target, the server reports an error. Check `get_status` before retrying. Omit `target_id` for ordinary stepping.
+
+### Break on a Python exception type
+
+At a program breakpoint, select the exceptions you want to inspect. For example, to skip a caught `ValueError` and stop on a caught `KeyError`, use the first call below.
+
+```python
+set_exception_breakpoints(session_id=session, filters=[], exception_types={"KeyError": "always"})
+# Later, replace that selection with just uncaught OS errors.
+set_exception_breakpoints(session_id=session, filters=[], exception_types={"OSError": "unhandled"})
+set_exception_breakpoints(session_id=session, filters=[])  # clear all exception stops
+```
+
+Map each exception class to `always` (even if caught), `unhandled` (uncaught), or `userUnhandled` (unhandled in user code). A base class can also match subclasses. Pass `filters=[]` with a type selection. Each request replaces the whole selection. A general filter such as `filters=["uncaught"]` works as before and removes all type selections. Mixing nonempty filters and types or requesting types without adapter support fails before the change.
+
+Use built-in names such as `KeyError` or `builtins.KeyError` for saved configurations. As with `raised`, an `always` selection can catch exceptions in startup code. In a live session, you can also use a qualified name such as `myapp.errors.BadInput` or `__main__.BadInput`. First deselect any saved configuration and pause after the class has been defined. Use the class's actual module. debugpy can import modules in your program and may accept a name it cannot resolve. Only use trusted, known classes. Clear application types before saving.
 
 ### Inspecting an exception
 

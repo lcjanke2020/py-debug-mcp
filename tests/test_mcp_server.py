@@ -1204,3 +1204,17 @@ async def test_targeted_step_tools(mock_manager, mock_session) -> None:
         result = await client.call_tool("step_in", {**args, "target_id": 0})
         assert _parse_tool_result(result) == {"ok": True}
         mock_session.step_in.assert_called_once_with(1, 0)
+
+
+@pytest.mark.asyncio
+async def test_exception_type_modes(mock_manager, mock_session) -> None:
+    mock_manager.get_session.return_value = mock_session
+    mock_session.set_exception_breakpoints.return_value = {"success": True}
+    args = {"session_id": "abc123", "filters": []}
+    async with create_connected_server_and_client_session(create_mcp_server(manager=mock_manager)) as client:
+        for mode in ("raised", "uncaught", "sometimes"):
+            assert (await client.call_tool("set_exception_breakpoints", {**args, "exception_types": {"KeyError": mode}})).isError
+        selected = {"KeyError": "always", "ValueError": "unhandled"}
+        result = await client.call_tool("set_exception_breakpoints", {**args, "exception_types": selected})
+        assert _parse_tool_result(result) == {"ok": True, "data": {"success": True}}
+        mock_session.set_exception_breakpoints.assert_called_once_with([], selected)

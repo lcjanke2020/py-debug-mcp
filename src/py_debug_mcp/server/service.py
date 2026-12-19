@@ -16,6 +16,7 @@ from typing import Any, TYPE_CHECKING
 from py_debug_mcp.server import breakpoint_store
 
 if TYPE_CHECKING:
+    from py_debug_mcp.dap_client import ExceptionTypes
     from py_debug_mcp.server.session_manager import DebugSession, SessionManager
 
 logger = logging.getLogger(__name__)
@@ -390,10 +391,11 @@ async def set_exception_breakpoints(
     manager: SessionManager,
     session_id: str,
     filters: list[str],
+    exception_types: ExceptionTypes | None = None,
 ) -> dict[str, Any]:
-    """Set exception breakpoint filters (e.g. 'raised', 'uncaught')."""
+    """Replace the filters or class-specific break modes."""
     session = _require_session(manager, session_id)
-    result = await asyncio.to_thread(session.set_exception_breakpoints, filters)
+    result = await asyncio.to_thread(session.set_exception_breakpoints, filters, exception_types)
     return {"ok": True, "data": result}
 
 

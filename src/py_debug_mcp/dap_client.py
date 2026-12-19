@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import keyword
 import logging
@@ -10,7 +11,7 @@ import threading
 import time
 from collections import deque
 from contextlib import suppress
-from typing import Any, NamedTuple, TYPE_CHECKING
+from typing import Any, Literal, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -95,6 +96,23 @@ class _VariableReference(NamedTuple):
 
 
 type _References = dict[int, _VariableReference]
+type ExceptionTypes = dict[str, Literal["always", "unhandled", "userUnhandled"]]
+
+
+def validate_exception_types(filters: list[str] | None, exception_types: ExceptionTypes) -> None:
+    if exception_types and filters != []:
+        raise ValueError("Use filters=[] with exception_types. debugpy ignores general filters when exception options are present.")
+    for name, mode in exception_types.items():
+        # debugpy evaluates the name, then tries an import. Never forward
+        # an expression, or import a target module into the server.
+        if any(not part.isidentifier() or keyword.iskeyword(part) for part in name.split(".")):
+            raise ValueError(f"Expected an exception class name such as KeyError or myapp.errors.BadInput, got {name!r}.")
+        if "." not in name or name.startswith("builtins."):
+            cls = vars(builtins).get(name.removeprefix("builtins."))
+            if not isinstance(cls, type) or not issubclass(cls, BaseException):
+                raise ValueError(f"{name!r} is not a built-in exception. Qualify application exceptions with their module.")
+        if mode not in ("always", "unhandled", "userUnhandled"):
+            raise ValueError(f"Unknown break mode for {name!r}: {mode!r}")
 
 
 class DAPClient:
@@ -702,16 +720,17 @@ class DAPClient:
             raise RuntimeError(f"The adapter returned incomplete exceptionInfo for thread {thread_id}.")
         return resp
 
-    def set_exception_breakpoints(self, filters: list[str]) -> dict[str, Any]:
-        """Set exception breakpoints.
-
-        Common filters for debugpy: ``"raised"`` (break on all raised exceptions),
-        ``"uncaught"`` (break only on uncaught exceptions), ``"userUnhandled"``.
-        """
-        seq = self.send_request(
-            "setExceptionBreakpoints",
-            {"filters": filters},
-        )
+    def set_exception_breakpoints(self, filters: list[str], exception_types: ExceptionTypes | None = None) -> dict[str, Any]:
+        """Replace all exception breakpoints using one of debugpy's two forms."""
+        arguments: dict[str, Any] = {"filters": filters}
+        if exception_types:
+            validate_exception_types(filters, exception_types)
+            self._require_support("supportsExceptionOptions", "exceptionOptions")
+            arguments["exceptionOptions"] = [
+                {"path": [{"names": ["Python Exceptions"]}, {"names": [name]}], "breakMode": mode}
+                for name, mode in exception_types.items()
+            ]
+        seq = self.send_request("setExceptionBreakpoints", arguments)
         resp = self.wait_for_response(seq)
         if not resp.get("success"):
             raise RuntimeError(f"DAP setExceptionBreakpoints failed: {resp}")

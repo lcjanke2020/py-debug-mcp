@@ -8,11 +8,12 @@ import sys
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Any, Literal, NamedTuple, TYPE_CHECKING
+from typing import Annotated, Any, Literal, NamedTuple, Self, TYPE_CHECKING
 from uuid import uuid4
 
-from pydantic import AfterValidator, BaseModel, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, Field, model_validator, ValidationError
 
+from py_debug_mcp.dap_client import ExceptionTypes, validate_exception_types
 from py_debug_mcp.server.project_identity import directory_id
 
 if TYPE_CHECKING:
@@ -30,11 +31,22 @@ def validate_function_names(names: list[str]) -> list[str]:
     return names
 
 
+def check_saved_exception_types(exception_types: ExceptionTypes) -> None:
+    # At configurationDone the target's imports and even its sys.path
+    # may not exist yet. debugpy can silently drop unresolved names.
+    if any("." in name.removeprefix("builtins.") for name in exception_types):
+        raise ValueError(
+            "Only built-in exception types can be restored before startup. "
+            "Clear application exceptions before saving, or call deselect_breakpoint_config before setting them.",
+        )
+
+
 class LoadedBreakpoints(NamedTuple):
     lines: RequestedLines
     options: BreakpointOptions
     exception_filters: list[str] | None
     function_names: list[str]
+    exception_types: ExceptionTypes
 
 
 class _Settings(BaseModel, extra="forbid"):
@@ -45,6 +57,13 @@ class _Settings(BaseModel, extra="forbid"):
     files: dict[str, dict[int, dict[Literal["condition", "hitCondition", "logMessage"], str]]]
     exception_filters: list[str] | None
     function_names: Annotated[list[str], AfterValidator(validate_function_names)] = Field(default_factory=list)
+    exception_types: ExceptionTypes = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_exceptions(self) -> Self:
+        validate_exception_types(self.exception_filters, self.exception_types)
+        check_saved_exception_types(self.exception_types)
+        return self
 
 
 def _state_directory() -> Path:
@@ -215,7 +234,7 @@ class BreakpointConfig:
             lines[file] = list(requests)
             options[file] = {line: dict[str, str](opts.items()) for line, opts in requests.items() if opts}
         self._revision = revision
-        return LoadedBreakpoints(lines, options, settings.exception_filters, settings.function_names)
+        return LoadedBreakpoints(lines, options, settings.exception_filters, settings.function_names, settings.exception_types)
 
     def save(
         self,
@@ -224,6 +243,7 @@ class BreakpointConfig:
         exception_filters: list[str] | None,
         *,
         function_names: list[str] | None = None,
+        exception_types: ExceptionTypes | None = None,
     ) -> None:
         self.check_paths(lines)
         files = {}
@@ -239,6 +259,7 @@ class BreakpointConfig:
             files=files,
             exception_filters=exception_filters,
             function_names=function_names or [],
+            exception_types=exception_types or {},
         ).model_dump_json(exclude_defaults=True)
         revision = uuid4().hex
         key = (str(self.project), self.name)
