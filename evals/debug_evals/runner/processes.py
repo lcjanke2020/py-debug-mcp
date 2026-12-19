@@ -45,11 +45,11 @@ class Leftover:
 def _read[T](read: Callable[[], T]) -> T:
     """Read the environment or the command of a process that may exit during the read.
 
-    psutil 7.2.2 on macOS can then raise `SystemError`, which is no
-    `psutil.Error`.  A second read says that the process has gone, or
-    reads one that is still there.  Leaving the process out after the
-    first error could hide a leftover.  A psutil release with
-    https://github.com/giampaolo/psutil/pull/2854 will not need this.
+    On macOS, psutil 7.2.2 can raise `SystemError` during exit. Retry
+    once so psutil can report `NoSuchProcess` or return the value.
+    Let a second `SystemError` propagate so a broken scan cannot look
+    like a clean one. Remove the retry once all supported versions
+    include https://github.com/giampaolo/psutil/pull/2854.
     """
     try:
         return read()

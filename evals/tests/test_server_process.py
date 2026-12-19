@@ -146,6 +146,12 @@ class TestProcessCheck:
         no_command.name = failing_once(psutil.NoSuchProcess(1))
         assert kill_leftovers([no_command]) == []
 
+    def test_a_second_read_failure_is_not_an_empty_scan(self, monkeypatch):
+        process = Mock(environ=failing_once(SystemError("second failure")))
+        monkeypatch.setattr(psutil, "process_iter", lambda: [process])
+        with pytest.raises(SystemError, match="second failure"):
+            marked_processes("run/", prefix=True)
+
     def test_a_process_that_is_still_there_after_a_failed_read_is_found_and_killed(self, monkeypatch):
         marker = new_marker()
         sleeper = subprocess.Popen([sys.executable, "-c", SLEEPER], env={**os.environ, MARKER_VARIABLE: marker}, start_new_session=True)
