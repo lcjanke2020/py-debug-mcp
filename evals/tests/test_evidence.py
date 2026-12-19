@@ -211,6 +211,51 @@ class TestAttribute:
             trace.variables(ORDER, {"quantity": "3", "unit_price": "250"})
             assert self.RULE.observed(250, timeline_of(trace)) == listed_again
 
+    def test_from_the_variables_of_the_owner_that_an_evaluation_gave(self):
+        """`evaluate_expression("order")` names the object in `data.variables_reference`, with no scope listed."""
+        trace = paused()
+        trace.evaluate("order", "Order(...)", reference=ORDER)
+        trace.variables(ORDER, {"quantity": "3", "unit_price": "250"})
+        assert self.RULE.observed(250, timeline_of(trace))
+
+    @pytest.mark.parametrize("expression", ["other", "order or other", "(order, other)", "[order][0]", "order.copy()", "order.unit_price", "order +"])
+    def test_the_reference_of_another_expression_than_the_owner(self, expression):
+        trace = paused()
+        trace.evaluate(expression, "Order(...)", reference=ORDER)
+        trace.variables(ORDER, {"quantity": "3", "unit_price": "250"})
+        assert not self.RULE.observed(250, timeline_of(trace))
+
+    @pytest.mark.parametrize("reference", [None, 0, -1, True, "40"])
+    def test_an_evaluation_of_the_owner_that_names_no_object(self, reference):
+        trace = paused()
+        data = {"result": "Order(...)"} if reference is None else {"result": "Order(...)", "variables_reference": reference}
+        trace.calls.append(ToolCall("evaluate_expression", {"session_id": trace.session, "frame_id": FRAME, "expression": "order"}, {"ok": True, "data": data}))
+        trace.variables(ORDER, {"quantity": "3", "unit_price": "250"})
+        assert not self.RULE.observed(250, timeline_of(trace))
+
+    def test_the_owner_evaluated_in_another_frame_or_at_an_earlier_stop(self):
+        caller = paused()
+        caller.evaluate("order", "Order(...)", frame_id=OUTER_FRAME, reference=ORDER)
+        caller.variables(ORDER, {"quantity": "3", "unit_price": "250"})
+        assert not self.RULE.observed(250, timeline_of(caller))
+        for evaluated_again in (False, True):
+            trace = paused(line=LINE - 2)
+            trace.evaluate("order", "Order(...)", reference=ORDER)
+            trace.resume()
+            trace.stopped(LINE, function="inner")
+            if evaluated_again:
+                trace.evaluate("order", "Order(...)", reference=ORDER)
+            trace.variables(ORDER, {"quantity": "3", "unit_price": "250"})
+            assert self.RULE.observed(250, timeline_of(trace)) == evaluated_again
+
+    def test_the_owner_evaluated_and_then_assigned_by_the_agent(self):
+        trace = paused()
+        trace.evaluate("order", "Order(...)", reference=ORDER)
+        trace.evaluate("(order := Order(3, 250))", "Order(...)", reference=ORDER + 1)
+        trace.variables(ORDER, {"quantity": "3", "unit_price": "250"})
+        trace.variables(ORDER + 1, {"quantity": "3", "unit_price": "250"})
+        assert not self.RULE.observed(250, timeline_of(trace))
+
     def test_an_entry_of_the_attributes_name_in_the_locals_scope_itself(self):
         trace = paused()
         trace.scopes()

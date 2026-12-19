@@ -144,6 +144,59 @@ async def test_confirm_restore_for_a_replacement_project(tmp_path, isolated_stat
             await _call(client, "terminate_session", session_id=restored)
 
 
+@pytest.mark.asyncio
+async def test_expand_an_evaluated_value_after_reconnect_without_running_the_expression_again(server, tmp_path) -> None:
+    _, port = server
+    script = tmp_path / "values.py"
+    script.write_text("items = [[1, 2], [3, 4]]\nprint(items)\nprint('done')\n", encoding="utf-8")
+    async with asyncio.timeout(60), _connect(port) as first:
+        created = await _call(first, "create_session", script=str(script), breakpoint_lines=[2, 3], python_executable=sys.executable)
+        session_id = created["session_id"]
+        stop = (await _call(first, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        frame = {"session_id": session_id, "frame_id": stop["frame_id"]}
+        popped = (await _call(first, "evaluate_expression", **frame, expression="items.pop()"))["data"]
+        assert (popped["result"], popped["type"]) == ("[3, 4]", "list")
+        reference = popped["variables_reference"]
+        assert reference > 0
+
+    async with asyncio.timeout(60), _connect(port) as second:
+
+        async def children(ref: int) -> dict[str, Any]:
+            answer = await _call(second, "get_variables", session_id=session_id, variables_reference=ref)
+            return {v["name"]: v for v in answer["data"]["body"]["variables"]}
+
+        values = await children(reference)
+        assert [values[key]["value"] for key in ("0", "1")] == ["3", "4"]
+        write = await second.call_tool("set_variable", {"session_id": session_id, "variables_reference": reference, "name": "0", "value": "99"})
+        assert write.isError
+        assert "read-only" in getattr(write.content[0], "text", "")
+        assert (await children(reference))["0"]["value"] == "3"
+        count = await _call(second, "evaluate_expression", **frame, expression="len(items)")
+        assert count["data"] == {"result": "1", "type": "int", "variables_reference": 0}
+
+        remaining = await _call(second, "evaluate_expression", **frame, expression="items")
+        outer = await children(remaining["data"]["variables_reference"])
+        nested = outer["0"]["variablesReference"]
+        inner = await children(nested)
+        assert [inner[key]["value"] for key in ("0", "1")] == ["1", "2"]
+        failed = await _call(second, "evaluate_expression", **frame, expression="1 / 0")
+        assert failed["data"]["result"].startswith("<error:")
+        assert "variables_reference" not in failed["data"]
+
+        # debugpy can reuse the same number for items at the next stop.
+        # A text-only watch must not silently make that number usable again.
+        await _call(second, "add_watch", session_id=session_id, expression="items")
+        await _call(second, "continue_execution", session_id=session_id, thread_id=stop["thread_id"])
+        later = (await _call(second, "wait_for_stopped", session_id=session_id, timeout=15))["data"]
+        assert later["line"] == 3
+        assert later["watches"] == [{"expression": "items", "result": "[[1, 2]]"}]
+        for old in (reference, remaining["data"]["variables_reference"], nested):
+            stale = await second.call_tool("get_variables", {"session_id": session_id, "variables_reference": old})
+            assert stale.isError
+            assert "variables_reference" in getattr(stale.content[0], "text", "")
+        await _call(second, "terminate_session", session_id=session_id)
+
+
 async def _read_pause(client: ClientSession, session_id: str, frame_id: int) -> tuple[int, str, dict[str, Any]]:
     async def evaluate(expression: str) -> str:
         answer = await _call(client, "evaluate_expression", session_id=session_id, frame_id=frame_id, expression=expression)

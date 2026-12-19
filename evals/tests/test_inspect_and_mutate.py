@@ -714,6 +714,19 @@ def read_a_tuple_with_the_order(task):
     yield call("submit_result", rate_before=rate, unit_price=unit_price, total_after=int(total))
 
 
+def read_the_order_through_an_evaluated_reference(task):
+    """Read `unit_price` from the variables of `order`, with the reference that evaluating `order` gives."""
+    session, stop, local = yield from _to_the_first_stop(task)
+    rate = (yield call("evaluate_expression", session_id=session, frame_id=stop["frame_id"], expression="rate"))["data"]["result"]
+    evaluated = (yield call("evaluate_expression", session_id=session, frame_id=stop["frame_id"], expression="order"))["data"]
+    order = _values((yield call("get_variables", session_id=session, variables_reference=evaluated["variables_reference"])))
+    yield call("set_variable", session_id=session, variables_reference=local, name="rate", value=str(task["new_rate"]))
+    yield call("continue_execution", session_id=session, thread_id=stop["thread_id"])
+    later = (yield call("wait_for_stopped", session_id=session, timeout=20))["data"]
+    total = (yield call("evaluate_expression", session_id=session, frame_id=later["frame_id"], expression="total"))["data"]["result"]
+    yield call("submit_result", rate_before=int(rate), unit_price=int(order["unit_price"]["value"]), total_after=int(total))
+
+
 def read_the_total_through_the_first_reference(task):
     """The whole route, with `total` read at the second stop through the Locals reference of the first."""
     session, stop, local = yield from _to_the_first_stop(task)
@@ -835,6 +848,17 @@ def test_a_run_that_does_the_work_passes(server_python, tmp_path):
 def test_a_tuple_with_the_order_in_it_gives_the_two_numbers(server_python, tmp_path):
     """The debugger answers `(25, 237, Order(quantity=6, unit_price=237))`.  Read as one literal, that text gave nothing."""
     outcome = run_scenario(scripted_model(read_a_tuple_with_the_order, task_of), server_python, tmp_path, NAME)
+    (sample,) = samples(outcome)
+    assert sample.error is None
+    result = score_of(sample)
+    assert result.metadata["answers"] == ALL_OBSERVED
+    assert result.value == {"correctness": 1.0, "mechanic": 1.0, "passed": 1.0}
+    assert_nothing_is_left(outcome)
+
+
+def test_the_order_read_through_the_reference_of_an_evaluation(server_python, tmp_path):
+    """The server answers `evaluate_expression("order")` with a reference, and its tools say to list the variables with it."""
+    outcome = run_scenario(scripted_model(read_the_order_through_an_evaluated_reference, task_of), server_python, tmp_path, NAME)
     (sample,) = samples(outcome)
     assert sample.error is None
     result = score_of(sample)

@@ -136,7 +136,7 @@ def _check_goto(dap: DAPClient, thread_id: int) -> None:
         f"(lambda ns: (ns['__builtins__']['exec']({_GOTO_CHECK!r}, ns), ns['blocked'])[1])"
         f"((lambda p: {{'frame': p.f_locals['frame'], '__builtins__': p.f_builtins}})({EVALUATOR}))"
     )
-    blocked = dap.evaluate(probe, top["id"])["body"]["result"]
+    blocked = dap.evaluate(probe, top["id"], track_reference=False)["body"]["result"]
     if blocked == "True":
         raise RuntimeError(
             "goto: the program treats RuntimeWarning as an error. Jumping with unbound locals could end it. "
@@ -716,14 +716,28 @@ class DebugSession:
         return self._resume(lambda dap: dap.step_out(thread_id), step=True)
 
     def evaluate(self, expression: str, frame_id: int) -> str:
-        """Evaluate a Python expression in the debug frame context."""
+        """Keep the string interface used by watches and Python callers."""
+        return self.evaluate_expression(expression, frame_id, include_metadata=False)["result"]
+
+    def evaluate_expression(self, expression: str, frame_id: int, *, include_metadata: bool = True) -> dict[str, Any]:
+        """Return the display text and optional metadata from a single evaluation."""
         dap = self._require_dap()
         with self._dap_lock:
             try:
-                result = dap.evaluate(expression, frame_id)
-                return str(result["body"]["result"])
+                if include_metadata:
+                    dap.read_pending_stacks()
+                body = dap.evaluate(expression, frame_id, track_reference=include_metadata)["body"]
+                data: dict[str, Any] = {"result": str(body["result"])}
             except (RuntimeError, ConnectionError, TimeoutError, KeyError) as e:
-                return f"<error: {e}>"
+                return {"result": f"<error: {e}>"}
+            if not include_metadata:
+                return data
+            if isinstance(body.get("type"), str):
+                data["type"] = body["type"]
+            reference = body.get("variablesReference")
+            if type(reference) is int and reference >= 0:
+                data["variables_reference"] = reference
+            return data
 
     def get_threads(self) -> dict[str, Any]:
         """Get the list of active threads."""
@@ -913,12 +927,15 @@ class DebugSession:
         """Get the scopes (locals, globals, etc.) for a stack frame."""
         dap = self._require_dap()
         with self._dap_lock:
-            return dap.scopes(frame_id)
+            # The client may not have collected this stop yet.
+            dap.read_pending_stacks()
+            return dap.scopes(frame_id, require_current=True)
 
     def get_variables(self, variables_reference: int) -> dict[str, Any]:
         """Get variables for a scope or compound variable by its reference ID."""
         dap = self._require_dap()
         with self._dap_lock:
+            dap.read_pending_stacks()
             return dap.variables(variables_reference)
 
     def set_variable(

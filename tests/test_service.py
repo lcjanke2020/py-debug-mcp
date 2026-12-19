@@ -88,7 +88,7 @@ def mock_session() -> MagicMock:
         "body": {"threads": [{"id": 1, "name": "MainThread"}]},
     }
     session.get_stack_trace.return_value = {"body": {"stackFrames": []}}
-    session.evaluate.return_value = "'result_value'"
+    session.evaluate_expression.return_value = {"result": "'result_value'", "type": "str", "variables_reference": 0}
     return session
 
 
@@ -650,7 +650,8 @@ class TestEvaluate:
         )
 
         assert result["ok"] is True
-        assert result["data"]["result"] == "'result_value'"
+        assert result["data"] == {"result": "'result_value'", "type": "str", "variables_reference": 0}
+        mock_session.evaluate_expression.assert_called_once_with("page.url", 42)
 
     @pytest.mark.asyncio
     async def test_evaluate_session_not_found(

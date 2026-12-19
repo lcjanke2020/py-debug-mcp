@@ -1,5 +1,50 @@
 # Design decisions
 
+## 2026-12-18 · Expand evaluation results through the existing variable references
+
+Return the debugger's reference as `data.variables_reference`, matching the
+`get_variables` argument. A second evaluation could repeat a side effect.
+Track the value and its children for each paused thread that holds them.
+This works across client reconnects and partial resumes. The debugger
+can reuse a number at a later stop, so callers must refresh references
+whenever the thread moves. Text-only watches
+and internal evaluations never register a number that a client could
+mistake for an earlier result.
+
+Existing clients sometimes read Locals through its previous number when
+the same frame stops again. For a known scope on a current frame, ask the
+debugger to confirm the number before allowing that read. This can cost
+one extra `scopes` request. Each thread loses its references when it moves.
+
+A client can also inspect right after a step, before it collects the new
+stop. The tools then read the stopped thread's stack once to learn which
+frames are current. Refusing until `wait_for_stopped` would break clients
+that step and read. Trusting an unknown frame would let debugpy invent
+scopes for one that has returned.
+
+`get_stack_trace` returns 20 frames. For a deeper stack the server reads
+the rest with one more request, so a frame ID kept from an earlier stop
+stays usable while its frame is live.
+
+## 2026-12-18 · Keep evaluation-only references read-only
+
+debugpy can turn an assignment into `items.pop()[0] = 99`, removing
+another list and changing the wrong object. Reject writes if any paused
+owner has only an evaluation path. debugpy keeps the path an object
+already has when an evaluation returns it. Keep the object writable only
+if that path is a variable name from Locals or Globals. An index such as
+`items[0]` names the next element after `items.pop(0)`, so that result
+becomes read-only in every paused thread until a listing gives it a new
+path. Rejecting every
+earlier path would be simpler, but a client would then list Locals again
+after each evaluation. Listing children can also replace debugpy's
+assignment path. Callers may need to list Locals again to restore a
+writable name.
+
+References listed before an evaluation keep their paths. We don't track
+which containers an expression changed or which names it rebound. Callers
+list them again before writing through their entries.
+
 ## 2026-12-18 · Which threads resumed
 
 When a `continued` event omits `allThreadsContinued`, retire stops,
