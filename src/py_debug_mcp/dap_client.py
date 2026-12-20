@@ -71,7 +71,7 @@ _QUIET_DEBUGPY_STARTUP = """\
 def _quiet_debugpy_startup(modules):
     debugpy = modules["debugpy"]
     if not debugpy.__version__.startswith("1.8."):
-        return
+        raise RuntimeError(f"Unsupported startup hook for debugpy {debugpy.__version__}")
     log = modules["debugpy.server.cli"].log
     describe = log.describe_environment
     trace = debugpy.trace_this_thread
