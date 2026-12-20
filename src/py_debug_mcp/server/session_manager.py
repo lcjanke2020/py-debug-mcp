@@ -442,6 +442,10 @@ class DebugSession:
             results = _breakpoint_results(file_path, lines, response)
             self._results_by_file[file_path] = results
             self._startup_breakpoint_results.extend(results)
+        # Install the hook once before either selection can stop the
+        # evaluation itself and stall setup before configurationDone.
+        if self._function_names or "raised" in (self._exception_filters or []) or "always" in self._exception_types.values():
+            dap.quiet_debugpy_startup()
         if self._function_names:
             self._replace_functions(self._function_names)
         self._startup_function_results = self._function_results

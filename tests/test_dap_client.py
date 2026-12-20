@@ -6,9 +6,11 @@ DAP messages to one end and the client reads them from the other.
 
 import json
 import socket
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any, TYPE_CHECKING
 from unittest.mock import Mock, patch
 
@@ -1568,6 +1570,64 @@ class TestStepInTargets:
             peer.sendall(_reply(2))
             client.step_in(1)
             send.assert_called_once_with("stepIn", {"threadId": 1})
+
+
+def test_other_adapters_receive_no_startup_evaluation(wired) -> None:
+    client, peer = wired
+    peer.sendall(_frame({"type": "event", "event": "initialized"}))
+    with patch.object(client, "send_request", side_effect=AssertionError):
+        client.quiet_debugpy_startup()
+
+
+@pytest.fixture
+def startup_expression(wired) -> str:
+    client, peer = wired
+    peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + _frame({"type": "event", "event": "initialized"}) + _reply(1))
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        client.quiet_debugpy_startup()
+    command, arguments = send.call_args.args
+    assert command == "evaluate"
+    assert "frameId" not in arguments
+    return arguments["expression"]
+
+
+def test_unsupported_debugpy_version_rejects_startup_hook(startup_expression, monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "debugpy", SimpleNamespace(__version__="1.9.0"))
+    with pytest.raises(RuntimeError, match=r"debugpy 1\.9\.0"):
+        exec(startup_expression, {})
+
+
+def test_startup_evaluation_rejected_keeps_requested_filter(wired, caplog) -> None:
+    client, peer = wired
+    peer.sendall(_frame({"type": "event", "event": "debugpyWaitingForServer"}) + _frame({"type": "event", "event": "initialized"}))
+    peer.sendall(_frame({"type": "response", "request_seq": 1, "success": False}) + _reply(2))
+    with patch.object(client, "send_request", wraps=client.send_request) as send:
+        client.quiet_debugpy_startup()
+        assert "Could not disable tracing for debugpy's package scan" in caplog.text
+        client.set_exception_breakpoints(["raised"])
+        send.assert_called_with("setExceptionBreakpoints", {"filters": ["raised"]})
+
+
+@pytest.mark.parametrize("tracing", [None, True], ids=["new-thread", "already-tracing"])
+def test_debugpy_package_scan_restores_tracing_even_if_logging_fails(startup_expression, monkeypatch, tracing) -> None:
+    def trace(enabled):
+        nonlocal tracing
+        # pydevd ignores a disable if the thread has no monitoring state yet.
+        if enabled or tracing is not None:
+            tracing = enabled
+
+    def describe(header):
+        assert tracing is False
+        raise OSError("log failed")
+
+    log = SimpleNamespace(describe_environment=describe)
+    monkeypatch.setitem(sys.modules, "debugpy", SimpleNamespace(__version__="1.8.22", trace_this_thread=trace))
+    monkeypatch.setitem(sys.modules, "debugpy.server.cli", SimpleNamespace(log=log))
+    exec(startup_expression, {})
+    with pytest.raises(OSError, match="log failed"):
+        log.describe_environment("Pre-launch environment:")
+    assert tracing is True
+    assert log.describe_environment is describe
 
 
 def test_typed_exception_options_replace_general_filters(wired) -> None:

@@ -28,18 +28,16 @@ The server requires Python 3.14+. [uv](https://docs.astral.sh/uv/) can install i
 
 On Windows 11 x64, run these commands in PowerShell. Windows process tree cleanup requires 0.1.3 or later.
 
-Use 0.1.4 or later for breakpoint IDs, exception summaries and tracebacks, and expandable evaluation results. Stop any running server before upgrading. The install command replaces an older version pin.
+Use 0.1.5 or later to break on a function by name, step into a chosen call, select exception types and inspect stack frames beyond the first 20. Stop any running server before upgrading. The install command replaces an older version pin.
 
 ```bash
-uv tool install --python 3.14 "py-debug-mcp>=0.1.4"
+uv tool install --python 3.14 "py-debug-mcp>=0.1.5"
 py-debug-mcp
 ```
 
-To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.4" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.4"`.
+To run without a permanent installation, use `uvx --from "py-debug-mcp>=0.1.5" py-debug-mcp`. To install in a Python 3.14+ environment, use `pip install "py-debug-mcp>=0.1.5"`.
 
 ### From a local checkout
-
-To try the 0.1.5 features before release, run the server from source. The 0.1.4 release has 35 tools.
 
 ```bash
 uv sync --dev
@@ -268,7 +266,7 @@ delete_breakpoint_config(cwd=project, name="hello")
 ```
 
 - **What survives.** The configuration stores the requested lines in each file, conditions, hit conditions, log messages, function names and exception settings. Hit counts start over. Supply the launch options again. The server does not save arguments, environment, watches, evaluated results, output or process state.
-- **Startup exceptions.** Restoring `raised` can stop repeatedly in Python startup code before the first line of your program. Save without `raised`. At your first program breakpoint, call `deselect_breakpoint_config(session_id=session)` before enabling `raised` with `set_exception_breakpoints`. This keeps the filter out of the saved copy.
+- **Startup exceptions.** Restore `raised` or a built-in type with `always` to catch exceptions from the first line, even without a line breakpoint. The server pauses tracing during debugpy 1.8's pre-launch scan of installed packages. Other startup code, including imports and test discovery, can still trigger stops. A custom debugger that lacks this logging hook can also stop in the scan.
 - **Changed files.** Check `created["data"]["results"]` for each requested line. A missing source file may be unverified and a line may move to nearby code. The saved request stays at the original line until you edit it.
 - **Project scope.** Use an explicit `cwd` containing the script, primary file and breakpoint files. The server checks real paths before launch and again during debugger setup. Only use wrappers that see the same project at the same paths. The server checks the directory's filesystem identifier on Linux or its creation time and file ID where available on macOS and Windows. These checks cannot distinguish changes made within the same directory, such as switching branches.
 - **Stop saving edits.** `list_sessions` shows the selected `breakpoint_config`. Call `deselect_breakpoint_config(session_id=session)` to return to session-only edits with all live breakpoints and filters intact. This leaves the saved copy unchanged. Deselect before adding breakpoints in libraries outside the project.
@@ -360,7 +358,9 @@ set_exception_breakpoints(session_id=session, filters=[])  # clear all exception
 
 Map each exception class to `always` (even if caught), `unhandled` (uncaught), or `userUnhandled` (unhandled in user code). A base class can also match subclasses. Pass `filters=[]` with a type selection. Each request replaces the whole selection. A general filter such as `filters=["uncaught"]` works as before and removes all type selections. Mixing nonempty filters and types or requesting types without adapter support fails before the change.
 
-Use built-in names such as `KeyError` or `builtins.KeyError` for saved configurations. As with `raised`, an `always` selection can catch exceptions in startup code. In a live session, you can also use a qualified name such as `myapp.errors.BadInput` or `__main__.BadInput`. First deselect any saved configuration and pause after the class has been defined. If the module is imported, wait for it and its parent packages to finish importing. A pause inside an import can hold a lock that debugpy needs. Clear application types before saving.
+Use built-in names such as `KeyError` or `builtins.KeyError` for saved configurations. When enabling `raised` or `always` in a live session, wait for `wait_for_stopped` to report a program breakpoint first. Calling `set_exception_breakpoints` immediately after `create_session` can catch the debugger's own startup exceptions.
+
+In a live session, you can also use a qualified name such as `myapp.errors.BadInput` or `__main__.BadInput`. First deselect any saved configuration and pause after the class has been defined. If the module is imported, wait for it and its parent packages to finish importing. A pause inside an import can hold a lock that debugpy needs. Clear application types before saving.
 
 Application exception names must refer to a class bound directly in the module. For a nested class such as `Model.DoesNotExist`, use a module-level alias. For example, if `models.py` defines `Missing = Model.DoesNotExist`, select `models.Missing`. The server rejects `models.Model.DoesNotExist`.
 
@@ -453,7 +453,7 @@ set_function_breakpoints(session_id=session, names=[])
 
 Each call replaces the entire list of function names. An empty list clears it. File and line breakpoints stay in place. debugpy matches the exact, case-sensitive Python code name across modules and classes, so `save` can catch several different methods. Use distinct bare names. A verified name may never run.
 
-Both `set_function_breakpoints` and `list_function_breakpoints` return `data.results` with each `name`, `verified` flag and optional `breakpoint_id` and `message`. Match IDs with `hit_breakpoint_ids` on either stop view when available. Saved configurations restore the names before execution, so even library calls during startup can match. Check `create_session` for fresh IDs in `data.function_results`. An adapter without function breakpoint support rejects the request or restore.
+Both `set_function_breakpoints` and `list_function_breakpoints` return `data.results` with each `name`, `verified` flag and optional `breakpoint_id` and `message`. Match IDs with `hit_breakpoint_ids` on either stop view when available. Saved configurations restore the names before execution. The server pauses tracing during debugpy 1.8's pre-launch package scan, but library calls during imports and test discovery can still match. Check `create_session` for fresh IDs in `data.function_results`. An adapter without function breakpoint support rejects the request or restore.
 
 ### Where logpoint messages go
 

@@ -765,6 +765,8 @@ def create_mcp_server(  # noqa: C901 — complexity from tool registrations in o
         and wait for the module and its parent packages to finish importing.
         Modes are always (even if caught), unhandled (uncaught) and
         userUnhandled (unhandled by user code).
+        For live edits, wait for a program breakpoint before enabling
+        raised or always to avoid stops in debugger startup code.
         Each call replaces the whole selection. Pass filters=[] alone to clear it.
         """
         return await service.set_exception_breakpoints(

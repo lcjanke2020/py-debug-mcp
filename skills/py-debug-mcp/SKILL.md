@@ -71,7 +71,7 @@ Use this skill when you need to:
 ### 1. Install `py-debug-mcp`
 
 ```bash
-uv tool install --python 3.14 "py-debug-mcp>=0.1.4"
+uv tool install --python 3.14 "py-debug-mcp>=0.1.5"
 ```
 
 > The server supplies debugpy for local launches. Set `cwd` to the target
@@ -167,7 +167,7 @@ flowchart LR
 ### Install via `uv tool install` (recommended)
 
 ```bash
-uv tool install --python 3.14 "py-debug-mcp>=0.1.4"
+uv tool install --python 3.14 "py-debug-mcp>=0.1.5"
 ```
 
 This installs `py-debug-mcp` as a globally available command in an
@@ -289,9 +289,11 @@ To stop saving edits in a live session, call
 filters and saved copy intact. Deselect before setting breakpoints outside
 the project or to continue locally after deleting the selected name.
 
-Save without the `raised` exception filter to avoid repeated stops in
-Python startup code. At the first program breakpoint, deselect the
-configuration before enabling `raised` so the saved copy stays unchanged.
+Restore `raised` or a built-in type with `always` to catch exceptions
+from the first line. The server skips tracing debugpy 1.8's pre-launch
+package scan during restore. Imports and test discovery can still stop.
+For a live edit, wait for a program breakpoint before enabling either
+setting. Enabling it immediately after launch can catch startup exceptions.
 
 To catch just one type, use `set_exception_breakpoints(session_id,
 filters=[], exception_types={"KeyError": "always"})`. Other modes are
@@ -317,7 +319,8 @@ To stop when a function runs, pause before the call and use
 all function names. Use bare names across classes and modules, and
 `names=[]` to clear them. Line breakpoints stay in place. Check
 `list_function_breakpoints(session_id)` for current results or
-`data.function_results` on restore.
+`data.function_results` on restore. Restored names skip debugpy 1.8's
+package scan but can still match calls during imports and test discovery.
 
 A normal debugging session looks like this:
 
