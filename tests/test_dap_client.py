@@ -1603,7 +1603,7 @@ def test_startup_evaluation_rejected_keeps_requested_filter(wired, caplog) -> No
     peer.sendall(_frame({"type": "response", "request_seq": 1, "success": False}) + _reply(2))
     with patch.object(client, "send_request", wraps=client.send_request) as send:
         client.quiet_debugpy_startup()
-        assert "Startup exceptions" in caplog.text
+        assert "Could not disable tracing for debugpy's package scan" in caplog.text
         client.set_exception_breakpoints(["raised"])
         send.assert_called_with("setExceptionBreakpoints", {"filters": ["raised"]})
 

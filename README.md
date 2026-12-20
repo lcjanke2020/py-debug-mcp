@@ -453,7 +453,7 @@ set_function_breakpoints(session_id=session, names=[])
 
 Each call replaces the entire list of function names. An empty list clears it. File and line breakpoints stay in place. debugpy matches the exact, case-sensitive Python code name across modules and classes, so `save` can catch several different methods. Use distinct bare names. A verified name may never run.
 
-Both `set_function_breakpoints` and `list_function_breakpoints` return `data.results` with each `name`, `verified` flag and optional `breakpoint_id` and `message`. Match IDs with `hit_breakpoint_ids` on either stop view when available. Saved configurations restore the names before execution, so even library calls during startup can match. Check `create_session` for fresh IDs in `data.function_results`. An adapter without function breakpoint support rejects the request or restore.
+Both `set_function_breakpoints` and `list_function_breakpoints` return `data.results` with each `name`, `verified` flag and optional `breakpoint_id` and `message`. Match IDs with `hit_breakpoint_ids` on either stop view when available. Saved configurations restore the names before execution. The server pauses tracing during debugpy 1.8's pre-launch package scan, but library calls during imports and test discovery can still match. Check `create_session` for fresh IDs in `data.function_results`. An adapter without function breakpoint support rejects the request or restore.
 
 ### Where logpoint messages go
 

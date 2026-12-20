@@ -10,7 +10,7 @@ Entries marked **Breaking** need a change in such a client. Entries marked **Add
 
 - **Additive.** `set_function_breakpoints(session_id, names)` replaces the session's function breakpoints. Pass `names=[]` to clear them without changing line breakpoints. `list_function_breakpoints` returns the latest results. Named configurations save `function_names`, and `create_session` returns fresh `function_results` on restore. Older servers can still read saves that use only the earlier features.
 - **Additive.** `set_exception_breakpoints` accepts `filters=[]` with `exception_types`, a map from exception classes to break modes. Each successful call replaces the previous selection. Only built-in exceptions can be saved. Select application classes by a module-level name in a live session once the module and its parent packages have finished loading. If the server cannot verify a class in the target, it rejects the entire edit and keeps the previous selection.
-- **Fixed.** Restoring `raised` or an `always` exception type skips stops in debugpy 1.8's pre-launch package scan. Exceptions in your program can still stop on the first line. When enabling either setting in a live session, wait for a program breakpoint first.
+- **Fixed.** Restored function breakpoints, `raised` and `always` exception types skip stops in debugpy 1.8's pre-launch package scan. Your program can still stop on its first line. When enabling these settings in a live session, wait for a program breakpoint first.
 
 ### Stepping and stack frames
 

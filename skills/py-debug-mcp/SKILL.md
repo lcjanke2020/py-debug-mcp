@@ -319,7 +319,8 @@ To stop when a function runs, pause before the call and use
 all function names. Use bare names across classes and modules, and
 `names=[]` to clear them. Line breakpoints stay in place. Check
 `list_function_breakpoints(session_id)` for current results or
-`data.function_results` on restore.
+`data.function_results` on restore. Restored names skip debugpy 1.8's
+package scan but can still match calls during imports and test discovery.
 
 A normal debugging session looks like this:
 

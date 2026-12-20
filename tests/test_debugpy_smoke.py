@@ -1244,6 +1244,30 @@ print(result)
 """
 
 
+@pytest.mark.parametrize(
+    ("name", "exception_types"),
+    [("parse", {}), ("read_text", {}), ("describe_once", {"ZeroDivisionError": "always"})],
+    ids=["parse", "read_text", "wrapper-name-with-always"],
+)
+def test_restore_function_breakpoint_skips_debugger_metadata_scan(manager, tmp_path, isolated_state, name, exception_types) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    script = project / "app.py"
+    script.write_text(f"def {name}():\n    return 42\nprint({name}())\n", encoding="utf-8")
+    saved = BreakpointConfig(str(project), "functions")
+    saved.save({}, {}, [] if exception_types else None, function_names=[name], exception_types=exception_types)
+    restored = manager.create_session(
+        script="app.py",
+        cwd=str(project),
+        python_executable=sys.executable,
+        breakpoint_lines=[],
+        breakpoint_config="functions",
+        breakpoint_confirmation=saved.inspect()["confirmation"],
+    )
+    stop = restored.wait_for_stopped(timeout=15)
+    assert (stop["reason"], stop["file"], stop["function"]) == ("function breakpoint", str(script), name)
+
+
 def test_function_breakpoints_replace_clear_and_restore(manager, tmp_path, isolated_state) -> None:
     project = tmp_path / "project"
     project.mkdir()

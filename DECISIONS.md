@@ -1,22 +1,20 @@
 # Design decisions
 
-## 2026-12-19 · Keep saved exception breakpoints active from the first line
+## 2026-12-19 · Keep saved function and exception breakpoints active from the first line
 
 After configuration, debugpy 1.8 scans installed packages for its log.
-It can raise and catch hundreds of exceptions before running the program.
-For a saved `raised` filter or `always` type, use a frame-less DAP evaluation
-to wrap that single log call with `debugpy.trace_this_thread`. Install the
-wrapper before enabling exception stops. The evaluation itself can otherwise
-stall during setup. Enable tracing on the launch thread just before disabling
-it for the scan. With no line breakpoints, pydevd can lack the thread state
-it needs to honor the disable request.
+It can call `parse` and catch exceptions hundreds of times. Before restoring
+function names, a `raised` filter or an `always` type, use one frame-less DAP
+evaluation to wrap that log call with `debugpy.trace_this_thread`. Installing
+breakpoints first could stall the evaluation. Give the wrapper a code name
+that no saved function name can match. Enable tracing just before disabling
+it for the scan so pydevd has thread state even with no line breakpoints.
 
-Waiting for a program breakpoint would miss earlier exceptions and fail
-for saves with no line breakpoints. A filename filter would hide real
-exceptions in the same libraries. We depend on a private debugpy logging
-hook and skip tracing any code the scan calls. If the hook is unavailable,
-keep the saved selection and allow startup stops. Live edits take effect
-immediately and can still catch the scan.
+Waiting for a program breakpoint would miss earlier calls and exceptions.
+A filename filter would hide real stops in the same libraries. We depend
+on a private debugpy logging hook and skip tracing any code the scan calls.
+If the hook is unavailable, keep the saved selection and allow startup
+stops. Live edits take effect immediately and can still catch the scan.
 
 ## 2026-12-19 · Page stack traces without changing the current stop
 

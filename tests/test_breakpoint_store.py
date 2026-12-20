@@ -97,6 +97,24 @@ def test_only_restore_quiets_startup_before_enabling_raised(session, project, da
     ]
 
 
+def test_restore_quiets_startup_once_before_function_and_exception_breakpoints(session, project, dap) -> None:
+    dap.set_function_breakpoints.return_value = {"body": {"breakpoints": [{"verified": True}]}}
+    session.set_function_breakpoints(["parse"])
+    session.set_exception_breakpoints(["raised"])
+    session.save_breakpoint_config("example")
+    dap.quiet_debugpy_startup.assert_not_called()
+    dap.reset_mock()
+
+    _restore(project)
+    dap.quiet_debugpy_startup.assert_called_once_with()
+    assert dap.method_calls[-4:] == [
+        call.quiet_debugpy_startup(),
+        call.set_function_breakpoints(["parse"]),
+        call.set_exception_breakpoints(["raised"], {}),
+        call.configuration_done(),
+    ]
+
+
 def test_only_breakpoint_requests_reach_storage(session: DebugSession, project: Path, tmp_path: Path) -> None:
     session.add_watch("private expression")
     edited = session.add_breakpoints([4], {4: {"condition": "flag"}})

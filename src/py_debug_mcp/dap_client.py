@@ -89,6 +89,9 @@ def _quiet_debugpy_startup(modules):
         finally:
             trace(True)
 
+    # Function breakpoints match co_name on entry, before we can disable
+    # tracing. Use a name that cannot be a bare Python identifier.
+    describe_once.__code__ = describe_once.__code__.replace(co_name="<py-debug-mcp startup>")
     log.describe_environment = describe_once
 
 _quiet_debugpy_startup(__import__("sys").modules)
@@ -898,9 +901,9 @@ class DAPClient:
         return self._resume("goto", {"threadId": thread_id, "targetId": target_id})
 
     def quiet_debugpy_startup(self) -> None:
-        """Keep a restored exception selection out of debugpy's own package scan."""
-        # With no line or function breakpoints, this may be the first
-        # read since attach. debugpy identifies itself before initialized.
+        """Keep restored function and exception breakpoints out of debugpy's package scan."""
+        # With no line breakpoints, this may be the first read since
+        # attach. debugpy identifies itself before initialized.
         if not self._debugpy:
             self.wait_for_event("initialized")
         if not self._debugpy:
@@ -909,7 +912,7 @@ class DAPClient:
         if not self.wait_for_response(seq).get("success"):
             # A custom debugger may not have the same CLI. Preserve the
             # requested breakpoints even if we cannot suppress the noise.
-            logger.warning("Could not disable tracing for debugpy's package scan. Startup exceptions may cause stops.")
+            logger.warning("Could not disable tracing for debugpy's package scan. Restored breakpoints may stop there.")
 
     def configuration_done(self) -> dict[str, Any]:
         seq = self.send_request("configurationDone")
