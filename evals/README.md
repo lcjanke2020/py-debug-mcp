@@ -4,7 +4,7 @@ These evals measure whether an agent can drive the `py-debug-mcp` tools. A model
 
 This is a project of its own. It has its own dependencies and lock file, nothing in it is a dependency of `py-debug-mcp`, and it is in neither the wheel nor the sdist.
 
-**State:** the runner and six scenarios work, and are tested with a scripted model against the real server. One run against a hosted model is recorded: on 2026-12-09, `openai/gpt-6.1-terra` with its default settings passed `conditional-and-watch` in three of three runs, each with the same eight tool calls, in about 21 seconds and 39,000 tokens. That run was made before the review tightened the scoring rules and the prompt, and before two tool descriptions of the server changed. It shows that the runner works against a hosted model, and it is no baseline. The other five scenarios have not met a hosted model yet.
+**State:** the runner and six scenarios work, and are tested with a scripted model against the real server. One model has a baseline: `openai/gpt-6.1-terra` passed every scenario in three of three runs, in two batches one after the other. See [Baseline](#baseline).
 
 ## Run
 
@@ -132,6 +132,33 @@ Two more limits are known, both in `conditional-and-watch`. The check on the way
 A run passes with correctness 1.0 and mechanic 1.0: every value right and observed, and everything that the scenario requires in the trace. A right value without an observation gives 0.5. That shows in the report what went wrong, and the run does not pass. A scenario passes when two of three runs pass.
 
 A run that reaches a limit is scored, and so counts as failed. A run that ended in an error, such as a provider failure, has no score: the report counts it on its own, and it is never a failed run. A run in which the server process ended before the runner stopped it is such an error too, with the exit status and the end of the server log: the wrong answers of that run are not the model's. This holds also when the server ended before the agent's first call: the connection fails, no score is made, and the error still names the server. Like every error it is tried again (`--retries`), and the next try may pass. The server that ended is kept all the same: the column `server ended` counts every try in which that happened, the report names each of them, and the exit code is 4. These are evals of the server, so a server that ended is a finding also when the next try passed. A server that never answered is a different error, `ServerStartError`, and is not in that column.
+
+## Baseline
+
+`openai/gpt-6.1-terra` with its default reasoning setting, at commit `3ef8331`, three runs of each scenario in each batch:
+
+| Batch | Base seed | Runs passed | Tokens | Time |
+| --- | --- | --- | --- | --- |
+| 1: 2026-12-12, 02:35 UTC | 505462578 | 18 of 18 | 807,081 | 27 seconds |
+| 2: 2026-12-12, 08:30 UTC | 1401352182 | 18 of 18 | 786,803 | 30 seconds |
+
+| Scenario | Style | Passed, batch 1 | Passed, batch 2 | Tool calls in a run | Tokens in a run, mean of both batches |
+| --- | --- | --- | --- | --- | --- |
+| `conditional-and-watch` | contract | 3 of 3 | 3 of 3 | 8 | 40,500 |
+| `inspect-and-mutate` | contract | 3 of 3 | 3 of 3 | 10 in batch 1, 9 in batch 2 | 49,900 |
+| `step-in-cross-file` | contract | 3 of 3 | 3 of 3 | 7 | 36,200 |
+| `raised-exception` | contract | 3 of 3 | 3 of 3 | 7 | 35,700 |
+| `inventory-and-goto` | contract | 3 of 3 | 3 of 3 | 15 | 85,200 |
+| `mystery-value` | low hint | 3 of 3 | 3 of 3 | 4 | 18,100 |
+
+The tool calls include `submit_result`. More than four fifths of the tokens were input that the provider had cached, and a batch cost about $0.19.
+
+How to read it:
+
+- Both scores were 1.0 in all 36 runs. The tool calls of every run were read before the results were recorded here. No run got its credit through one of the gaps in the scoring rules that are named under [Scores](#scores), no tool call returned an error, and no run was tried again or reached a limit.
+- All six scenarios meet the rule of [DESIGN.md](DESIGN.md) for a scenario that may gate, which means that its failure may block a change. None gates yet: what a failure blocks is still to be decided.
+- A model that passes every run can show that a change broke something. It cannot show that a change made the tools easier to use.
+- A seed decides the task too. In `raised-exception` the first seed drew the same raising function in all three runs, and the second drew the other two functions. To compare another model or another version of the server with this table, name the same seed with `--seed`.
 
 ## Tests
 
