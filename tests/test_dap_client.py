@@ -134,6 +134,34 @@ class TestDeadlines:
             peer.sendall(response[-1:])
             assert request.result(timeout=5)["success"]
 
+    def test_a_startup_check_that_raises_ends_the_wait(self, wired, monkeypatch) -> None:
+        client, peer = wired
+        monkeypatch.setattr("py_debug_mcp.dap_client._STARTUP_POLL", 0.01)
+        client.startup_cancel = threading.Event()
+        gone = threading.Event()
+
+        def check() -> None:
+            if gone.is_set():
+                raise RuntimeError("the program has exited")
+
+        client.startup_check = check
+        peer.settimeout(5)
+        with ThreadPoolExecutor() as pool:
+            request = pool.submit(client.initialize)
+            assert peer.recv(1024)  # The request is out. No answer comes.
+            gone.set()
+            with pytest.raises(RuntimeError, match="the program has exited"):
+                request.result(timeout=5)
+
+    def test_shutdown_is_reported_before_a_failed_startup_check(self, wired) -> None:
+        client, _ = wired
+        client.startup_cancel = threading.Event()
+        client.startup_cancel.set()
+        client.startup_check = Mock(side_effect=RuntimeError("the program has exited"))
+        with pytest.raises(RuntimeError, match="shutting down"):
+            client.initialize()
+        client.startup_check.assert_not_called()
+
     def test_wait_for_event_returns_none_at_the_deadline_on_a_silent_socket(self, wired) -> None:
         client, _ = wired
         started = time.monotonic()

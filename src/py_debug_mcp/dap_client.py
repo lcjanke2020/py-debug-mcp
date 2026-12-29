@@ -15,7 +15,7 @@ from typing import Any, Literal, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +158,9 @@ class DAPClient:
         self.port = port
         self.sock: socket.socket | None = None
         self.startup_cancel: threading.Event | None = None
+        # Called on each of the short waits that `startup_cancel` turns on.
+        # It raises to end a wait that can no longer succeed.
+        self.startup_check: Callable[[], None] | None = None
         self._partial_write = False
         self._seq = 0
         self._lock = threading.Lock()
@@ -287,8 +290,11 @@ class DAPClient:
 
     def _io_timeout(self, deadline: float, operation: str) -> float:
         """Keep the request deadline across short waits for shutdown during startup."""
-        if self.startup_cancel is not None and self.startup_cancel.is_set():
-            raise RuntimeError("create_session: the server is shutting down")
+        if self.startup_cancel is not None:
+            if self.startup_cancel.is_set():
+                raise RuntimeError("create_session: the server is shutting down")
+            if self.startup_check is not None:
+                self.startup_check()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"Timed out {operation} a DAP message")

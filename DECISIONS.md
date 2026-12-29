@@ -1,5 +1,24 @@
 # Design decisions
 
+## 2026-12-29 · End a launch when its process exits before the program runs
+
+The server chooses the debugger's port, releases it and gives the number
+to debugpy. Another listener can take the port in between. The server
+then connects to that listener, debugpy cannot listen, and the process
+exits. The server used to wait 30 s for an answer and report a timeout.
+
+debugpy holds the program until `configurationDone`, so an earlier exit
+means that the launch has failed. The server checks the process during
+every wait of the startup and reports the exit code with the end of the
+output, as it did before the connection. The check stops when
+`configurationDone` is sent, because a short program can end before the
+reply is read. A runner that exits and leaves its program running fails
+the launch, as it did before the connection.
+
+This does not close the race for the port. If debugpy's own listener for
+its adapter gets the port, the process keeps running and the launch
+still times out. The error then says that the process runs.
+
 ## 2026-12-29 · Test Windows stops in a console of the server's own
 
 The shutdown tests send Ctrl+C and Ctrl+Break to a real server on Windows.
