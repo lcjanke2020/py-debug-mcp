@@ -27,7 +27,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import pytest
 from mcp import ClientSession
@@ -642,23 +642,43 @@ class TestWithoutAServerProcess:
         assert not stopper.is_alive()
 
     def test_terminate_all_ends_a_running_environment_check(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A real server ends the check as well when its connection closes.  Here only the cleanup can."""
+        """A real server ends the check as well when its connection closes.  Here only the cleanup can.
+
+        The check is held at its end, where the manager still counts it.
+        The cleanup must still wait then, and the probe must be gone.
+        """
         (tmp_path / "sitecustomize.py").write_text(
             "import os, pathlib, time\npathlib.Path('probe.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n",
         )
         # A cleanup that does not wake the check gives up after this time, and the test then fails soon.
         monkeypatch.setattr(session_manager, "SHUTDOWN_WAIT", 5)
+        ended, release = threading.Event(), threading.Event()
+        real_check = session_manager.check_environment
+
+        def held(**options: Any) -> dict[str, str | bool]:
+            try:
+                return real_check(**options)
+            finally:
+                ended.set()
+                release.wait(timeout=10)
+
+        monkeypatch.setattr(session_manager, "check_environment", held)
         manager = SessionManager()
         with ThreadPoolExecutor() as pool:
             check = pool.submit(manager.check_environment, cwd=str(tmp_path), python_executable=sys.executable, env={"PYTHONPATH": str(tmp_path)})
             probe = None
             try:
                 probe = _read_pid(tmp_path / "probe.pid", "the environment probe")
-                manager.terminate_all()
+                cleanup = pool.submit(manager.terminate_all)
+                assert ended.wait(timeout=5), "the cleanup did not end the check"
+                assert not cleanup.done(), "the cleanup returned while the check was still in progress"
+                assert not _is_running(probe), "the check ended and its probe still runs"
+                release.set()
+                cleanup.result(timeout=5)
                 with pytest.raises(RuntimeError, match="the check was cancelled"):
                     check.result(timeout=5)
-                assert not _is_running(probe), "the cleanup returned and the environment probe still runs"
             finally:
+                release.set()
                 if probe is None:
                     # Without a PID to stop the probe by, end the check here.  The pool would wait for the probe's sleep.
                     manager.terminate_all()
