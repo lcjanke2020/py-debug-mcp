@@ -12,8 +12,10 @@ Windows ends a session's programs whenever the server dies, so a program
 that is gone does not show that the cleanup ran. The tests take exit
 status 0 and the server's `Shutting down` log line as its own account,
 and the debuggee records any event that reaches it. This ties the tests
-to the wording of one log message. We did not add a completion message
-to the server for the tests alone.
+to the wording of the server's log: that line must be there, and three
+warnings must not be. Other tests provoke each warning, so a change of
+its words fails a test. We did not add a completion message to the
+server for the tests alone.
 
 ## 2026-12-19 · Keep saved function and exception breakpoints active from the first line
 

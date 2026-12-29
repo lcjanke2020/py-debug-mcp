@@ -16,6 +16,7 @@ recorded an event that reached it.
 import asyncio
 import ctypes as ct
 import json
+import logging
 import os
 import shutil
 import signal
@@ -32,6 +33,7 @@ import pytest
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 
+from py_debug_mcp.launch_environment import cleanup_after_error
 from py_debug_mcp.server import session_manager
 from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal, terminate_sessions_undisturbed
 from py_debug_mcp.server.session_manager import SessionManager
@@ -168,13 +170,21 @@ def _event_that_reached(pid_file: Path) -> str:
     return record.read_text(encoding="utf-8") if record.exists() else ""
 
 
+# What the server logs when its cleanup failed or was left unfinished.  A log
+# without these words counts as a clean end, so a test provokes each warning
+# and requires them: test_windows_process.py for the first, and
+# TestWithoutAServerProcess for the other two.
+_FAILED_STOP = "Failed to stop a session"
+_UNFINISHED_WORK = "still in progress after"
+_FAILED_PROCESS_CLEANUP = "Process cleanup also failed"
+
+
 def _assert_no_cleanup_failure(directory: Path) -> str:
     """Require a server log without a cleanup that failed or was left unfinished; return the log."""
     # The server writes paths in the code page of the system, so the log need not be UTF-8.
     log = (directory / "server.log").read_text(encoding="utf-8", errors="replace")
-    assert "Failed to stop a session" not in log, log
-    assert "still in progress after" not in log, log
-    assert "Process cleanup also failed" not in log, log
+    for failure in (_FAILED_STOP, _UNFINISHED_WORK, _FAILED_PROCESS_CLEANUP):
+        assert failure not in log, log
     return log
 
 
@@ -616,6 +626,41 @@ class TestWithoutAServerProcess:
         stopper.join(timeout=5)
         client.join(timeout=5)
         assert not stopper.is_alive()
+
+    def test_terminate_all_reports_work_that_does_not_end(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+        """`_assert_no_cleanup_failure` knows this warning by its words."""
+        terminating = threading.Event()
+        finish = threading.Event()
+
+        class SlowToEnd:
+            def terminate(self) -> None:
+                terminating.set()
+                finish.wait(timeout=10)
+
+        monkeypatch.setattr(session_manager, "SHUTDOWN_WAIT", 0.2)
+        manager = SessionManager()
+        manager._sessions["slow"] = SlowToEnd()  # noqa: SLF001  # pyright: ignore[reportArgumentType]
+        client = threading.Thread(target=lambda: manager.terminate_session("slow"))
+        client.start()
+        try:
+            assert terminating.wait(timeout=5)
+            with caplog.at_level(logging.WARNING):
+                manager.terminate_all()
+            assert _UNFINISHED_WORK in caplog.text
+        finally:
+            finish.set()
+            client.join(timeout=5)
+
+    def test_a_process_cleanup_that_fails_is_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+        """`_assert_no_cleanup_failure` knows this warning by its words."""
+
+        def fail() -> None:
+            msg = "injected cleanup failure"
+            raise OSError(msg)
+
+        with caplog.at_level(logging.WARNING):
+            cleanup_after_error(RuntimeError("the first failure"), fail)
+        assert _FAILED_PROCESS_CLEANUP in caplog.text
 
     def test_no_session_is_created_after_shutdown_has_begun(self, monkeypatch: pytest.MonkeyPatch) -> None:
         created: list[object] = []
