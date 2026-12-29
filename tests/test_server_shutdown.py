@@ -484,6 +484,9 @@ DebugSession.terminate = slow_terminate
                 assert not _is_running(debuggee)
                 assert not _event_that_reached(pid_file)
             finally:
+                # After a failure above the server may still hold the session.  Let it go on,
+                # or the end of `running_server` waits until it has to kill the server.
+                (tmp_path / "go-on").touch()
                 _kill_leftover(debuggee)
 
     @each_stop_signal
