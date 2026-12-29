@@ -497,7 +497,14 @@ DebugSession.terminate = slow_terminate
             try:
                 assert wait_until(pid_file.exists, timeout=15), "the program did not start"
                 send_stop(program, signum)
-                assert wait_until(lambda: _event_that_reached(pid_file) == signum.name, timeout=10)
+
+                def recorded() -> bool:
+                    # Windows can refuse to open a file that is being written.
+                    with suppress(OSError):
+                        return _event_that_reached(pid_file) == signum.name
+                    return False
+
+                assert wait_until(recorded, timeout=10)
                 assert program.poll() is None
             finally:
                 program.kill()
