@@ -398,19 +398,7 @@ class DebugSession:
         deadline = time.monotonic() + self._connect_timeout
         while True:
             self._check_shutdown()
-            if self.proc and self.proc.poll() is not None:
-                # A fast import failure can exit before the drain thread runs.
-                # A grandchild can hold the pipe open, so bound the wait.
-                if self.proc.stderr:
-                    self.stderr_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
-                diagnostics = self.stderr_buf.text().strip()
-                if not diagnostics and self.proc.stdout:
-                    self.stdout_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
-                    diagnostics = self.stdout_buf.text().strip()
-                detail = self._config.startup_error(diagnostics)
-                raise RuntimeError(
-                    f"The launched process exited with code {self.proc.returncode} before debugpy accepted a connection.\n{detail}",
-                )
+            self._check_launched("debugpy accepted a connection")
             try:
                 self.dap.connect(timeout=_CONNECT_RETRY_INTERVAL)
             except (ConnectionRefusedError, TimeoutError) as refused:
@@ -426,12 +414,53 @@ class DebugSession:
             else:
                 return
 
+    def _check_launched(self, stage: str = "the debug session was ready") -> None:
+        """Fail the launch when its process has exited, with the end of what it printed.
+
+        debugpy holds the program until configurationDone.  Before that the
+        process can only exit because the launch has failed.
+        """
+        if self.proc is None or self.proc.poll() is None:
+            return
+        # A fast import failure can exit before the drain thread runs.
+        # A grandchild can hold the pipe open, so bound the wait.
+        if self.proc.stderr:
+            self.stderr_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
+        diagnostics = self.stderr_buf.text().strip()
+        if not diagnostics and self.proc.stdout:
+            self.stdout_buf.drained.wait(timeout=_CONNECT_RETRY_INTERVAL)
+            diagnostics = self.stdout_buf.text().strip()
+        detail = self._config.startup_error(diagnostics)
+        raise RuntimeError(f"The launched process exited with code {self.proc.returncode} before {stage}.\n{detail}")
+
     def _setup_dap(self) -> None:
         """Initialize DAP, set breakpoints, and signal configuration done."""
         dap = self._require_dap()
         # Let the worker notice shutdown without closing the socket from
         # another thread. Windows must capture job members before disconnect.
         dap.startup_cancel = self._shutdown
+        # Whatever accepted the connection may not answer.  A program that
+        # could not start its debugger is gone long before a request times out.
+        dap.startup_check = self._check_launched
+        try:
+            self._configure_dap(dap)
+        except (TimeoutError, ConnectionError) as error:
+            if self.proc is not None and isinstance(error, ConnectionError):
+                # A closed connection can be the first sign of an exit.
+                with suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=_CONNECT_RETRY_INTERVAL)
+            self._check_launched()
+            output = self.stderr_buf.text().strip() or self.stdout_buf.text().strip()
+            raise type(error)(
+                f"The debug session did not start: {error}. The server had connected to 127.0.0.1:{self._dap_port}, "
+                f"and the launched process is still running.\n{output[-2000:]}".rstrip(),
+            ) from error
+        finally:
+            dap.startup_check = None
+        dap.startup_cancel = None
+        self._inspector = PageInspector(dap)
+
+    def _configure_dap(self, dap: DAPClient) -> None:
         dap.initialize()
         dap.begin_attach()
         # Both the runner and DAP requests can take time. Check the launch
@@ -453,9 +482,10 @@ class DebugSession:
             dap.set_exception_breakpoints(self._exception_filters, self._exception_types)
         self._check_restore_paths()
         self._check_shutdown()
+        # From here the program runs.  A short one can end before the reply
+        # to this request is read, and its launch has still succeeded.
+        dap.startup_check = None
         dap.configuration_done()
-        dap.startup_cancel = None
-        self._inspector = PageInspector(dap)
 
     def _disconnect_dap(self) -> None:
         if self.dap is None:

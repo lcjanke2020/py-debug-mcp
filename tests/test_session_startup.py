@@ -1,18 +1,27 @@
 """Unit tests for DebugSession startup: the connect timeout and failure cleanup.
 
 The subprocess is mocked. A loopback socket or a mock stands in for
-debugpy so these tests exercise only the startup path.
+debugpy so these tests exercise only the startup path.  The last test
+is the exception: it launches a real program.
 """
 
 import socket
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from py_debug_mcp.launch_config import LaunchConfig
+from py_debug_mcp.process_output import OutputTail
 from py_debug_mcp.server.session_manager import DEFAULT_CONNECT_TIMEOUT, DebugSession, SessionManager
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _child_without_pipes() -> MagicMock:
@@ -21,6 +30,14 @@ def _child_without_pipes() -> MagicMock:
     child.stderr = None
     child.poll.return_value = None  # still running
     return child
+
+
+def _printed(text: bytes) -> OutputTail:
+    """Output that has been read to its end, as the drain thread leaves it."""
+    tail = OutputTail()
+    tail.append(text)
+    tail.drained.set()
+    return tail
 
 
 class TestStartupFailureCleanup:
@@ -169,3 +186,110 @@ class TestConnectTimeout:
             manager.create_session(script="demo.py", breakpoint_lines=[], runner=[], connect_timeout=bad)
 
         popen.assert_not_called()
+
+
+class TestFailureAfterConnecting:
+    """Whatever accepted the connection does not have to be a debugger that answers."""
+
+    def test_stops_at_once_when_the_process_exits_during_setup(self) -> None:
+        child = _child_without_pipes()
+        child.stderr = MagicMock()
+        manager = SessionManager()
+        with (
+            socket.create_server(("127.0.0.1", 0)) as listener,
+            patch("py_debug_mcp.server.session_manager._find_free_port", return_value=listener.getsockname()[1]),
+            patch("py_debug_mcp.server.session_manager.start_pipe_drain", return_value=_printed(b"RuntimeError: cannot listen\n")),
+            patch.object(LaunchConfig, "start", return_value=child),
+            ThreadPoolExecutor() as pool,
+        ):
+            listener.settimeout(5)
+            launch = pool.submit(manager.create_session, script="demo.py", breakpoint_lines=[], runner=[])
+            with listener.accept()[0] as peer:
+                peer.settimeout(5)
+                assert peer.recv(4096)  # The session waits for an answer that does not come.
+                child.returncode = 1
+                child.poll.return_value = 1
+                # The wait for the answer itself is 30 s.
+                with pytest.raises(RuntimeError, match=r"exited with code 1 before the debug session was ready\.\nRuntimeError: cannot listen$"):
+                    launch.result(timeout=5)
+        child.terminate.assert_called_once_with()
+
+    @pytest.mark.parametrize("failure", [TimeoutError("Timed out waiting for response to seq 1"), ConnectionError("DAP connection closed")])
+    def test_a_failed_exchange_says_that_the_process_runs_and_what_it_printed(self, failure: OSError) -> None:
+        child = _child_without_pipes()
+        child.stderr = MagicMock()
+        child.wait.side_effect = subprocess.TimeoutExpired("demo.py", 0.25)
+        dap = MagicMock()
+        dap.initialize.side_effect = failure
+        manager = SessionManager()
+        with (
+            patch("py_debug_mcp.server.session_manager._find_free_port", return_value=50123),
+            patch("py_debug_mcp.server.session_manager.start_pipe_drain", return_value=_printed(b"a warning\n")),
+            patch.object(LaunchConfig, "start", return_value=child),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+            pytest.raises(type(failure)) as raised,
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+        assert str(raised.value) == (
+            f"The debug session did not start: {failure}. The server had connected to 127.0.0.1:50123, "
+            "and the launched process is still running.\na warning"
+        )
+        assert raised.value.__cause__ is failure
+        assert dap.startup_check is None
+        child.terminate.assert_called_once_with()
+
+    def test_a_connection_that_closes_because_the_process_exited_reports_the_exit(self) -> None:
+        child = _child_without_pipes()
+        child.stderr = MagicMock()
+
+        def exited(timeout: float) -> int:
+            assert timeout > 0
+            child.returncode = 3
+            child.poll.return_value = 3
+            return 3
+
+        # The exit is not visible yet when the connection closes.
+        child.wait.side_effect = exited
+        dap = MagicMock()
+        dap.initialize.side_effect = ConnectionError("DAP connection closed")
+        manager = SessionManager()
+        with (
+            patch("py_debug_mcp.server.session_manager.start_pipe_drain", return_value=_printed(b"Traceback of the program\n")),
+            patch.object(LaunchConfig, "start", return_value=child),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+            pytest.raises(RuntimeError, match=r"exited with code 3 before the debug session was ready\.\nTraceback of the program$"),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+    def test_the_exit_of_a_short_program_does_not_fail_its_launch(self) -> None:
+        """The program runs from configurationDone on and can end before the reply is read."""
+        dap = MagicMock()
+        checks = []
+        dap.initialize.side_effect = lambda: checks.append(dap.startup_check)
+        dap.configuration_done.side_effect = lambda: checks.append(dap.startup_check)
+        manager = SessionManager()
+        with (
+            patch.object(LaunchConfig, "start", return_value=_child_without_pipes()),
+            patch("py_debug_mcp.server.session_manager.DAPClient", return_value=dap),
+        ):
+            manager.create_session(script="demo.py", breakpoint_lines=[], runner=[])
+
+        assert checks[0] is not None
+        assert checks[1] is None
+
+    def test_a_port_that_another_listener_holds_fails_the_launch_in_debugpy_s_own_words(self, tmp_path: Path) -> None:
+        """The server reaches the other listener, and the real debugpy exits because it cannot listen there."""
+        (tmp_path / "app.py").write_text("pass\n")
+        manager = SessionManager()
+        started = time.monotonic()
+        with (
+            socket.create_server(("127.0.0.1", 0)) as other,
+            patch("py_debug_mcp.server.session_manager._find_free_port", return_value=other.getsockname()[1]),
+            pytest.raises(RuntimeError, match="exited with code 1 before the debug session was ready") as raised,
+        ):
+            manager.create_session(cwd=str(tmp_path), script="app.py", python_executable=sys.executable, breakpoint_lines=[])
+
+        assert "Can't listen for client connections" in str(raised.value)
+        # A wait for the answer of the other listener would take 30 s.
+        assert time.monotonic() - started < 25

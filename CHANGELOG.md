@@ -4,6 +4,11 @@ This file records changes to what the `py-debug-mcp` tools accept and return. Cl
 
 Entries marked **Breaking** need a change in such a client. Entries marked **Additive** do not.
 
+## Unreleased
+
+- **Fixed.** `create_session` fails at once when the launched process exits after the server has connected and before the program runs. The error gives the exit code and the end of the process's output, as it already did for an exit before the connection. The server used to wait 30 seconds and return only `Timed out waiting for response to seq 1`.
+- **Fixed.** When the debugger stops answering while a session starts and the process still runs, the `create_session` error says so, names the port and includes the end of the process's output.
+
 ## 0.1.5
 
 ### Breakpoints and exceptions
