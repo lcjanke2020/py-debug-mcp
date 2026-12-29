@@ -486,9 +486,10 @@ DebugSession.terminate = slow_terminate
         pid_file = tmp_path / "debuggee.pid"
 
         with running_server(tmp_path, setup=_SLOW_END) as (proc, port):
-            asyncio.run(_create_session(port, script, pid_file))
-            debuggee = _read_pid(pid_file, "the debuggee")
+            debuggee = None
             try:
+                asyncio.run(_create_session(port, script, pid_file))
+                debuggee = _read_pid(pid_file, "the debuggee")
                 send_stop(proc, first)
                 assert wait_until((tmp_path / "ending").exists, timeout=15), "the cleanup did not start"
                 send_stop(proc, second)
@@ -510,7 +511,8 @@ DebugSession.terminate = slow_terminate
                 # or the end of `running_server` waits until it has to kill the server.
                 (tmp_path / "go-on").touch()
                 (tmp_path / "leave").touch()
-                _kill_leftover(debuggee)
+                if debuggee is not None:
+                    _kill_leftover(debuggee)
 
     @each_stop_signal
     def test_a_program_in_the_console_of_an_event_records_it(tmp_path: Path, signum: signal.Signals) -> None:
