@@ -225,7 +225,8 @@ async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[byt
     (tmp_path / "sitecustomize.py").write_text(
         "import os, pathlib, time\npathlib.Path('probe.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n",
     )
-    options = {"cwd": str(tmp_path), "env": {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", **_own_uv_cache(tmp_path)}, "connect_timeout": 60}
+    env = {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", "UV_PYTHON": sys.executable, **_own_uv_cache(tmp_path)}
+    options = {"cwd": str(tmp_path), "env": env, "connect_timeout": 60}
     async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
         await client.initialize()
         call = asyncio.create_task(client.call_tool("check_environment", options))
