@@ -1,12 +1,20 @@
 """Tests that stopping the server ends the programs under debug.
 
 These start the real server as a subprocess, open a debug session through
-an MCP client, send the server a signal and check that the debuggee is
+an MCP client, ask the server to stop and check that the debuggee is
 gone.  The other server tests call the tool handlers in process and never
 see the signal handling of the web server.
+
+The stop is a signal on POSIX and a console event on Windows.  On Windows
+a debuggee that is gone proves little: the system ends it when its server
+dies in any way, and a program in the console of an event gets the event
+itself.  The tests there also require the server's own account of its
+cleanup, in its exit status and its log, and a debuggee that would have
+recorded an event that reached it.
 """
 
 import asyncio
+import ctypes as ct
 import json
 import os
 import shutil
@@ -27,35 +35,81 @@ from mcp.client.sse import sse_client
 from py_debug_mcp.server import session_manager
 from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal, terminate_sessions_undisturbed
 from py_debug_mcp.server.session_manager import SessionManager
-from tests.server_process import running_server, wait_until
+from tests.server_process import running_server, send_stop, SERVICE_STOP, STOP_SIGNALS, stopped_status, wait_until
 
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-requires_posix_signals = pytest.mark.skipif(os.name != "posix", reason="server shutdown via POSIX signals")
-requires_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="requires uv")
+if sys.platform == "win32":
+    from py_debug_mcp import windows_process as win
 
+    _SYNCHRONIZE_AND_TERMINATE = 0x100001
+    _end_process = ct.WinDLL("kernel32", use_last_error=True).TerminateProcess
+    _end_process.argtypes = (ct.c_void_p, ct.c_uint)
+
+# Three tests slow the cleanup down with a shell runner that ignores SIGTERM;
+# test_second_console_event_does_not_cut_cleanup_short does that on Windows.
+# The fourth is about the signal settings that a POSIX program inherits.
+requires_posix_runner = pytest.mark.skipif(os.name != "posix", reason="a POSIX shell runner that traps SIGTERM")
+requires_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="requires uv")
+each_stop_signal = pytest.mark.parametrize("signum", STOP_SIGNALS, ids=[signum.name for signum in STOP_SIGNALS])
+
+# On Windows a program that gets a console event itself records it and
+# runs on.  If such a program is gone and has recorded nothing, its server
+# ended it.
 DEBUGGEE = """\
 import os
 import pathlib
+import signal
 import sys
 import time
 
+
+def record(signum, _frame):
+    pathlib.Path(sys.argv[1] + ".event").write_text(signal.Signals(signum).name, encoding="utf-8")
+
+
+if os.name == "nt":
+    import ctypes
+
+    # A process can inherit the setting to ignore Ctrl+C.
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+    signal.signal(signal.SIGINT, record)
+    signal.signal(signal.SIGBREAK, record)
 pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
-time.sleep(120)
+# Python runs the handler of Ctrl+Break only between two sleeps.
+end = time.monotonic() + 120
+while time.monotonic() < end:
+    time.sleep(0.1)
 """
 
 
-def _is_running(pid: int) -> bool:
-    """Tell whether *pid* is a live process; a zombie counts as gone."""
+class _Started:
+    """A process that the server started, found through the PID file it wrote."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        self.handle = 0
+        if sys.platform == "win32":
+            # Windows can give the PID to another process as soon as this
+            # one ends.  A handle keeps the later answers about this one.
+            self.handle = win._open(_SYNCHRONIZE_AND_TERMINATE, 0, pid)  # noqa: SLF001
+            if not self.handle:
+                raise ct.WinError(ct.get_last_error())
+
+
+def _is_running(process: _Started) -> bool:
+    """Tell whether *process* is live; a zombie counts as gone."""
+    if sys.platform == "win32":
+        return not win._signaled(process.handle, 0)  # noqa: SLF001
     try:
-        os.kill(pid, 0)
+        os.kill(process.pid, 0)
     except ProcessLookupError:
         return False
     with suppress(OSError):
-        os.waitpid(pid, os.WNOHANG)
-    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        os.waitpid(process.pid, os.WNOHANG)
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, check=False)
     state = result.stdout.strip()
     return bool(state) and not state.startswith("Z")
 
@@ -79,20 +133,51 @@ async def _create_session(port: int, script: Path, pid_file: Path, runner: list[
         assert json.loads(text)["ok"] is True, text
 
 
-def _read_pid(pid_file: Path, what: str, timeout: float = 15) -> int:
+def _read_pid(pid_file: Path, what: str, timeout: float = 30) -> _Started:
     def written() -> bool:
-        return pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() != ""
+        # Windows can refuse to open a file that is being written.
+        with suppress(OSError):
+            return pid_file.read_text(encoding="utf-8").strip() != ""
+        return False
 
     assert wait_until(written, timeout=timeout), f"{what} did not start"
-    return int(pid_file.read_text(encoding="utf-8"))
+    return _Started(int(pid_file.read_text(encoding="utf-8")))
 
 
-def _kill_leftover(pid: int) -> None:
-    if _is_running(pid):
-        os.kill(pid, signal.SIGKILL)
+def _kill_leftover(process: _Started) -> None:
+    """End *process* if a failed test left it running.  Call this once, after the last check."""
+    if sys.platform == "win32":
+        if _is_running(process):
+            _end_process(process.handle, 1)
+        win._close(process.handle)  # noqa: SLF001
+    elif _is_running(process):
+        os.kill(process.pid, signal.SIGKILL)
 
 
-@requires_posix_signals
+def _event_that_reached(pid_file: Path) -> str:
+    """Return the console event that the debuggee of *pid_file* recorded, or an empty string."""
+    record = pid_file.with_name(pid_file.name + ".event")
+    return record.read_text(encoding="utf-8") if record.exists() else ""
+
+
+def _assert_cleanup_finished(directory: Path, work: str) -> None:
+    """Require the server's own account that its cleanup took on *work* and finished it.
+
+    Windows ends the programs of a server that dies in any way, so their
+    end shows nothing there.  Together with the exit status of
+    `stopped_status`, which the server gives only when its cleanup has
+    returned, the log shows that the cleanup found the work and stopped it.
+    """
+    log = (directory / "server.log").read_text(encoding="utf-8")
+    assert f"Shutting down: {work}" in log, log
+    assert "Failed to stop a session" not in log, log
+    assert "still in progress after" not in log, log
+
+
+_ONE_SESSION = "1 open session(s), 0 launch, termination or check operation(s) in progress"
+_ONE_OPERATION = "0 open session(s), 1 launch, termination or check operation(s) in progress"
+
+
 def test_the_server_of_a_test_ends_the_program_of_a_session_that_is_left_open(tmp_path: Path) -> None:
     """A test that fails does not terminate its session; the end of its server has to."""
     script = tmp_path / "sleeper.py"
@@ -106,16 +191,18 @@ def test_the_server_of_a_test_ends_the_program_of_a_session_that_is_left_open(tm
 
     try:
         # The server was asked to end and was not killed, and it ended the program before it went.
-        assert proc.returncode == -signal.SIGTERM
-        assert not _is_running(debuggee), f"the debuggee (pid {debuggee}) is still running after its server has ended"
+        assert proc.returncode == stopped_status(SERVICE_STOP)
+        assert not _is_running(debuggee), f"the debuggee (pid {debuggee.pid}) is still running after its server has ended"
+        if sys.platform == "win32":
+            _assert_cleanup_finished(tmp_path, _ONE_SESSION)
+            assert not _event_that_reached(pid_file)
     finally:
         _kill_leftover(debuggee)
 
 
-@requires_posix_signals
 @requires_uv
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@each_stop_signal
 async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
     """A long check must not keep running when its server is restarted."""
     proc, port = server
@@ -129,12 +216,14 @@ async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[byt
         call = asyncio.create_task(client.call_tool("check_environment", options))
         pid = await asyncio.to_thread(_read_pid, pid_file, "the environment probe")
         try:
-            proc.send_signal(signum)
+            send_stop(proc, signum)
             async with asyncio.timeout(10):
                 await asyncio.gather(call, return_exceptions=True)
             proc.wait(timeout=5)
-            assert proc.returncode == -signum
+            assert proc.returncode == stopped_status(signum)
             assert not _is_running(pid), "the environment probe outlived its server"
+            if sys.platform == "win32":
+                _assert_cleanup_finished(tmp_path, _ONE_OPERATION)
         finally:
             _kill_leftover(pid)
 
@@ -146,8 +235,7 @@ def test_no_environment_checks_during_shutdown() -> None:
         manager.check_environment()
 
 
-@requires_posix_signals
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@each_stop_signal
 def test_signal_ends_the_program_under_debug(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
@@ -163,21 +251,24 @@ def test_signal_ends_the_program_under_debug(
     assert _is_running(debuggee)
 
     try:
-        proc.send_signal(signum)
+        send_stop(proc, signum)
         proc.wait(timeout=30)
 
-        assert wait_until(lambda: not _is_running(debuggee), timeout=15), f"the debuggee (pid {debuggee}) is still running after the server got {signum.name}"
+        assert wait_until(lambda: not _is_running(debuggee), timeout=15), f"the debuggee (pid {debuggee.pid}) still runs after the server got {signum.name}"
         if signum == signal.SIGTERM:
             # The exit status must still show the signal: service managers
             # treat death by SIGTERM as a clean stop.
             assert proc.returncode == -signal.SIGTERM
+        if sys.platform == "win32":
+            assert proc.returncode == stopped_status(signum)
+            _assert_cleanup_finished(tmp_path, _ONE_SESSION)
+            assert not _event_that_reached(pid_file)
     finally:
         _kill_leftover(debuggee)
 
 
-@requires_posix_signals
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@each_stop_signal
 @pytest.mark.parametrize("mode", ["slow-runner", pytest.param("uv", marks=requires_uv)])
 async def test_signal_while_a_session_is_starting(
     server: tuple[subprocess.Popen[bytes], int],
@@ -204,17 +295,18 @@ async def test_signal_while_a_session_is_starting(
         call = asyncio.create_task(client.call_tool("create_session", options))
         launched = await asyncio.to_thread(_read_pid, tmp_path / "launched.pid", "the launched process")
         try:
-            proc.send_signal(signum)
-            assert await asyncio.to_thread(proc.wait, timeout=15) == -signum
+            send_stop(proc, signum)
+            assert await asyncio.to_thread(proc.wait, timeout=15) == stopped_status(signum)
             assert not _is_running(launched)
             assert not marker.exists()
+            if sys.platform == "win32":
+                _assert_cleanup_finished(tmp_path, _ONE_OPERATION)
         finally:
             _kill_leftover(launched)
             call.cancel()
             await asyncio.gather(call, return_exceptions=True)
 
 
-@requires_posix_signals
 def test_shutdown_releases_the_adapter_before_the_first_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Hold Python just before it connects back to the detached adapter.
     (tmp_path / "sitecustomize.py").write_text("""\
@@ -236,12 +328,21 @@ if "--listen" in sys.argv:
     with ThreadPoolExecutor() as pool:
         call = pool.submit(manager.create_session, cwd=str(tmp_path), script="app.py", python_executable=sys.executable, env=env, breakpoint_lines=[])
         try:
-            assert wait_until(lambda: (tmp_path / "connecting").exists() and endpoints.exists() and endpoints.stat().st_size > 0, timeout=10)
+            assert wait_until(lambda: (tmp_path / "connecting").exists() and endpoints.exists() and endpoints.stat().st_size > 0, timeout=30)
             port = json.loads(endpoints.read_text())["client"]["port"]
         finally:
             manager.terminate_all()
         with pytest.raises(RuntimeError, match="shutting down"):
             call.result(timeout=5)
+
+    if sys.platform == "win32":
+        # The adapter is not detached there. It ends with the Job Object of
+        # the launch, at once, and can leave its file behind. It must have
+        # stopped listening; a connection would also release a stranded one.
+        with socket.socket() as sock:
+            sock.settimeout(1)
+            assert sock.connect_ex(("127.0.0.1", port)) != 0, "the adapter outlived the cancelled launch"
+        return
 
     # debugpy removes this file when its listeners close. Release the
     # adapter ourselves on failure so a regression can't strand it.
@@ -251,7 +352,7 @@ if "--listen" in sys.argv:
         pytest.fail("the detached adapter outlived the cancelled launch")
 
 
-@requires_posix_signals
+@requires_posix_runner
 def test_second_sigterm_does_not_cut_cleanup_short(
     server: tuple[subprocess.Popen[bytes], int],
     tmp_path: Path,
@@ -275,13 +376,13 @@ def test_second_sigterm_does_not_cut_cleanup_short(
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=30)
 
-        assert wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched}) is still running after the server exited"
+        assert wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched.pid}) is still running after the server exited"
         assert proc.returncode == -signal.SIGTERM
     finally:
         _kill_leftover(launched)
 
 
-@requires_posix_signals
+@requires_posix_runner
 @pytest.mark.parametrize("second", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
     server: tuple[subprocess.Popen[bytes], int],
@@ -306,16 +407,88 @@ def test_signal_after_ctrl_c_does_not_cut_cleanup_short(
         proc.send_signal(second)
         proc.wait(timeout=30)
 
-        assert wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched}) is still running after the server exited"
+        assert wait_until(lambda: not _is_running(launched), timeout=5), f"the launched process (pid {launched.pid}) is still running after the server exited"
         assert proc.returncode == -signal.SIGINT
     finally:
         _kill_leftover(launched)
 
 
+if sys.platform == "win32":
+    # Windows ends the processes of a session at once, so no runner can make
+    # the cleanup slow.  This server holds the end of a session until the
+    # test lets it go on, and it reports the session ended only when the
+    # real work has returned.
+    _SLOW_END = """\
+import time
+from pathlib import Path
+
+from py_debug_mcp.server.session_manager import DebugSession
+
+
+def slow_terminate(session, terminate=DebugSession.terminate):
+    Path("ending").touch()
+    # Python runs the handler of a console event between two sleeps.
+    end = time.monotonic() + 30
+    while not Path("go-on").exists() and time.monotonic() < end:
+        time.sleep(0.1)
+    terminate(session)
+    Path("ended").touch()
+
+
+DebugSession.terminate = slow_terminate
+"""
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [(signal.SIGBREAK, signal.SIGBREAK), (signal.SIGINT, signal.SIGBREAK), (signal.SIGINT, signal.SIGINT)],
+        ids=["SIGBREAK-SIGBREAK", "SIGINT-SIGBREAK", "SIGINT-SIGINT"],
+    )
+    def test_second_console_event_does_not_cut_cleanup_short(tmp_path: Path, first: signal.Signals, second: signal.Signals) -> None:
+        """A further Ctrl+C or Ctrl+Break during the cleanup must not end the server before the cleanup is done."""
+        script = tmp_path / "sleeper.py"
+        script.write_text(DEBUGGEE, encoding="utf-8")
+        pid_file = tmp_path / "debuggee.pid"
+
+        with running_server(tmp_path, setup=_SLOW_END) as (proc, port):
+            asyncio.run(_create_session(port, script, pid_file))
+            debuggee = _read_pid(pid_file, "the debuggee")
+            try:
+                send_stop(proc, first)
+                assert wait_until((tmp_path / "ending").exists, timeout=15), "the cleanup did not start"
+                send_stop(proc, second)
+                time.sleep(1)
+                assert proc.poll() is None, "the second event ended the server during the cleanup"
+                assert _is_running(debuggee)
+
+                (tmp_path / "go-on").touch()
+                assert proc.wait(timeout=30) == stopped_status(first)
+                assert (tmp_path / "ended").exists(), "the server exited before the session was ended"
+                assert not _is_running(debuggee)
+                assert not _event_that_reached(pid_file)
+            finally:
+                _kill_leftover(debuggee)
+
+    @each_stop_signal
+    def test_a_program_in_the_console_of_an_event_records_it(tmp_path: Path, signum: signal.Signals) -> None:
+        """The other tests conclude from a missing record that no event reached the debuggee."""
+        script = tmp_path / "sleeper.py"
+        script.write_text(DEBUGGEE, encoding="utf-8")
+        pid_file = tmp_path / "program.pid"
+
+        with subprocess.Popen([sys.executable, str(script), str(pid_file)], creationflags=subprocess.CREATE_NO_WINDOW) as program:
+            try:
+                assert wait_until(pid_file.exists, timeout=15), "the program did not start"
+                send_stop(program, signum)
+                assert wait_until(lambda: _event_that_reached(pid_file) == signum.name, timeout=10)
+                assert program.poll() is None
+            finally:
+                program.kill()
+
+
 class TestWithoutAServerProcess:
     """The parts of the shutdown handling that can be tested in process."""
 
-    @requires_posix_signals
+    @requires_posix_runner
     def test_a_runner_started_during_cleanup_can_trap_sigterm(self) -> None:
         saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
@@ -433,16 +606,15 @@ class TestWithoutAServerProcess:
         assert created == []
 
 
-@requires_posix_signals
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@each_stop_signal
 async def test_shutdown_finishes_the_sse_response_once(server: tuple[subprocess.Popen[bytes], int], tmp_path: Path, signum: signal.Signals) -> None:
     proc, port = server
     # Entering sse_client waits for the endpoint event on the open GET.
     # MCP initialization would also start a POST that can race shutdown.
     async with sse_client(f"http://127.0.0.1:{port}/sse"):
-        proc.send_signal(signum)
-        assert await asyncio.to_thread(proc.wait, timeout=10) == -signum
+        send_stop(proc, signum)
+        assert await asyncio.to_thread(proc.wait, timeout=10) == stopped_status(signum)
     log = (tmp_path / "server.log").read_text(encoding="utf-8")
     assert "Unexpected ASGI message" not in log, log
     assert "Exception in ASGI application" not in log, log

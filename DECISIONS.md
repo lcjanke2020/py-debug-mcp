@@ -1,5 +1,20 @@
 # Design decisions
 
+## 2026-12-29 · Test Windows stops in a console of the server's own
+
+The shutdown tests send Ctrl+C and Ctrl+Break to a real server on Windows.
+Each test server gets a console without a window. A helper process joins
+that console and generates the event there. No event enters the console
+of the developer or of the CI runner. A new process group would be
+simpler, but it ignores Ctrl+C.
+
+Windows ends a session's programs whenever the server dies, so a program
+that is gone does not show that the cleanup ran. The tests take exit
+status 0 and the server's `Shutting down` log line as its own account,
+and the debuggee records any event that reaches it. This ties the tests
+to the wording of one log message. We did not add a completion message
+to the server for the tests alone.
+
 ## 2026-12-19 · Keep saved function and exception breakpoints active from the first line
 
 After configuration, debugpy 1.8 scans installed packages for its log.
