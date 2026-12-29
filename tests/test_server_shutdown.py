@@ -639,6 +639,25 @@ class TestWithoutAServerProcess:
         client.join(timeout=5)
         assert not stopper.is_alive()
 
+    def test_terminate_all_ends_a_running_environment_check(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A real server ends the check as well when its connection closes.  Here only the cleanup can."""
+        (tmp_path / "sitecustomize.py").write_text(
+            "import os, pathlib, time\npathlib.Path('probe.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n",
+        )
+        # A cleanup that does not wake the check gives up after this time, and the test then fails soon.
+        monkeypatch.setattr(session_manager, "SHUTDOWN_WAIT", 5)
+        manager = SessionManager()
+        with ThreadPoolExecutor() as pool:
+            check = pool.submit(manager.check_environment, cwd=str(tmp_path), python_executable=sys.executable, env={"PYTHONPATH": str(tmp_path)})
+            probe = _read_pid(tmp_path / "probe.pid", "the environment probe")
+            try:
+                manager.terminate_all()
+                with pytest.raises(RuntimeError, match="the check was cancelled"):
+                    check.result(timeout=5)
+                assert not _is_running(probe), "the cleanup returned and the environment probe still runs"
+            finally:
+                _kill_leftover(probe)
+
     def test_terminate_all_reports_work_that_does_not_end(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
         """`_assert_no_cleanup_failure` knows this warning by its words."""
         terminating = threading.Event()
