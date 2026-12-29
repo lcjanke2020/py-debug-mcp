@@ -180,6 +180,7 @@ def _assert_cleanup_finished(directory: Path, work: str) -> None:
     assert f"Shutting down: {work}" in log, log
     assert "Failed to stop a session" not in log, log
     assert "still in progress after" not in log, log
+    assert "Process cleanup also failed" not in log, log
 
 
 _ONE_SESSION = "1 open session(s), 0 launch, termination or check operation(s) in progress"
