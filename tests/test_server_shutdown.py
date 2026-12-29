@@ -154,6 +154,14 @@ def _kill_leftover(process: _Started) -> None:
         os.kill(process.pid, signal.SIGKILL)
 
 
+def _own_uv_cache(directory: Path) -> dict[str, str]:
+    """Keep what a stopped uv leaves behind out of the user's cache.
+
+    Windows ends uv at once, before it can remove its temporary environment.
+    """
+    return {"UV_CACHE_DIR": str(directory / "uv-cache")} if sys.platform == "win32" else {}
+
+
 def _event_that_reached(pid_file: Path) -> str:
     """Return the console event that the debuggee of *pid_file* recorded, or an empty string."""
     record = pid_file.with_name(pid_file.name + ".event")
@@ -210,7 +218,7 @@ async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[byt
     (tmp_path / "sitecustomize.py").write_text(
         "import os, pathlib, time\npathlib.Path('probe.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n",
     )
-    options = {"cwd": str(tmp_path), "env": {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1"}, "connect_timeout": 60}
+    options = {"cwd": str(tmp_path), "env": {"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", **_own_uv_cache(tmp_path)}, "connect_timeout": 60}
     async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
         await client.initialize()
         call = asyncio.create_task(client.call_tool("check_environment", options))
@@ -288,7 +296,7 @@ async def test_signal_while_a_session_is_starting(
     else:
         # Delay Python itself so that the default uv runner already has a child.
         (tmp_path / "sitecustomize.py").write_text(delay)
-        options.update(env={"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", "UV_PYTHON": sys.executable})
+        options.update(env={"PYTHONPATH": str(tmp_path), "UV_OFFLINE": "1", "UV_PYTHON": sys.executable, **_own_uv_cache(tmp_path)})
 
     async with sse_client(f"http://127.0.0.1:{port}/sse") as streams, ClientSession(*streams) as client:
         await client.initialize()
