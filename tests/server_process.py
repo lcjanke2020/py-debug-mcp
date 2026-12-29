@@ -26,6 +26,15 @@ if TYPE_CHECKING:
 # to end and is killed after that.
 SHUTDOWN_TIMEOUT = 30.0
 
+# What the server logs when its cleanup failed or was left unfinished.  The
+# shutdown tests read a log without these words as a clean end.  So that a
+# rewording cannot pass unseen, a test provokes each warning and requires
+# its words: test_windows_process.py for the first, and
+# test_server_shutdown.py for the other two.
+FAILED_STOP = "Failed to stop a session"
+UNFINISHED_WORK = "still in progress after"
+FAILED_PROCESS_CLEANUP = "Process cleanup also failed"
+
 _SERVER = "from py_debug_mcp.entry import main_server; main_server()"
 
 # The logs of the servers that the running test has started.  A hook in
