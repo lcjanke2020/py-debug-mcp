@@ -651,14 +651,19 @@ class TestWithoutAServerProcess:
         manager = SessionManager()
         with ThreadPoolExecutor() as pool:
             check = pool.submit(manager.check_environment, cwd=str(tmp_path), python_executable=sys.executable, env={"PYTHONPATH": str(tmp_path)})
-            probe = _read_pid(tmp_path / "probe.pid", "the environment probe")
+            probe = None
             try:
+                probe = _read_pid(tmp_path / "probe.pid", "the environment probe")
                 manager.terminate_all()
                 with pytest.raises(RuntimeError, match="the check was cancelled"):
                     check.result(timeout=5)
                 assert not _is_running(probe), "the cleanup returned and the environment probe still runs"
             finally:
-                _kill_leftover(probe)
+                if probe is None:
+                    # Without a PID to stop the probe by, end the check here.  The pool would wait for the probe's sleep.
+                    manager.terminate_all()
+                else:
+                    _kill_leftover(probe)
 
     def test_terminate_all_reports_work_that_does_not_end(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
         """`_assert_no_cleanup_failure` knows this warning by its words."""
