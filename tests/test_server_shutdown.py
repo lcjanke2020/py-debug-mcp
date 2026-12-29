@@ -446,7 +446,8 @@ if sys.platform == "win32":
     # Windows ends the processes of a session at once, so no runner can make
     # the cleanup slow.  This server holds the end of a session until the
     # test lets it go on, and it reports the session ended only when the
-    # real work has returned.
+    # real work has returned.  Then it stays until the test lets it leave,
+    # so that the test can find the program gone while its server still runs.
     _SLOW_END = """\
 import time
 from pathlib import Path
@@ -454,14 +455,19 @@ from pathlib import Path
 from py_debug_mcp.server.session_manager import DebugSession
 
 
-def slow_terminate(session, terminate=DebugSession.terminate):
-    Path("ending").touch()
+def wait_for(name):
     # Python runs the handler of a console event between two sleeps.
     end = time.monotonic() + 30
-    while not Path("go-on").exists() and time.monotonic() < end:
+    while not Path(name).exists() and time.monotonic() < end:
         time.sleep(0.1)
+
+
+def slow_terminate(session, terminate=DebugSession.terminate):
+    Path("ending").touch()
+    wait_for("go-on")
     terminate(session)
     Path("ended").touch()
+    wait_for("leave")
 
 
 DebugSession.terminate = slow_terminate
@@ -490,14 +496,19 @@ DebugSession.terminate = slow_terminate
                 assert _is_running(debuggee)
 
                 (tmp_path / "go-on").touch()
+                assert wait_until((tmp_path / "ended").exists, timeout=30), "the cleanup did not end the session"
+                # The server still runs, so its cleanup ended the program, and not the end of the server.
+                assert wait_until(lambda: not _is_running(debuggee), timeout=5), "the session was ended and its program still runs"
+                assert proc.poll() is None, "the server exited before the test let it leave"
+
+                (tmp_path / "leave").touch()
                 assert proc.wait(timeout=30) == stopped_status(first)
-                assert (tmp_path / "ended").exists(), "the server exited before the session was ended"
-                assert not _is_running(debuggee)
                 assert not _event_that_reached(pid_file)
             finally:
                 # After a failure above the server may still hold the session.  Let it go on,
                 # or the end of `running_server` waits until it has to kill the server.
                 (tmp_path / "go-on").touch()
+                (tmp_path / "leave").touch()
                 _kill_leftover(debuggee)
 
     @each_stop_signal
