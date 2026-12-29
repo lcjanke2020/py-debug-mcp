@@ -37,6 +37,11 @@ FAILED_PROCESS_CLEANUP = "Process cleanup also failed"
 
 _SERVER = "from py_debug_mcp.entry import main_server; main_server()"
 
+# The logs of the servers that the running test has started.  A hook in
+# conftest.py shows them in the report of a test that fails, and empties
+# the list when the test is over.
+server_logs: list[Path] = []
+
 if sys.platform == "win32":
     # Windows delivers no SIGTERM from another process.  A server there is
     # asked to stop with a console event: Ctrl+C or Ctrl+Break.
@@ -152,7 +157,8 @@ def running_server(directory: Path, setup: str = "") -> Iterator[tuple[subproces
     """Start the server in *directory*; yield its process and its port.
 
     The server's output goes to `server.log` in that directory.  The
-    server process runs the Python source in *setup* before it starts.
+    report of a test that fails shows that log.  The server process runs
+    the Python source in *setup* before it starts.
 
     A server that is still running at the end is asked to stop, as by a
     service manager, so that it ends its debug sessions and their
@@ -175,6 +181,8 @@ def running_server(directory: Path, setup: str = "") -> Iterator[tuple[subproces
         )
     try:
         _wait_until_listening(port, proc, log)
+        # A server that does not start has its output in that failure already.
+        server_logs.append(log)
         yield proc, port
     finally:
         if proc.poll() is None:
