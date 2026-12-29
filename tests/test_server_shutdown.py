@@ -170,7 +170,8 @@ def _event_that_reached(pid_file: Path) -> str:
 
 def _assert_no_cleanup_failure(directory: Path) -> str:
     """Require a server log without a cleanup that failed or was left unfinished; return the log."""
-    log = (directory / "server.log").read_text(encoding="utf-8")
+    # The server writes paths in the code page of the system, so the log need not be UTF-8.
+    log = (directory / "server.log").read_text(encoding="utf-8", errors="replace")
     assert "Failed to stop a session" not in log, log
     assert "still in progress after" not in log, log
     assert "Process cleanup also failed" not in log, log
