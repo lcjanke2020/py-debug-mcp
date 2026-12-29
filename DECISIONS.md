@@ -33,8 +33,11 @@ status 0 and the server's `Shutting down` log line as its own account,
 and the debuggee records any event that reaches it. This ties the tests
 to the wording of the server's log: that line must be there, and three
 warnings must not be. Other tests provoke each warning, so a change of
-its words fails a test. We did not add a completion message to the
-server for the tests alone.
+its words fails a test. An environment check is the exception to the
+line: the connection that closes can end the check before the cleanup
+counts it, so its cases require only the exit status and a log without
+the warnings. We did not add a completion message to the server for the
+tests alone.
 
 ## 2026-12-19 · Keep saved function and exception breakpoints active from the first line
 

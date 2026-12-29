@@ -19,7 +19,7 @@ import pytest
 from py_debug_mcp.launch_environment import LaunchEnvironment
 from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal
 from py_debug_mcp.server.session_manager import _resolve_env, DebugSession, SessionManager
-from tests.server_process import wait_until
+from tests.server_process import FAILED_STOP, wait_until
 
 
 if TYPE_CHECKING:
@@ -409,7 +409,7 @@ assert wait_until(Path(sys.argv[2]).exists, timeout=30)
             assert server.wait(timeout=10) == 0
             assert _gone(parent)
             assert _gone(child)
-            assert b"Failed to stop" not in server.stderr.read()
+            assert FAILED_STOP.encode() not in server.stderr.read()
     finally:
         server.terminate()
 
@@ -477,7 +477,7 @@ def test_shutdown_closes_failed_job_and_stops_next_session(manager, tmp_path: Pa
     with _watch(one / "child.pid") as child, _watch(two / "child.pid") as other:
         monkeypatch.setattr(first.proc, "terminate", fail_stop)
         manager.terminate_all()
-        assert "Failed to stop a session during shutdown" in caplog.text
+        assert FAILED_STOP in caplog.text
         assert "injected stop failure" in caplog.text
         assert _gone(child, 5)
         assert _gone(other, 5)

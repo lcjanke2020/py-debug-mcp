@@ -27,7 +27,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import pytest
 from mcp import ClientSession
@@ -37,7 +37,17 @@ from py_debug_mcp.launch_environment import cleanup_after_error
 from py_debug_mcp.server import session_manager
 from py_debug_mcp.server.mcp_app import terminate_sessions_on_signal, terminate_sessions_undisturbed
 from py_debug_mcp.server.session_manager import SessionManager
-from tests.server_process import running_server, send_stop, SERVICE_STOP, STOP_SIGNALS, stopped_status, wait_until
+from tests.server_process import (
+    FAILED_PROCESS_CLEANUP,
+    FAILED_STOP,
+    running_server,
+    send_stop,
+    SERVICE_STOP,
+    STOP_SIGNALS,
+    stopped_status,
+    UNFINISHED_WORK,
+    wait_until,
+)
 
 
 if TYPE_CHECKING:
@@ -170,20 +180,11 @@ def _event_that_reached(pid_file: Path) -> str:
     return record.read_text(encoding="utf-8") if record.exists() else ""
 
 
-# What the server logs when its cleanup failed or was left unfinished.  A log
-# without these words counts as a clean end, so a test provokes each warning
-# and requires them: test_windows_process.py for the first, and
-# TestWithoutAServerProcess for the other two.
-_FAILED_STOP = "Failed to stop a session"
-_UNFINISHED_WORK = "still in progress after"
-_FAILED_PROCESS_CLEANUP = "Process cleanup also failed"
-
-
 def _assert_no_cleanup_failure(directory: Path) -> str:
     """Require a server log without a cleanup that failed or was left unfinished; return the log."""
     # The server writes paths in the code page of the system, so the log need not be UTF-8.
     log = (directory / "server.log").read_text(encoding="utf-8", errors="replace")
-    for failure in (_FAILED_STOP, _UNFINISHED_WORK, _FAILED_PROCESS_CLEANUP):
+    for failure in (FAILED_STOP, UNFINISHED_WORK, FAILED_PROCESS_CLEANUP):
         assert failure not in log, log
     return log
 
@@ -485,9 +486,10 @@ DebugSession.terminate = slow_terminate
         pid_file = tmp_path / "debuggee.pid"
 
         with running_server(tmp_path, setup=_SLOW_END) as (proc, port):
-            asyncio.run(_create_session(port, script, pid_file))
-            debuggee = _read_pid(pid_file, "the debuggee")
+            debuggee = None
             try:
+                asyncio.run(_create_session(port, script, pid_file))
+                debuggee = _read_pid(pid_file, "the debuggee")
                 send_stop(proc, first)
                 assert wait_until((tmp_path / "ending").exists, timeout=15), "the cleanup did not start"
                 send_stop(proc, second)
@@ -509,7 +511,8 @@ DebugSession.terminate = slow_terminate
                 # or the end of `running_server` waits until it has to kill the server.
                 (tmp_path / "go-on").touch()
                 (tmp_path / "leave").touch()
-                _kill_leftover(debuggee)
+                if debuggee is not None:
+                    _kill_leftover(debuggee)
 
     @each_stop_signal
     def test_a_program_in_the_console_of_an_event_records_it(tmp_path: Path, signum: signal.Signals) -> None:
@@ -638,6 +641,50 @@ class TestWithoutAServerProcess:
         client.join(timeout=5)
         assert not stopper.is_alive()
 
+    def test_terminate_all_ends_a_running_environment_check(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A real server ends the check as well when its connection closes.  Here only the cleanup can.
+
+        The check is held at its end, where the manager still counts it.
+        The cleanup must still wait then, and the probe must be gone.
+        """
+        (tmp_path / "sitecustomize.py").write_text(
+            "import os, pathlib, time\npathlib.Path('probe.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n",
+        )
+        # A cleanup that does not wake the check gives up after this time, and the test then fails soon.
+        monkeypatch.setattr(session_manager, "SHUTDOWN_WAIT", 5)
+        ended, release = threading.Event(), threading.Event()
+        real_check = session_manager.check_environment
+
+        def held(**options: Any) -> dict[str, str | bool]:
+            try:
+                return real_check(**options)
+            finally:
+                ended.set()
+                release.wait(timeout=10)
+
+        monkeypatch.setattr(session_manager, "check_environment", held)
+        manager = SessionManager()
+        with ThreadPoolExecutor() as pool:
+            check = pool.submit(manager.check_environment, cwd=str(tmp_path), python_executable=sys.executable, env={"PYTHONPATH": str(tmp_path)})
+            probe = None
+            try:
+                probe = _read_pid(tmp_path / "probe.pid", "the environment probe")
+                cleanup = pool.submit(manager.terminate_all)
+                assert ended.wait(timeout=5), "the cleanup did not end the check"
+                assert not cleanup.done(), "the cleanup returned while the check was still in progress"
+                assert not _is_running(probe), "the check ended and its probe still runs"
+                release.set()
+                cleanup.result(timeout=5)
+                with pytest.raises(RuntimeError, match="the check was cancelled"):
+                    check.result(timeout=5)
+            finally:
+                release.set()
+                if probe is None:
+                    # Without a PID to stop the probe by, end the check here.  The pool would wait for the probe's sleep.
+                    manager.terminate_all()
+                else:
+                    _kill_leftover(probe)
+
     def test_terminate_all_reports_work_that_does_not_end(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
         """`_assert_no_cleanup_failure` knows this warning by its words."""
         terminating = threading.Event()
@@ -657,7 +704,7 @@ class TestWithoutAServerProcess:
             assert terminating.wait(timeout=5)
             with caplog.at_level(logging.WARNING):
                 manager.terminate_all()
-            assert _UNFINISHED_WORK in caplog.text
+            assert UNFINISHED_WORK in caplog.text
         finally:
             finish.set()
             client.join(timeout=5)
@@ -671,7 +718,7 @@ class TestWithoutAServerProcess:
 
         with caplog.at_level(logging.WARNING):
             cleanup_after_error(RuntimeError("the first failure"), fail)
-        assert _FAILED_PROCESS_CLEANUP in caplog.text
+        assert FAILED_PROCESS_CLEANUP in caplog.text
 
     def test_no_session_is_created_after_shutdown_has_begun(self, monkeypatch: pytest.MonkeyPatch) -> None:
         created: list[object] = []
