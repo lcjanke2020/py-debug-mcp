@@ -168,6 +168,15 @@ def _event_that_reached(pid_file: Path) -> str:
     return record.read_text(encoding="utf-8") if record.exists() else ""
 
 
+def _assert_no_cleanup_failure(directory: Path) -> str:
+    """Require a server log without a cleanup that failed or was left unfinished; return the log."""
+    log = (directory / "server.log").read_text(encoding="utf-8")
+    assert "Failed to stop a session" not in log, log
+    assert "still in progress after" not in log, log
+    assert "Process cleanup also failed" not in log, log
+    return log
+
+
 def _assert_cleanup_finished(directory: Path, work: str) -> None:
     """Require the server's own account that its cleanup took on *work* and finished it.
 
@@ -176,11 +185,8 @@ def _assert_cleanup_finished(directory: Path, work: str) -> None:
     `stopped_status`, which the server gives only when its cleanup has
     returned, the log shows that the cleanup found the work and stopped it.
     """
-    log = (directory / "server.log").read_text(encoding="utf-8")
+    log = _assert_no_cleanup_failure(directory)
     assert f"Shutting down: {work}" in log, log
-    assert "Failed to stop a session" not in log, log
-    assert "still in progress after" not in log, log
-    assert "Process cleanup also failed" not in log, log
 
 
 _ONE_SESSION = "1 open session(s), 0 launch, termination or check operation(s) in progress"
@@ -232,7 +238,9 @@ async def test_signal_stops_environment_probe(server: tuple[subprocess.Popen[byt
             assert proc.returncode == stopped_status(signum)
             assert not _is_running(pid), "the environment probe outlived its server"
             if sys.platform == "win32":
-                _assert_cleanup_finished(tmp_path, _ONE_OPERATION)
+                # The connection that closes cancels the check as well.  The check can be
+                # over before the cleanup counts its work, so the log need not name it.
+                _assert_no_cleanup_failure(tmp_path)
         finally:
             _kill_leftover(pid)
 
