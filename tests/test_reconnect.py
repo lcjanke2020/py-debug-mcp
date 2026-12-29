@@ -65,8 +65,6 @@ async def test_restore_before_the_first_line_after_server_restart(tmp_path, isol
             await _call(client, "add_breakpoints", session_id=first, file=changed.name, lines=[2])
             await _call(client, "set_exception_breakpoints", session_id=first, filters=["uncaught"])
             await _call(client, "add_watch", session_id=first, expression="1 + 1")
-            if sys.platform == "win32":
-                await _call(client, "terminate_session", session_id=first)
 
     removed.unlink()
     changed.write_text("x = 1\n# moved\nx += 1\n", encoding="utf-8")
