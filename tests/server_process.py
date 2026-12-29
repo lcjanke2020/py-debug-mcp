@@ -109,7 +109,9 @@ def _signal(process: subprocess.Popen[bytes], signum: signal.Signals) -> str:
     if sys.platform == "win32":
         command = [sys.executable, "-c", _SEND_EVENT, str(process.pid), str(_EVENTS[signum])]
         sent = subprocess.run(command, creationflags=_OWN_CONSOLE, capture_output=True, text=True, timeout=30, check=False)
-        return sent.stderr.strip() if sent.returncode else ""
+        if sent.returncode:
+            return sent.stderr.strip() or f"the helper that sends the event exited with status {sent.returncode} and no message"
+        return ""
     process.send_signal(signum)
     return ""
 
